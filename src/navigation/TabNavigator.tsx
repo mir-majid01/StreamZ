@@ -1,8 +1,13 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { useWindowDimensions } from 'react-native';
 import {
   BottomTabBar,
   createBottomTabNavigator,
 } from '@react-navigation/bottom-tabs';
+import {
+  SafeAreaInsetsContext,
+  useSafeAreaInsets,
+} from 'react-native-safe-area-context';
 import { PartySessionBar } from '@/src/components/party/PartySessionBar';
 import {
   Home as HomeIcon,
@@ -15,6 +20,8 @@ import { LiveTvScreen } from '@/src/screens/LiveTvScreen';
 import { LIVE_TV_CONFIG } from '@/src/config/env';
 import { BACKGROUND, BORDER_COLOR, BRAND_COLOR, TEXT_COLOR } from '@/src/theme/tokens';
 import { mark } from '@/src/utils/startupTiming';
+import { holdVerticalInsets } from '@/src/utils/shellInsets';
+import { isTablet } from '@/src/utils/responsive';
 
 export type MainTabParamList = {
   Home: undefined;
@@ -24,13 +31,42 @@ export type MainTabParamList = {
 
 const Tab = createBottomTabNavigator<MainTabParamList>();
 
+/**
+ * Keeps the tab shell laid out with the insets it has when it is actually on screen.
+ *
+ * The player hides both system bars, so for about a second after Back the shell
+ * re-renders with zero vertical insets while it is already visible: the header slides
+ * under the clock and the tab labels drop onto the gesture pill. `holdVerticalInsets`
+ * keeps the last non-zero value for those edges.
+ *
+ * Scoped to phones on purpose. A tablet rotates freely, so its bottom inset really
+ * does go to zero in landscape and must be allowed to; and scoping it here rather than
+ * at the app root means the player, which legitimately runs immersive, still reads the
+ * live values.
+ */
+const ShellInsetBoundary = ({ children }: { children: ReactNode }) => {
+  const insets = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  const held = useRef(insets);
+  const stable = isTablet(width, height)
+    ? insets
+    : holdVerticalInsets(insets, held.current);
+  held.current = stable;
+  return (
+    <SafeAreaInsetsContext.Provider value={stable}>
+      {children}
+    </SafeAreaInsetsContext.Provider>
+  );
+};
+
 export const TabNavigator = () => {
   useEffect(() => {
     mark('main-mounted');
   }, []);
 
   return (
-    <Tab.Navigator
+    <ShellInsetBoundary>
+      <Tab.Navigator
       tabBar={(props) => (
         <>
           <PartySessionBar placement="tabs" />
@@ -75,6 +111,7 @@ export const TabNavigator = () => {
           ),
         }}
       />
-    </Tab.Navigator>
+      </Tab.Navigator>
+    </ShellInsetBoundary>
   );
 };

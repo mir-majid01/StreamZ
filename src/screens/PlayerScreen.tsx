@@ -51,8 +51,10 @@ import {
 } from '@/src/types';
 import { resolveFirstAiredEpisode } from '@/src/hooks/useWatchNextRecommendation';
 import {
+  budgetForAttempt,
   deriveStage,
   isBudgetFailure,
+  PATIENT_RETRY_CANDIDATES,
   withinBudget,
   type FailureReason,
 } from '@/src/utils/sourceResolution';
@@ -77,11 +79,15 @@ import {
 } from '@/src/party/content';
 
 /**
- * Wall-clock budget for one candidate's extraction. `StreamflixService` already
- * aborts each individual request at 15s, so this only fires when a request
- * hangs somewhere that fetch's own timeout cannot reach (a stalled body, a
- * wedged keep-alive). Sized above the three sequential calls the Videasy
+ * Patient wall-clock budget for one candidate's extraction. `StreamflixService`
+ * already aborts each individual request at 15s, so this only fires when a
+ * request hangs somewhere that fetch's own timeout cannot reach (a stalled body,
+ * a wedged keep-alive). Sized above the three sequential calls the Videasy
  * extraction can make so a merely slow host is not cut off.
+ *
+ * This is the *second* attempt's budget. The first gets
+ * `FIRST_CONTACT_BUDGET_MS` from `budgetForAttempt`, which is what stops a
+ * provider that never answers from occupying the screen for a minute.
  */
 const RESOLVE_CANDIDATE_BUDGET_MS = 60_000;
 
@@ -99,7 +105,9 @@ const RESOLVE_CANDIDATE_BUDGET_MS = 60_000;
  * capped at 60s internally, so this app-level bound is deliberately the tighter
  * of the two: the screen's budget is what the user experiences.
  *
- * Per-candidate *extraction* keeps its own, separate budget above.
+ * Per-candidate *extraction* keeps its own, separate budget above, and both are
+ * now the second attempt: the first gets `FIRST_CONTACT_BUDGET_MS`, so a host
+ * that completes no TCP connect stops costing the whole window.
  */
 const LIST_SOURCES_BUDGET_MS = 30_000;
 
@@ -613,11 +621,8 @@ export const PlayerScreen = ({
     let cancelled = false;
     const providerTag = usingFlixquest ? '[FlixQuest]' : '[Streamflix]';
     const run = async () => {
-      try {
-        // Bounded end to end: a listing that cannot answer inside
-        // `LIST_SOURCES_BUDGET_MS` is failed over like any other failure,
-        // instead of leaving this screen on a spinner indefinitely.
-        const listed = await withinBudget(
+      const listOnce = (budgetMs: number) =>
+        withinBudget(
           () =>
             usingFlixquest
               ? FlixQuestService.listSources({
@@ -638,8 +643,26 @@ export const PlayerScreen = ({
                   year,
                   imdbId,
                 }),
-          LIST_SOURCES_BUDGET_MS,
+          budgetMs,
         );
+      try {
+        // Bounded end to end, and now bounded *early* too: the listing gets one
+        // short first attempt (`FIRST_CONTACT_BUDGET_MS`) so a host that never
+        // connects stops costing the whole window, then the screen's full
+        // patience if that attempt is what ran out. A listing that answered with
+        // an error — any error that is not our own deadline — is failed over at
+        // the server level exactly as before, because asking again returns the
+        // same answer.
+        let listed: Awaited<ReturnType<typeof listOnce>>;
+        try {
+          listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));
+        } catch (error) {
+          if (cancelled || resolvedRef.current) return;
+          if (!isBudgetFailure(error)) throw error;
+          // eslint-disable-next-line no-console
+          console.log(providerTag, 'player: listing missed the first-contact deadline');
+          listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));
+        }
         if (cancelled || resolvedRef.current) return;
         // Deterministic best-first order, from `rankSources`: same candidates
         // always produce the same order, whatever order the host returned them
@@ -672,8 +695,16 @@ export const PlayerScreen = ({
         const order = attempted.filter(
           (s) => !triedStreamflixIdsRef.current.has(s.id),
         );
-        for (const candidate of order) {
-          if (cancelled || resolvedRef.current) return;
+        /**
+         * One candidate's turn. `'retry'` means only our own first-contact
+         * deadline stopped it, so it is a candidate worth the patient budget.
+         */
+        const tryCandidate = async (
+          candidate: StreamflixSource,
+          budgetMs: number,
+          patient: boolean,
+        ): Promise<'stop' | 'retry' | 'next'> => {
+          if (cancelled || resolvedRef.current) return 'stop';
           setTryingStreamflixSource({ id: candidate.id, name: candidate.name });
           let resolved: StreamflixSource | null;
           try {
@@ -681,13 +712,14 @@ export const PlayerScreen = ({
               ? candidate
               : await withinBudget(
                   () => StreamflixService.resolveSource(candidate),
-                  RESOLVE_CANDIDATE_BUDGET_MS,
+                  budgetMs,
                 );
           } catch (error) {
-            if (cancelled || resolvedRef.current) return;
+            if (cancelled || resolvedRef.current) return 'stop';
             // Anything other than running out of budget keeps failing over at
             // the server level, exactly as before.
             if (!isBudgetFailure(error)) throw error;
+            if (!patient) return 'retry';
             // One wedged host must not end the whole attempt: skip it and give
             // the next candidate its turn. The name is recorded for the developer
             // rail only — no user-facing copy repeats a provider name.
@@ -699,15 +731,43 @@ export const PlayerScreen = ({
             );
             setLastFailure({ label: candidate.name, reason: 'timed_out' });
             markTriedStreamflixRef.current(candidate.id);
-            continue;
+            return 'next';
           }
-          if (cancelled || resolvedRef.current) return;
+          if (cancelled || resolvedRef.current) return 'stop';
           if (resolved?.uri) {
             setTryingStreamflixSource(null);
             playResolvedSourceRef.current(resolved);
-            return;
+            return 'stop';
           }
           markTriedStreamflixRef.current(candidate.id);
+          return 'next';
+        };
+
+        // Fast first: every candidate gets the short deadline, so a host that
+        // never completes a connect costs seconds instead of the whole window
+        // before Smart Play reaches the provider that answers in ~1.5s. The list
+        // and its order are untouched — same candidates, same sequence, a shorter
+        // leash on the first pass.
+        const owedAPatientTurn: StreamflixSource[] = [];
+        for (const candidate of order) {
+          const outcome = await tryCandidate(
+            candidate,
+            budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+            false,
+          );
+          if (outcome === 'stop') return;
+          if (outcome === 'retry') owedAPatientTurn.push(candidate);
+        }
+        // Then patient, for the best-ranked candidate our own deadline cut off.
+        // One, because "alive but slow" is a single cold host; giving every
+        // timed-out candidate its old 60s would rebuild the wall this shortens.
+        for (const candidate of owedAPatientTurn.slice(0, PATIENT_RETRY_CANDIDATES)) {
+          const outcome = await tryCandidate(
+            candidate,
+            budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+            true,
+          );
+          if (outcome === 'stop') return;
         }
         onScrapeErrorRef.current();
       } catch (error) {

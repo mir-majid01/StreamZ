@@ -14,6 +14,7 @@ jest.mock('@/src/config/env', () => {
 });
 
 import { missingKeyError, TMDBError, TMDBService } from '@/src/services/TMDBService';
+import { tmdbMetadataCache } from '@/src/services/tmdbCache';
 import {
   describeWave1Failures,
   fetchHomeWave1,
@@ -44,6 +45,10 @@ const originalFetch = (globalThis as { fetch?: unknown }).fetch;
 beforeEach(() => {
   fetchMock = jest.fn();
   (globalThis as { fetch?: unknown }).fetch = fetchMock;
+  // The metadata cache outlives one call, so each test starts cold. Without this, the
+  // first success answers every later request for the same endpoint and a test that
+  // expects a 429 silently reads a cached page instead.
+  tmdbMetadataCache.clear();
 });
 
 afterEach(() => {

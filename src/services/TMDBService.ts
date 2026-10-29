@@ -1,4 +1,5 @@
 import { TMDB_CONFIG } from '@/src/config/env';
+import { cacheKeyForRequest, tmdbMetadataCache } from '@/src/services/tmdbCache';
 import {
   ContentRatingsResponse,
   CreditsResponse,
@@ -125,7 +126,28 @@ class TMDBServiceImpl {
     }
   }
 
+  /**
+   * A shared metadata answer is served from the TTL cache, so revisiting Home, a title,
+   * or a search page costs nothing. The cached value is the parsed response itself and
+   * is handed to every caller as-is: read it, do not edit it.
+   *
+   * Only a success reaches the cache. Every failure kind — a refused key, a 429, a 500,
+   * a dead socket, our own timeout — is left uncached so the next attempt can still win.
+   * Pull-to-refresh empties the cache from the caller side (`useHomeData`) rather than
+   * bypassing it here, so the gesture can never read its own answer back out.
+   */
   private async request<T>(path: string, params: QueryParams = {}): Promise<T> {
+    const key = cacheKeyForRequest(path, params);
+    if (key) {
+      const hit = tmdbMetadataCache.get(key);
+      if (hit !== undefined) return hit as T;
+    }
+    const value = await this.requestUncached<T>(path, params);
+    if (key) tmdbMetadataCache.set(key, value);
+    return value;
+  }
+
+  private async requestUncached<T>(path: string, params: QueryParams): Promise<T> {
     let attempt = 0;
     for (;;) {
       try {

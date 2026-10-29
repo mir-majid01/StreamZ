@@ -56,7 +56,7 @@ import {
   type ScheduleRow,
 } from '@/src/components/liveTv';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
-import { getHorizontalPadding } from '@/src/utils/responsive';
+import { getHorizontalPadding, getLayoutSize } from '@/src/utils/responsive';
 import { releaseFieldFocusRef, type FieldHandle } from '@/src/utils/fieldFocus';
 import {
   DaddyLiveService,
@@ -107,7 +107,12 @@ export const LiveTvScreen = () => {
   const navigation = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
   const deviceKind = useDeviceKind();
-  const { width: screenWidth } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
+  // The chip rail is sized from the window, so it is the Live-tab element that
+  // visibly widens for the moment the window still reports the player's
+  // landscape metrics after Back. Pinning it to the portrait box keeps the
+  // tab's own layout identical before, during, and after a channel excursion.
+  const screenWidth = getLayoutSize(width, height).width;
   const padding = getHorizontalPadding(deviceKind);
 
   const [mode, setMode] = useState<LiveTvMode>('channels');

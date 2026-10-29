@@ -32,6 +32,7 @@ import { useContinueWatching } from '@/src/hooks/useContinueWatching';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { getReleaseDate, getTitle, type MediaItem } from '@/src/types';
 import { getComingSoon } from '@/src/utils/comingSoon';
+import { getLayoutSize } from '@/src/utils/responsive';
 import { mark } from '@/src/utils/startupTiming';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import { SPACE } from '@/src/theme/tokens';
@@ -58,6 +59,11 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const deviceKind = useDeviceKind();
+  // The rows and the hero are sized from the window, so they are the parts that
+  // visibly snap when the live window still reports the player's landscape
+  // metrics for a moment after Back. `getLayoutSize` pins the portrait-locked
+  // shell to the portrait box so a rotation on the way out cannot resize them.
+  const layout = getLayoutSize(width, height);
   const { hero, rows, loading, error, notice, canRetry, refreshing, refresh, prefetch } =
     useHomeData();
   const { items: myList, isInList, toggle } = useMyList();
@@ -156,7 +162,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
     );
   }
 
-  const heroHeight = height * 0.6;
+  const heroHeight = layout.height * 0.6;
   const continueItems = continueWatching.map((e) => e.item);
   const findContinueEntry = (item: MediaItem) =>
     continueWatching.find(
@@ -234,7 +240,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             items={hero}
             deviceKind={deviceKind}
             height={heroHeight}
-            width={width}
+            width={layout.width}
             isInList={isInList}
             onPlay={(item) => play(item)}
             onToggleList={toggle}
@@ -274,7 +280,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
               title="Continue Watching"
               data={continueItems}
               deviceKind={deviceKind}
-              screenWidth={width}
+              screenWidth={layout.width}
               onItemPress={playContinue}
               getProgress={continueProgress}
               getCaption={continueCaption}
@@ -291,7 +297,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
               title="My List"
               data={myList}
               deviceKind={deviceKind}
-              screenWidth={width}
+              screenWidth={layout.width}
               onItemPress={openDetail}
               onViewMore={() => navigation.navigate('MyList')}
               selectionEnabled={myListSelecting}
@@ -307,7 +313,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
               key={row.id}
               row={row}
               deviceKind={deviceKind}
-              screenWidth={width}
+              screenWidth={layout.width}
               onItemPress={openDetail}
               onViewMore={() =>
                 navigation.navigate('ViewMore', {

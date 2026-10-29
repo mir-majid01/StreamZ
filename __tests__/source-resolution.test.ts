@@ -1,10 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
+  budgetForAttempt,
   BudgetExceededError,
   deriveStage,
+  FIRST_CONTACT_BUDGET_MS,
   isBudgetFailure,
+  PATIENT_RETRY_CANDIDATES,
   withinBudget,
   type StageSignals,
 } from '@/src/utils/sourceResolution';
+
+const ROOT = resolve(__dirname, '..');
 
 const signals = (over: Partial<StageSignals> = {}): StageSignals => ({
   failed: false,
@@ -79,5 +86,48 @@ describe('withinBudget', () => {
     const pending = withinBudget(() => Promise.reject(boom), 5000);
     await expect(pending).rejects.toBe(boom);
     expect(jest.getTimerCount()).toBe(0);
+  });
+});
+
+describe('first-contact deadline', () => {
+  it('is shorter than every patient budget it front-runs', () => {
+    // A deadline nobody would set on purpose: it has to sit inside the slowest
+    // patient budget in the app, or the fast pass never happens.
+    expect(FIRST_CONTACT_BUDGET_MS).toBeGreaterThan(0);
+    expect(FIRST_CONTACT_BUDGET_MS).toBeLessThan(30_000);
+  });
+
+  it('gives the first attempt the short deadline and every later one the patient budget', () => {
+    expect(budgetForAttempt(0, 30_000)).toBe(FIRST_CONTACT_BUDGET_MS);
+    expect(budgetForAttempt(1, 30_000)).toBe(30_000);
+    expect(budgetForAttempt(2, 60_000)).toBe(60_000);
+    // Never longer than the stage's own budget, and a negative attempt index is
+    // treated as the first attempt rather than as a magic patient one.
+    expect(budgetForAttempt(0, 2_000)).toBe(2_000);
+    expect(budgetForAttempt(-1, 30_000)).toBe(FIRST_CONTACT_BUDGET_MS);
+  });
+
+  it('gives its patient turn to one candidate, not to every host that stalled', () => {
+    // Being patient with all of them would rebuild the 60s wall this shortens.
+    expect(PATIENT_RETRY_CANDIDATES).toBe(1);
+  });
+
+  it('is wired into the resolver ahead of both patient budgets', () => {
+    const source = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
+    expect(source).toContain('listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));');
+    expect(source).toContain('listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));');
+    expect(source).toContain('budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS)');
+    expect(source).toContain('budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS)');
+    // The listing is replayed only when our own deadline is what failed, so an
+    // error a host actually answered with still fails over at the server level.
+    const listing = source.slice(
+      source.indexOf('let listed: Awaited<ReturnType<typeof listOnce>>'),
+      source.indexOf('const ranked = rankSources'),
+    );
+    expect(listing).toContain('if (!isBudgetFailure(error)) throw error;');
+    // The stale-work guards and the resolution idempotency survived the rewrite.
+    expect(source).toContain('if (cancelled || resolvedRef.current) return;');
+    expect(source).toContain("if (outcome === 'stop') return;");
+    expect(source).toContain('if (resolvedRef.current || source || noSource || waitingForHost) return;');
   });
 });

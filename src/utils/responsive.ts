@@ -39,6 +39,32 @@ export const getDeviceKind = (
   return isTablet(size.width, size.height) ? 'tablet' : 'phone';
 };
 
+/**
+ * The box a screen should actually lay itself out in, given the live window.
+ *
+ * Phones are locked to portrait everywhere except the player (`AppNavigator`'s
+ * `orientation` contract), but the window metrics outlive the player by a moment:
+ * measured on an Infinix X6876 leaving playback, the tab shell was caught laid
+ * out for 906dp x 408dp while the surface was already 408dp wide — one poster
+ * card drawn 979px instead of 441px, the hero collapsed to `408 * 0.6`, and the
+ * header sitting under the status bar. Every consumer of
+ * `useWindowDimensions()` in the shell re-rendered with those transient numbers
+ * and snapped back when the real metrics arrived, which is the reported "the
+ * footer jumps and the posters look wrong after Back".
+ *
+ * For a portrait-locked phone the layout box therefore stays the portrait box,
+ * and the short edge is the width no matter which way the window is currently
+ * pretending. A tablet is left alone: it is free to rotate, so its long edge
+ * genuinely is its width in landscape.
+ */
+export const getLayoutSize = (
+  width: number,
+  height: number,
+): { width: number; height: number } =>
+  isTablet(width, height)
+    ? { width, height }
+    : { width: Math.min(width, height), height: Math.max(width, height) };
+
 /** Number of poster columns to render in a grid for the given device. */
 export const getGridColumns = (kind: DeviceKind): number => {
   switch (kind) {
@@ -63,9 +89,7 @@ export const getCardWidth = (kind: DeviceKind, screenWidth: number): number => {
   }
 };
 
-export const POSTER_ASPECT_RATIO = 1.5; // height / width for TMDB posters
-
-/** Poster card width (px) for ranked Top 10 rows — slightly larger than standard. */
+export const POSTER_ASPECT_RATIO = 1.5; // height / width for TMDB posters/** Poster card width (px) for ranked Top 10 rows — slightly larger than standard. */
 export const getTopTenCardWidth = (
   kind: DeviceKind,
   screenWidth: number,

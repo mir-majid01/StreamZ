@@ -18,6 +18,7 @@ import {
   wave1Retryable,
 } from '@/src/services/homeFeedFetch';
 import { POSTER_FAILURE_THRESHOLD, subscribeImageHealth } from '@/src/utils/imageHealth';
+import { tmdbMetadataCache } from '@/src/services/tmdbCache';
 import type { MediaItem } from '@/src/types';
 import { getRegionName, useCatalogRegion } from '@/src/hooks/useCatalogRegion';
 
@@ -204,6 +205,9 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
     setRefreshing(true);
     wave1DoneRef.current = false;
     wave2GenerationRef.current += 1;
+    // The metadata cache would otherwise serve this gesture its own answer from
+    // minutes ago: a refresh that shows the same rows did nothing, visibly.
+    tmdbMetadataCache.clear();
     void (async () => {
       try {
         const blocked = await loadWave1();

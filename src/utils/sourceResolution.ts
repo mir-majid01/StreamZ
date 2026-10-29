@@ -76,3 +76,44 @@ export function withinBudget<T>(task: () => Promise<T>, budgetMs: number): Promi
 export function isBudgetFailure(error: unknown): boolean {
   return error instanceof BudgetExceededError;
 }
+
+/**
+ * Slowest provider that answered at all, measured from the network this app is
+ * developed on: `enc-dec.app` 1.30s, `vidrock.net` 1.50s, `player.vidzee.wtf`
+ * 1.69s. The providers that never answered — `api.themoviedb.org`,
+ * `api.videasy.net`, `player.videasy.net` — completed no TCP connect at all in
+ * 8s and 15s+ probes.
+ */
+const SLOWEST_LIVE_PROVIDER_MS = 1_690;
+
+/**
+ * Deadline for the first attempt at a stage of resolution.
+ *
+ * Three times the slowest provider that answered, rounded up to 5s: a host that
+ * has not returned anything by then is not a slow host on this network, it is a
+ * host that never connected — and the next candidate may be playing in 1.5s.
+ * The rounding leaves room for a budget phone's TLS handshake and a cold CDN
+ * that is merely behind, and the patient budget below is still there for it.
+ */
+export const FIRST_CONTACT_BUDGET_MS = 5_000;
+
+/**
+ * The budget for attempt `attempt` of a stage: one short first attempt, then the
+ * screen's full patience. A short deadline on its own would cut off a host that
+ * is alive but slow, so the fast attempt is an addition to the patient one, not
+ * a replacement.
+ */
+export function budgetForAttempt(attempt: number, patientMs: number): number {
+  return attempt <= 0 ? Math.min(FIRST_CONTACT_BUDGET_MS, patientMs) : patientMs;
+}
+
+/**
+ * How many candidates get a patient turn after the fast pass timed out on them.
+ *
+ * One, and the best-ranked one: the plausible "alive but slow" case is a single
+ * cold host, while being patient with every candidate that failed fast would
+ * re-spend the old 60s-per-candidate wall on a title where nothing works at all
+ * — the exact wait this change exists to shorten.
+ */
+export const PATIENT_RETRY_CANDIDATES = 1;
+
