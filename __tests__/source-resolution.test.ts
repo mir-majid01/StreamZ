@@ -131,3 +131,26 @@ describe('first-contact deadline', () => {
     expect(source).toContain('if (resolvedRef.current || source || noSource || waitingForHost) return;');
   });
 });
+
+/**
+ * "Preparing playback" on a working 5G link was not bandwidth. The resolver refused to
+ * list at all until the TMDB IMDb lookup *settled*, and that client spends 15s plus two
+ * retries on a request that never connects — so the player waited ~27s before asking any
+ * provider for a source. The lookup is enrichment; it gets a budget now.
+ */
+describe('the IMDb lookup cannot hold the player', () => {
+  const player = () => readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
+
+  it('gives the lookup a bounded budget', () => {
+    expect(player()).toContain('const IMDB_LOOKUP_BUDGET_MS = 2_500;');
+    expect(player()).toContain('}, IMDB_LOOKUP_BUDGET_MS);');
+  });
+
+  it('lists from a ref, so a late answer cannot cancel the attempt in flight', () => {
+    const source = player();
+    expect(source).toContain('imdbId: imdbIdForListingRef.current');
+    // The shorthand `imdbId,` in the request would mean the state is still a dependency.
+    expect(source).not.toMatch(/^\s+imdbId: imdbId,\s*$/m);
+    expect(source).toContain('imdbIdForListingRef.current = res.imdb_id ?? null;');
+  });
+});

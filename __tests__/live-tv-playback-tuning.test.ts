@@ -42,8 +42,21 @@ describe('live buffer bounds are live bounds, not VOD ones', () => {
     expect(live.maxOffsetMs!).toBeLessThanOrEqual(LIVE_BUFFER_CONFIG.maxBufferMs!);
   });
 
-  it('corrects drift at a speed a viewer cannot hear', () => {
+  /**
+   * A phone link is not a set-top box: the offset is also the amount of media the player
+   * must re-fetch before it can resume after a stall, so a generous number there turns one
+   * hiccup into a long freeze and then a connection error. Measured symptom: a channel
+   * plays, goes laggy and dies. These bounds keep the recovery budget small.
+   */
+  it('keeps the offset and the recovery budget small enough for mobile data', () => {
     const live = LIVE_BUFFER_CONFIG.live!;
+    expect(live.targetOffsetMs!).toBeLessThanOrEqual(6_000);
+    expect(LIVE_BUFFER_CONFIG.minBufferMs!).toBeLessThanOrEqual(8_000);
+    // The refill target has to at least cover the offset, or resuming lands behind it.
+    expect(LIVE_BUFFER_CONFIG.minBufferMs!).toBeGreaterThanOrEqual(live.targetOffsetMs!);
+  });
+
+  it('corrects drift at a speed a viewer cannot hear', () => {    const live = LIVE_BUFFER_CONFIG.live!;
     expect(live.maxPlaybackSpeed!).toBeGreaterThan(1);
     expect(live.maxPlaybackSpeed!).toBeLessThanOrEqual(1.1);
     expect(live.minPlaybackSpeed!).toBeLessThan(1);

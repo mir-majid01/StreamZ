@@ -140,36 +140,44 @@ export async function loadPlaylistCatalogue(
   opts: CatalogueOptions,
 ): Promise<PlaylistCatalogue> {
   const now = opts.now?.() ?? Date.now();
-  const outcomes: SourceOutcome[] = [];
 
-  for (const source of sources) {
-    const fetched = await fetchPlaylistText(source, opts);
-    if (fetched.ok) {
-      const entries = parsePlaylist(fetched.text, source);
-      if (entries.length > 0) {
-        try {
-          await opts.store.write(cacheKey(source.id), JSON.stringify({ fetchedAt: now, entries }));
-        } catch {
-          // A cache write failure costs us persistence, not the channels we just parsed.
+  /**
+   * All sources at once, not one after another.
+   *
+   * Each source was already independent by contract — it contributes either its fetched
+   * entries or its last cached copy, never another source's — so running them in sequence
+   * bought nothing and cost the sum of every source's worst case. Measured on a phone with
+   * a dead legacy playlist: 30s timeout x 3 attempts ran *before* the two healthy
+   * catalogues were even contacted, which is the "Live tab takes a while to show channels"
+   * report. In parallel the tab waits for the slowest source, not the total.
+   */
+  const settled = await Promise.all(
+    sources.map(async (source): Promise<SourceOutcome> => {
+      const fetched = await fetchPlaylistText(source, opts);
+      if (fetched.ok) {
+        const entries = parsePlaylist(fetched.text, source);
+        if (entries.length > 0) {
+          try {
+            await opts.store.write(cacheKey(source.id), JSON.stringify({ fetchedAt: now, entries }));
+          } catch {
+            // A cache write failure costs us persistence, not the channels we just parsed.
+          }
+          return { sourceId: source.id, state: 'fresh', fetchedAt: now, entries };
         }
-        outcomes.push({ sourceId: source.id, state: 'fresh', fetchedAt: now, entries });
-        continue;
       }
-    }
-    const reason = fetched.ok ? 'empty' : fetched.reason;
-    const cached = await readCache(opts.store, source.id);
-    outcomes.push(
-      cached
+      const reason = fetched.ok ? 'empty' : fetched.reason;
+      const cached = await readCache(opts.store, source.id);
+      return cached
         ? { sourceId: source.id, state: 'cached', fetchedAt: cached.fetchedAt, entries: cached.entries, reason }
-        : { sourceId: source.id, state: 'unavailable', fetchedAt: null, entries: [], reason: cached ? reason : 'no-cache' },
-    );
-  }
+        : { sourceId: source.id, state: 'unavailable', fetchedAt: null, entries: [], reason: cached ? reason : 'no-cache' };
+    }),
+  );
 
-  const merged = mergePlaylists(outcomes.map((o) => ({ sourceId: o.sourceId, entries: o.entries })));
+  const merged = mergePlaylists(settled.map((o) => ({ sourceId: o.sourceId, entries: o.entries })));
   return {
     entries: merged.entries,
     facets: buildFacets(merged.entries),
     stats: merged.stats,
-    outcomes,
+    outcomes: settled,
   };
 }

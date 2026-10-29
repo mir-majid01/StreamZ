@@ -14,28 +14,32 @@ import type { BufferConfig } from 'react-native-video';
  * "more is better" — unbounded read-ahead is what turns a two-second hiccup into a
  * thirty-second lag that never comes back.
  *
- * `targetOffsetMs` is the measured quantity to argue about. 12s is deliberately above
- * media3's 3-target-duration default for unconfigured playlists: a 4s HLS target then
- * drifts to ~12s anyway, and naming it means the number can be tuned from one place
- * instead of inherited from the broadcaster's segment length.
+ * `targetOffsetMs` is the measured quantity to argue about. It used to be 12s, on the
+ * reasoning that a 4s HLS target drifts to ~12s on its own. On mobile that reasoning
+ * backfired: sitting 12s behind the edge means holding 12s of media, and `minBufferMs`
+ * made a stall refill to 12s *before* resuming — so one hiccup froze the picture for the
+ * length of the refill, which is the reported "plays, goes laggy, then the connection
+ * error screen". A 4s target with a 6s refill resumes in half the time and asks the
+ * broadcaster's edge for much less history, which short-window IPTV playlists often no
+ * longer have. The cost is ~8s of extra latency on a stream nobody is pausing anyway.
  */
 export const LIVE_BUFFER_CONFIG: BufferConfig = {
   /** Stop reading ahead after this much media; also the stall budget. */
-  maxBufferMs: 30_000,
+  maxBufferMs: 20_000,
   /** Refill to here after a stall, so the resume does not immediately stall again. */
-  minBufferMs: 12_000,
+  minBufferMs: 6_000,
   /** Enough media to start; live starts matter more than the first second being perfect. */
   bufferForPlaybackMs: 1_500,
   /** After a rebuffer, rebuild a little more before resuming rather than resuming on fumes. */
-  bufferForPlaybackAfterRebufferMs: 4_000,
+  bufferForPlaybackAfterRebufferMs: 3_000,
   // No `cacheSizeMB` on purpose: a live stream is unbounded and never replayed, so a disk
   // cache would grow without ever being read.
   live: {
     /** Sit this far behind the live edge. */
-    targetOffsetMs: 12_000,
+    targetOffsetMs: 4_000,
     /** Drift correction window; outside this the player jumps instead of slewing. */
-    minOffsetMs: 8_000,
-    maxOffsetMs: 30_000,
+    minOffsetMs: 2_000,
+    maxOffsetMs: 10_000,
     /** Catch up at most 8%, slow down at most 3%: audible only as smooth correction. */
     maxPlaybackSpeed: 1.08,
     minPlaybackSpeed: 0.97,
@@ -44,9 +48,9 @@ export const LIVE_BUFFER_CONFIG: BufferConfig = {
 
 /**
  * iOS has no `bufferConfig`; AVPlayer takes one forward-buffer duration in seconds. It is
- * set to the same 12s target so both platforms sit the same distance behind the edge.
+ * set to the same target so both platforms sit the same distance behind the edge.
  */
-export const LIVE_FORWARD_BUFFER_SECONDS = 12;
+export const LIVE_FORWARD_BUFFER_SECONDS = 4;
 
 /** One tune's observable timeline. Every field is a measurement or null, never a guess. */
 export interface LivePlaybackTelemetry {

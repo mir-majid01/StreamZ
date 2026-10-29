@@ -450,8 +450,22 @@ const mergeCatalog = (
   };
 };
 
-/** A megabyte-scale playlist needs a longer budget than an API call, but not an open one. */
-const PLAYLIST_TIMEOUT_MS = 30000;
+/**
+ * A megabyte-scale playlist needs a longer budget than an API call, but not an open one.
+ *
+ * 12s, not the 30s this used to be: a *healthy* catalogue answers in a couple of seconds
+ * even on mobile data, and the catalogue engine now fetches every source at once, so this
+ * number is the whole tab's worst case rather than one source's share of it. A host that
+ * cannot produce its playlist in 12s is not merely slow, and the engine's fallback keeps
+ * the last good copy, so waiting longer only delays channels the user can already have.
+ */
+const PLAYLIST_TIMEOUT_MS = 12000;
+
+/**
+ * Two tries, not three. The second try exists to ride out a reset socket; a third only
+ * adds another full timeout to a host that has already failed twice the same way.
+ */
+const PLAYLIST_ATTEMPTS = 2;
 
 const playlistStore = createFileTextStore();
 
@@ -465,7 +479,7 @@ const playlistStore = createFileTextStore();
 const fetchPlaylistChannels = async (): Promise<LiveChannel[]> => {
   const catalogue = await loadPlaylistCatalogue(
     resolveSources(LIVE_TV_M3U_CONFIG.overrideUrl),
-    { fetch: (url, init) => fetch(url, init), store: playlistStore, timeoutMs: PLAYLIST_TIMEOUT_MS },
+    { fetch: (url, init) => fetch(url, init), store: playlistStore, timeoutMs: PLAYLIST_TIMEOUT_MS, attempts: PLAYLIST_ATTEMPTS },
   );
   const degraded = catalogue.outcomes
     .filter((o) => o.state !== 'fresh')

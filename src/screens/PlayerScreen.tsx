@@ -123,6 +123,17 @@ const DEV_NAV_RAIL_WIDTH = 256;
  */
 const PLAYBACK_STARTUP_BUDGET_MS = 25_000;
 
+/**
+ * How long the resolver waits for the IMDb id before listing without it.
+ *
+ * The lookup is enrichment, not a prerequisite: a healthy TMDB answers in a few hundred
+ * milliseconds, the id only changes the query one provider builds, and the listing is the
+ * thing the user is waiting for. 2.5s is several times a healthy round trip, so the normal
+ * case still lists with the id, while a blocked or black-holed TMDB no longer holds the
+ * player for the 15s + 2 retries its own client spends.
+ */
+const IMDB_LOOKUP_BUDGET_MS = 2_500;
+
 export const PlayerScreen = ({
   route,
   navigation,
@@ -243,10 +254,30 @@ export const PlayerScreen = ({
    * thrown away mid-flight.
    */
   const [imdbSettled, setImdbSettled] = useState(false);
+  /**
+   * The id the listing actually uses, read at call time.
+   *
+   * Separate from the state because the resolver must not restart when the lookup lands:
+   * it starts listing after a bounded wait (below), and a late answer arriving mid-flight
+   * must not cancel that attempt.
+   */
+  const imdbIdForListingRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     setImdbId(null);
     setImdbSettled(false);
+    imdbIdForListingRef.current = null;
+    /**
+     * The lookup is a best-effort enrichment — Vidrock folds the id into its search, every
+     * other provider ignores it — so it must never be the reason a title sits on
+     * "Preparing playback". It used to gate the listing until it *settled*, and TMDB's
+     * client spends up to 15s plus two retries on a request that never connects, so on a
+     * network that black-holes api.themoviedb.org the player waited ~27s on 5G before it
+     * even asked a provider for sources. Past this budget the listing starts without it.
+     */
+    const budget = setTimeout(() => {
+      if (!cancelled) setImdbSettled(true);
+    }, IMDB_LOOKUP_BUDGET_MS);
     const request =
       type === 'tv'
         ? TMDBService.getTVExternalIds(item.id)
@@ -254,6 +285,7 @@ export const PlayerScreen = ({
     request
       .then((res) => {
         if (cancelled) return;
+        imdbIdForListingRef.current = res.imdb_id ?? null;
         setImdbId(res.imdb_id ?? null);
         setImdbSettled(true);
       })
@@ -263,6 +295,7 @@ export const PlayerScreen = ({
       });
     return () => {
       cancelled = true;
+      clearTimeout(budget);
     };
   }, [item.id, type]);
 
@@ -641,7 +674,7 @@ export const PlayerScreen = ({
                   episode,
                   title: getTitle(item),
                   year,
-                  imdbId,
+                  imdbId: imdbIdForListingRef.current,
                 }),
           budgetMs,
         );
@@ -802,7 +835,8 @@ export const PlayerScreen = ({
     season,
     episode,
     year,
-    imdbId,
+    // Deliberately not `imdbId`: the id is read from `imdbIdForListingRef` when the call
+    // is made, so an answer that lands after the budget does not cancel the attempt.
     preferredStreamflixSourceId,
   ]);
 

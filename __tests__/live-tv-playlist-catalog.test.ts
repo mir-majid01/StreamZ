@@ -154,3 +154,36 @@ describe('loadPlaylistCatalogue', () => {
     expect(out.facets.categories).toEqual(['News']);
   });
 });
+
+/**
+ * The Live tab used to contact one catalogue at a time, so a dead legacy playlist spent
+ * its 30s timeout x 3 attempts before either healthy source was asked — the tab sat on a
+ * spinner with channels available on the network the whole time. Starting them together
+ * is the fix, and it is asserted by *start order*, not by wall-clock, so it cannot flake.
+ */
+describe('catalogue sources are contacted together', () => {
+  it('starts every source before any of them answers', async () => {
+    const started: string[] = [];
+    const release: Array<() => void> = [];
+    const fetch: FetchLike = (url) => {
+      started.push(url);
+      const index = started.length;
+      return new Promise((resolve) => {
+        release.push(() =>
+          resolve({ ok: true, status: 200, text: async () => playlist(`S${index}`, `https://s/${index}`) }),
+        );
+      });
+    };
+
+    const running = loadPlaylistCatalogue([A, B], opts(fetch, memoryStore()));
+    // Let the scheduler reach each source's first await without answering any of them.
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(started).toEqual([A.url, B.url]);
+
+    release.forEach((go) => go());
+    const catalogue = await running;
+    expect(catalogue.outcomes.map((o) => o.state)).toEqual(['fresh', 'fresh']);
+    expect(catalogue.entries).toHaveLength(2);
+  });
+
+});
