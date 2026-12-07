@@ -7,7 +7,14 @@
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" tools:replace="android:maxSdkVersion"/>
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
-  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+  <!-- Nothing in src/ or modules/ draws over other apps, so this permission bought nothing
+       and cost a lot: Play Protect scores the trio SYSTEM_ALERT_WINDOW +
+       REQUEST_INSTALL_PACKAGES + RECORD_AUDIO as the signature of an overlay dropper, which
+       is the most common reason a sideloaded, self-updating player is flagged as harmful
+       while superficially similar apps are not. `tools:node="remove"` keeps it out of the
+       merged release manifest even if a dependency declares it back; the debug variants keep
+       their own declaration for development. -->
+  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove"/>
   <uses-permission android:name="android.permission.VIBRATE"/>
   <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" tools:replace="android:maxSdkVersion"/>
   <uses-feature android:name="android.software.leanback" android:required="false"/>

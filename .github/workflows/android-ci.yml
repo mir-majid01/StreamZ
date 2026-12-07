@@ -2,9 +2,18 @@ name: Android CI
 
 on:
   push:
-    branches: [feat/streamz-phase-1a, v2.x.x]
+    branches: [main, feat/streamz-phase-1a, v2.x.x]
   pull_request:
   workflow_dispatch:
+    inputs:
+      app_version:
+        description: APP_VERSION (e.g. 2.3.5). Empty uses the next patch after the newest tag.
+        required: false
+        type: string
+      version_code:
+        description: ANDROID_VERSION_CODE. Empty is derived from APP_VERSION. Bump it when installing over an earlier CI APK of the same version.
+        required: false
+        type: string
 
 concurrency:
   group: android-ci-${{ github.ref }}
@@ -15,15 +24,11 @@ jobs:
     name: Build APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      # Must go up with every APK that is meant to be installable over the last one, and it has to
-      # end up higher than what is already on a phone before `releasePolicy/latest` can offer this
-      # build as an update: `decideUpdate` compares against the installed version, and an APK that
-      # is not newer is correctly reported as "up to date" and never installed.
-      APP_VERSION: '0.1.9'
-      ANDROID_VERSION_CODE: '10'
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Tags are how this workflow learns what version to build; a shallow clone has none.
+          fetch-depth: 0
 
       # The 2026-10-08 run died with "No space left on device": RN release
       # intermediates, Gradle caches and node_modules overflow the default
@@ -51,6 +56,54 @@ jobs:
 
       - name: Install JS dependencies
         run: npm ci
+
+      # Every APK that is meant to install over the last one must carry a higher versionCode
+      # than what is already on the phone: `decideUpdate` compares against the installed
+      # version, and an APK that is not newer is correctly reported as "up to date" and never
+      # installed. The values used to be pinned here (0.1.9 / 10), which sat permanently below
+      # every 2.x build already installed — "App not installed" — so this derives them from the
+      # newest release tag instead, and a manual run can override both.
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          APP_VERSION_INPUT: ${{ github.event.inputs.app_version || '' }}
+          VERSION_CODE_INPUT: ${{ github.event.inputs.version_code || '' }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin || true
+
+          bump_patch() {
+            local raw="${1#v}" major=0 minor=0 patch=0
+            IFS='.' read -r major minor patch _ <<< "${raw}.0.0"
+            echo "${major}.${minor}.$((patch + 1))"
+          }
+          version_code() {
+            local raw="${1#v}" major=0 minor=0 patch=0
+            IFS='.' read -r major minor patch _ <<< "${raw}.0.0"
+            echo $((major * 10000 + minor * 100 + patch))
+          }
+
+          # Both tag schemes exist here (2.3.4 and v0.1.7); strip the prefix before sorting.
+          LATEST_TAG=$(git tag -l '[0-9]*' 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n 1 || true)
+
+          VERSION="${APP_VERSION_INPUT}"
+          CODE="${VERSION_CODE_INPUT}"
+          if [ -z "$VERSION" ]; then
+            if [ -n "$LATEST_TAG" ]; then
+              VERSION="$(bump_patch "$LATEST_TAG")"
+            else
+              VERSION="2.0.0"
+            fi
+          fi
+          if [ -z "$CODE" ]; then
+            CODE="$(version_code "$VERSION")"
+          fi
+
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "Building \`$VERSION\` (versionCode \`$CODE\`) from tag \`${LATEST_TAG:-none}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "resolved APP_VERSION=$VERSION ANDROID_VERSION_CODE=$CODE (previous tag: ${LATEST_TAG:-none})"
 
       # SDK 57 inlines EXPO_PUBLIC_* into the JS bundle at build time, so the
       # content-engine keys must exist here. They come from the same repo
@@ -155,6 +208,33 @@ jobs:
           set -euo pipefail
           cd android/app/build/outputs/apk/release
           sha256sum -c app-release.apk.sha256
+
+      # The signing certificate is the app's identity to Play Protect and to Android's own
+      # in-place update check. Printing its digest makes an accidental re-key visible in the
+      # build log instead of on a user's phone as "App not installed", and it is the exact
+      # fingerprint to quote in a Play Protect false-positive appeal.
+      - name: Report the signing certificate
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          # A debuggable release APK is both an install-policy violation and one of the
+          # strongest flags a sideloaded app can carry.
+          if "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -q 'application-debuggable'; then
+            echo "::error::the release APK is debuggable — refusing to publish it"
+            exit 1
+          fi
+          {
+            echo '### Release signing identity'
+            echo '```'
+            "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E '^package:' || true
+            grep -E 'Signer #1 certificate (DN|SHA-256)' "$RUNNER_TEMP/certs.txt" || true
+            echo '```'
+            echo 'Package name, version and certificate digest are what a Play Protect'
+            echo 'false-positive appeal asks for:'
+            echo 'https://support.google.com/googleplay/android-developer/contact/protectappeals'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:

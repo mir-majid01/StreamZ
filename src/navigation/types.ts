@@ -9,7 +9,12 @@ import type { MediaItem } from '@/src/types';
 export type RootStackParamList = {
   Splash: undefined;
   Login: undefined;
-  Subscription: undefined;
+  /**
+   * `reason: 'expired'` marks the renewal path: the screen is reached from the Blocked
+   * verdict rather than from first-run activation, so its copy and its back affordance
+   * describe renewing an account that already exists instead of unlocking a new one.
+   */
+  Subscription: { reason?: 'expired' } | undefined;
   Blocked: undefined;
   Main: undefined;
   Search: undefined;

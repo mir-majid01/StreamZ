@@ -80,7 +80,11 @@ jobs:
           VERSION="${APP_VERSION_INPUT}"
           CODE="${ANDROID_VERSION_CODE_INPUT}"
           EXAMPLE_VERSION=$(grep -E '^APP_VERSION=' .env.example | cut -d= -f2- | tr -d '[:space:]')
-          LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)
+          # This repo carries two tag schemes: 2.3.4 and v0.1.7. Matching only 'v*' found
+          # v0.1.7 and bumped it to 0.1.8, which is below every installed 2.x build — so
+          # `decideUpdate` correctly called the published APK "up to date" and no user ever
+          # received it. Strip the prefix, then version-sort, so either scheme counts.
+          LATEST_TAG=$(git tag -l '[0-9]*' 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n 1 || true)
 
           if [ -z "$VERSION" ]; then
             if [ -n "$LATEST_TAG" ]; then
@@ -160,6 +164,28 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
+
+      # The signing certificate is the app's identity as far as Play Protect, and any future
+      # in-place update, are concerned. Printing its digest here makes an accidental re-key
+      # visible in the build log instead of as "App not installed" on a user's phone, and
+      # gives the exact fingerprint to quote in a Play Protect false-positive appeal.
+      - name: Report the signing certificate
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          if "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -q 'application-debuggable'; then
+            echo "::error::the release APK is debuggable — refusing to publish it"
+            exit 1
+          fi
+          {
+            echo '### Release signing identity'
+            echo '```'
+            grep -E 'Signer #1 certificate (DN|SHA-256)' "$RUNNER_TEMP/certs.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove release keystore
         if: always()

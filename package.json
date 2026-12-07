@@ -85,6 +85,7 @@
     "start": "expo start",
     "android": "expo run:android",
     "android:apk": "expo run:android --variant release",
+    "apk:ci": "bash scripts/apk-ci.sh",
     "ios:ipa": "bash scripts/build-ios-ipa.sh",
     "ios": "expo run:ios",
     "macos": "bash macos/build.sh",

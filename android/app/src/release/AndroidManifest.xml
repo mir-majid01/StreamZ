@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Release-only manifest overlay.
+
+  Why this file exists: watch party is compiled out of this build (`FEATURES.watchParty` is
+  false in src/config/features.ts), and it is the only feature that uses a camera or a
+  microphone — its sole caller is usePartyRtc's getUserMedia, and PartyLinkHandler returns
+  before routing to it when the flag is off. Permissions the app never uses are not free:
+  Play Protect scores an app that can install other packages *and* asks for camera and
+  microphone as an overlay/spyware pattern, and every unnecessary runtime permission is one
+  more line in the install prompt.
+
+  The `release` build type merges this over `main`, so the release APK drops both. `debug`
+  and `debugOptimized` are build types of their own and keep them, so watch-party
+  development still works.
+
+  IF YOU TURN WATCH PARTY BACK ON: delete this file (or both uses-permission lines). An APK
+  that advertises the feature but can never obtain a camera stream is a worse bug than the
+  permission it saves, and __tests__/android-manifest-permissions.test.ts fails on the flip.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+  <uses-permission android:name="android.permission.CAMERA" tools:node="remove"/>
+  <uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove"/>
+</manifest>

@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
 import { Linking, Pressable } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Clock, CloudOff, ShieldX, MessageCircle, Mail, type LucideIcon } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
 import { StreamZAmbient, StreamZButton, StreamZStateView, StreamZText } from '@/src/components/streamz';
 import { BRAND } from '@/src/config/brand';
+import type { RootStackParamList } from '@/src/navigation/types';
 import { signOut } from '@/src/firebase/auth/googleAuth';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import {
@@ -49,11 +52,18 @@ const HEADLINES: Partial<Record<KeyState, { icon: LucideIcon; title: string }>> 
  */
 export const BlockedScreen = () => {
   const insets = useSafeAreaInsets();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { decision, access, refresh } = useSession();
   const [retrying, setRetrying] = useState(false);
 
   const outcome = keyOutcomeOfGate(decision, access);
   const headline = HEADLINES[outcome.state] ?? HEADLINES.default;
+  // Expiry is the one dead end the user can walk out of themselves: the account and its
+  // sign-in are intact and only the term ran out, so a new key is the whole remedy. Without
+  // this the screen offered "Try again" — which can only ever answer "expired" again — and
+  // "Sign out", so renewing meant leaving the app to reach support while already holding
+  // the replacement key.
+  const canRenew = outcome.state === 'EXPIRED';
 
   const onRetry = async () => {
     if (retrying) return;
@@ -79,7 +89,14 @@ export const BlockedScreen = () => {
         />
 
         <VStack space="sm" className="px-8">
+          {canRenew ? (
+            <StreamZButton
+              label="Enter a new key"
+              onPress={() => navigation.navigate('Subscription', { reason: 'expired' })}
+            />
+          ) : null}
           <StreamZButton
+            variant={canRenew ? 'ghost' : 'accent'}
             label={retrying ? 'Checking…' : 'Try again'}
             loading={retrying}
             onPress={onRetry}

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { KeyboardAvoidingView, Linking, Platform, ScrollView, StyleSheet, View } from 'react-native';
+import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   Easing,
@@ -49,6 +51,7 @@ import {
   keyOutcomeOfThrown,
 } from '@/src/firebase/subscriptions/keyOutcome';
 import { DAY_MS, type AccessResult } from '@/src/firebase/models';
+import type { RootStackParamList } from '@/src/navigation/types';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { signOut } from '@/src/firebase/auth/googleAuth';
 
@@ -92,6 +95,12 @@ type Activated = {
 export const SubscriptionScreen = () => {
   const insets = useSafeAreaInsets();
   const reduced = usePrefersReducedMotion();
+  const route = useRoute<RouteProp<RootStackParamList, 'Subscription'>>();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  // The same screen serves first-run activation and renewal from an expired verdict. The
+  // flow is identical — only the framing differs, because telling someone whose term just
+  // ended to "Unlock StreamZ" for the first time is not what happened to them.
+  const renewing = route.params?.reason === 'expired';
   const { user, access, refresh } = useSession();
   const [raw, setRaw] = useState('');
   const [busy, setBusy] = useState(false);
@@ -154,6 +163,16 @@ export const SubscriptionScreen = () => {
     await refresh();
   }, [refresh]);
 
+  // Reached from the expiry screen, this screen is pushed on top of it: back must return
+  // there, not sign the user out of the account they were trying to renew.
+  const onBack = useCallback(() => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+      return;
+    }
+    void signOut();
+  }, [navigation]);
+
   if (active) {
     return (
       <ActivatedPanel
@@ -189,9 +208,9 @@ export const SubscriptionScreen = () => {
       >
         <View style={styles.topBar}>
           <StreamZPressable
-            onPress={() => void signOut()}
+            onPress={onBack}
             accessibilityRole="button"
-            accessibilityLabel="Sign out"
+            accessibilityLabel={navigation.canGoBack() ? 'Back' : 'Sign out'}
             hitSlop={8}
             style={styles.back}
           >
@@ -212,9 +231,13 @@ export const SubscriptionScreen = () => {
         ) : null}
 
         <RiseIn delay={200} reduced={reduced} style={styles.heading}>
-          <AuthKicker>STEP 2 OF 2</AuthKicker>
-          <AuthTitle>Unlock {BRAND.name}</AuthTitle>
-          <AuthLead>Enter the subscription key you received to activate full access.</AuthLead>
+          <AuthKicker>{renewing ? 'RENEWAL' : 'STEP 2 OF 2'}</AuthKicker>
+          <AuthTitle>{renewing ? `Renew ${BRAND.name}` : `Unlock ${BRAND.name}`}</AuthTitle>
+          <AuthLead>
+            {renewing
+              ? 'Your subscription has ended. Enter your new key to restore full access on this device.'
+              : 'Enter the subscription key you received to activate full access.'}
+          </AuthLead>
         </RiseIn>
 
         <RiseIn delay={350} reduced={reduced}>
