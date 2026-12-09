@@ -240,7 +240,10 @@ describe('activate', () => {
     mockStore['config/app'] = { maxInstallationRotations: 5 };
     expect((await activate(KEY)).code).toBe('ACTIVATED');
     expect(writeFor('users/u1')).toMatchObject({ installationRotations: 1 });
-    expect(writeFor('devices/u1__old-inst')).toMatchObject({ activatedAt: NOWISH - DAY });
+    // The record that is being closed out carries the appVersion and deviceModel of the
+    // installation that left. The rules let a device change only `rotatedAt` on it, so
+    // re-sending the rest of the record refused the whole activation.
+    expect(writeFor('devices/u1__old-inst')).toEqual({ rotatedAt: expect.any(Number) });
     expect(writeFor('devices/u1__inst-1')).toMatchObject({ rotatedAt: null });
   });
 

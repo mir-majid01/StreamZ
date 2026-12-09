@@ -198,18 +198,10 @@ export async function validate(): Promise<AccessResult> {
       ? verdict('authorized', effective, owner)
       : verdict('expired', effective, owner);
   } catch (e) {
-    console.log('[validate] failed', uidForLog(), describeError(e));
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;
   }
 }
-
-/** TEMPORARY diagnostic: which account the session really is, and how Firestore refused. */
-const uidForLog = (): string => currentUserUid() ?? 'none';
-const describeError = (e: unknown): string => {
-  const err = e as { code?: string | number; message?: string };
-  return `${String(err?.code ?? 'no-code')}: ${String(err?.message ?? 'no-message')}`;
-};
 
 export async function activate(rawKey: string): Promise<ActivateResult> {
   const body = normalizeKeyBody(rawKey);
@@ -221,7 +213,6 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
   if (!keyId) return refused('NOT_FOUND');
 
   const installationId = await getInstallationId();
-  console.log('[activate] uid', uid, 'keyId', keyId.slice(0, 10), 'inst', installationId);
   const db = getFirestore();
   const profile = getAuth().currentUser;
 
@@ -325,13 +316,12 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
         }
 
         if (rotating) {
-          // Merge so a first rotation on an account predating the devices collection
-          // upserts a valid record instead of failing the whole transaction.
-          tx.set(
-            doc(db, 'devices', deviceDocId(uid, boundTo!)),
-            deviceRecord(uid, boundTo!, num(existing?.activatedAt, now), now),
-            { merge: true },
-          );
+          // Only `rotatedAt` may move on a record that already exists. The rules keep a
+          // device's history immutable, and that record carries the appVersion and
+          // deviceModel of the installation that left — re-asserting them here refused the
+          // write, and one refused write cancels the whole transaction, so an install whose
+          // id had been reset could never activate a key.
+          tx.set(doc(db, 'devices', deviceDocId(uid, boundTo!)), { rotatedAt: now }, { merge: true });
         }
         if (!selfDevice.exists()) {
           tx.set(selfDeviceRef, deviceRecord(uid, installationId, now, null), { merge: true });
@@ -352,7 +342,6 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
     }
     return result;
   } catch (e) {
-    console.log('[activate] failed', describeError(e));
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;
   }
