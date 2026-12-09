@@ -244,6 +244,43 @@ describe('activate', () => {
     expect(writeFor('devices/u1__inst-1')).toMatchObject({ rotatedAt: null });
   });
 
+  it('leaves the device record alone when this installation already owns one', async () => {
+    // A renewal on the same phone. The record exists, and the rules let a device change only
+    // `rotatedAt` on it, so re-stamping `activatedAt` refused the write — and the whole
+    // transaction with it, which is why a known device could not activate a new key.
+    mockStore[KEY_PATH] = unusedKey;
+    mockStore['users/u1'] = { status: 'active', installationId: 'inst-1', installationRotations: 0 };
+    mockStore['config/app'] = { maxInstallationRotations: 5 };
+    mockStore['devices/u1__inst-1'] = {
+      uid: 'u1',
+      installationId: 'inst-1',
+      deviceModel: 'Pixel 7',
+      appVersion: '1.0.0',
+      activatedAt: NOWISH - 30 * DAY,
+      rotatedAt: null,
+    };
+    expect((await activate(KEY)).code).toBe('ACTIVATED');
+    expect(writeFor('devices/u1__inst-1')).toBeUndefined();
+    expect(writeFor(KEY_PATH)).toMatchObject({ uid: 'u1', status: 'ACTIVE' });
+  });
+
+  it('clears the rotation mark when a device that rotated away comes back', async () => {
+    mockStore[KEY_PATH] = unusedKey;
+    mockStore['users/u1'] = { status: 'active', installationId: 'inst-1', installationRotations: 0 };
+    mockStore['config/app'] = { maxInstallationRotations: 5 };
+    mockStore['devices/u1__inst-1'] = {
+      uid: 'u1',
+      installationId: 'inst-1',
+      deviceModel: 'Pixel 7',
+      appVersion: '1.0.0',
+      activatedAt: NOWISH - 30 * DAY,
+      rotatedAt: NOWISH - 5 * DAY,
+    };
+    expect((await activate(KEY)).code).toBe('ACTIVATED');
+    // Only `rotatedAt` may move on a record the device already owns.
+    expect(writeFor('devices/u1__inst-1')).toEqual({ rotatedAt: null });
+  });
+
   it('never reports a rules refusal as a network failure', async () => {
     mockStore[KEY_PATH] = unusedKey;
     mockStore['users/u1'] = { status: 'active', installationId: 'inst-1', installationRotations: 0 };

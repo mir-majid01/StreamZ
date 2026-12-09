@@ -270,6 +270,14 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
         const maxRotations = num(config.maxInstallationRotations, CONFIG_DEFAULTS.maxInstallationRotations);
         if (rotating && rotations >= maxRotations) return refused('CEILING');
 
+        // The record this installation already owns is history, and the rules let a device
+        // change only `rotatedAt` on it. Re-stamping `activatedAt` here is what refused a
+        // renewal: the devices write failed, and a transaction that fails one write commits
+        // none of them, so the key was never bound. Read before the first write, because a
+        // transaction may not read after it has written.
+        const selfDeviceRef = doc(db, 'devices', deviceDocId(uid, installationId));
+        const selfDevice = await tx.get(selfDeviceRef);
+
         const expiresAt = now + durationMs;
 
         // Merge, never replace: keyHash, durationDays, createdAt and createdBy are
@@ -316,11 +324,13 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
             { merge: true },
           );
         }
-        tx.set(
-          doc(db, 'devices', deviceDocId(uid, installationId)),
-          deviceRecord(uid, installationId, now, null),
-          { merge: true },
-        );
+        if (!selfDevice.exists()) {
+          tx.set(selfDeviceRef, deviceRecord(uid, installationId, now, null), { merge: true });
+        } else if (maybeNum(asRecord(selfDevice.data()).rotatedAt) !== null) {
+          // A device that rotated away and came back. Its history stays, except the one
+          // field the rules allow it to move.
+          tx.set(selfDeviceRef, { rotatedAt: null }, { merge: true });
+        }
         return { code: 'ACTIVATED', expiresAt, durationDays, durationMs };
       }),
       ACTIVATE_TIMEOUT_MS,
