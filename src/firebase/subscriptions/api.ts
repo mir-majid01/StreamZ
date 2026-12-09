@@ -198,10 +198,18 @@ export async function validate(): Promise<AccessResult> {
       ? verdict('authorized', effective, owner)
       : verdict('expired', effective, owner);
   } catch (e) {
+    console.log('[validate] failed', uidForLog(), describeError(e));
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;
   }
 }
+
+/** TEMPORARY diagnostic: which account the session really is, and how Firestore refused. */
+const uidForLog = (): string => currentUserUid() ?? 'none';
+const describeError = (e: unknown): string => {
+  const err = e as { code?: string | number; message?: string };
+  return `${String(err?.code ?? 'no-code')}: ${String(err?.message ?? 'no-message')}`;
+};
 
 export async function activate(rawKey: string): Promise<ActivateResult> {
   const body = normalizeKeyBody(rawKey);
@@ -213,6 +221,7 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
   if (!keyId) return refused('NOT_FOUND');
 
   const installationId = await getInstallationId();
+  console.log('[activate] uid', uid, 'keyId', keyId.slice(0, 10), 'inst', installationId);
   const db = getFirestore();
   const profile = getAuth().currentUser;
 
@@ -343,6 +352,7 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
     }
     return result;
   } catch (e) {
+    console.log('[activate] failed', describeError(e));
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;
   }
