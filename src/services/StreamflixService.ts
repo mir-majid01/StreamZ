@@ -2,6 +2,11 @@ import { cbc, gcm } from '@noble/ciphers/aes.js';
 import { bytesToUtf8, hexToBytes, utf8ToBytes } from '@noble/ciphers/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { isPartyStreamUri, partySourceKind } from '@/src/party/protocol';
+import { rankSources } from '@/src/utils/sourceRanking';
+import {
+  CANDIDATE_CONCURRENCY,
+  raceCandidateBatch,
+} from '@/src/utils/sourceResolution';
 
 const TAG = '[Streamflix]';
 // eslint-disable-next-line no-console
@@ -20,7 +25,11 @@ const MAIN_URL = 'https://vidrock.net';
 const STREAM_KEY = hexToBytes(
   '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f',
 );
-const REQUEST_TIMEOUT_MS = 15000;
+const REQUEST_TIMEOUT_MS = 10000;
+const VIDROCK_LIST_TIMEOUT_MS = 8000;
+const VIDZEE_KEY_TIMEOUT_MS = 6000;
+const VIDZEE_KEY_NEGATIVE_TTL_MS = 60000;
+const PROBE_TIMEOUT_MS = 2500;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 
@@ -125,12 +134,23 @@ const isEnglish = (language?: string | null, flag?: string | null): boolean => {
   return lang === 'english' || fl === 'us';
 };
 
+const isAbortError = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'AbortError';
+
 const streamflixFetch = async (
   url: string,
   init: RequestInit = {},
   timeoutMs = REQUEST_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Response> => {
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, {
@@ -144,15 +164,63 @@ const streamflixFetch = async (
     });
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
 };
 
-const pickAtlasMp4 = async (listUrl: string): Promise<string | null> => {
+export type StreamProbeStatus = 'ok' | 'uncertain' | 'dead' | 'timeout';
+
+/**
+ * Fast header-only GET probe so Smart Play can skip a 502 or black-holed CDN
+ * before mounting ExoPlayer, without downloading the media body.
+ */
+const probeStreamUrl = async (
+  url: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+  timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<StreamProbeStatus> => {
+  if (signal?.aborted) return 'timeout';
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: '*/*',
+        ...headers,
+      },
+      signal: controller.signal,
+    });
+    // Headers received — stop reading the body right away.
+    void res.body?.cancel?.().catch(() => {});
+    controller.abort();
+    if (res.ok) return 'ok';
+    if (res.status === 403 || res.status === 405) return 'uncertain';
+    return 'dead';
+  } catch (error) {
+    if (isAbortError(error)) return 'timeout';
+    return 'dead';
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+};
+
+const pickAtlasMp4 = async (
+  listUrl: string,
+  signal?: AbortSignal,
+): Promise<string | null> => {
   try {
     log('atlas: fetch', shortUrl(listUrl));
-    const res = await streamflixFetch(listUrl, {
-      headers: { Referer: `${MAIN_URL}/`, Origin: MAIN_URL },
-    });
+    const res = await streamflixFetch(
+      listUrl,
+      { headers: { Referer: `${MAIN_URL}/`, Origin: MAIN_URL } },
+      VIDROCK_LIST_TIMEOUT_MS,
+      signal,
+    );
     if (!res.ok) {
       log('atlas: http', res.status);
       return null;
@@ -180,6 +248,7 @@ const slugId = (name: string): string =>
 
 const listVidrock = async (
   req: StreamflixResolveRequest,
+  signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
   const tmdbId = Number(req.tmdbId);
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
@@ -189,9 +258,12 @@ const listVidrock = async (
     ? `${MAIN_URL}/api/tv/${tmdbId}/${req.season}/${req.episode}`
     : `${MAIN_URL}/api/movie/${tmdbId}`;
   log('vidrock: GET', apiUrl);
-  const res = await streamflixFetch(apiUrl, {
-    headers: { Referer: `${MAIN_URL}/`, Origin: MAIN_URL },
-  });
+  const res = await streamflixFetch(
+    apiUrl,
+    { headers: { Referer: `${MAIN_URL}/`, Origin: MAIN_URL } },
+    VIDROCK_LIST_TIMEOUT_MS,
+    signal,
+  );
   if (!res.ok) {
     log('vidrock: http', res.status);
     return [];
@@ -208,36 +280,37 @@ const listVidrock = async (
     return 0;
   });
 
-  const sources: StreamflixSource[] = [];
-  for (const [name, data] of entries) {
-    const packed = typeof data?.url === 'string' ? data.url.trim() : '';
-    if (!packed) continue;
-    let url = decryptVidrockUrl(packed);
-    if (!url) continue;
-    let kind = kindOf(data.type, url);
-    if (!isPartyStreamUri(url) && !/\.m3u8(\?|#|$)/i.test(url)) {
-      const mp4 = await pickAtlasMp4(url);
-      if (mp4) {
-        url = mp4;
-        kind = partySourceKind(mp4);
-      } else if (name.toLowerCase() === 'atlas') {
-        continue;
+  const resolved = await Promise.all(
+    entries.map(async ([name, data]): Promise<StreamflixSource | null> => {
+      const packed = typeof data?.url === 'string' ? data.url.trim() : '';
+      if (!packed) return null;
+      let url = decryptVidrockUrl(packed);
+      if (!url) return null;
+      let kind = kindOf(data.type, url);
+      if (!isPartyStreamUri(url) && !/\.m3u8(\?|#|$)/i.test(url)) {
+        const mp4 = await pickAtlasMp4(url, signal);
+        if (mp4) {
+          url = mp4;
+          kind = partySourceKind(mp4);
+        } else if (name.toLowerCase() === 'atlas') {
+          return null;
+        }
       }
-    }
-    const language = data.language || undefined;
-    sources.push({
-      id: `vidrock-${slugId(name)}`,
-      name: `${name} (Vidrock)`,
-      language,
-      kind,
-      uri: url,
-      headers: { ...STREAMFLIX_PLAYBACK_HEADERS },
-      subtitles: [],
-      extractor: 'vidrock',
-    });
-    log('vidrock: source', name, language, kind, shortUrl(url));
-  }
-  return sources;
+      const language = data.language || undefined;
+      log('vidrock: source', name, language, kind, shortUrl(url));
+      return {
+        id: `vidrock-${slugId(name)}`,
+        name: `${name} (Vidrock)`,
+        language,
+        kind,
+        uri: url,
+        headers: { ...STREAMFLIX_PLAYBACK_HEADERS },
+        subtitles: [],
+        extractor: 'vidrock',
+      };
+    }),
+  );
+  return resolved.filter((s): s is StreamflixSource => s != null);
 };
 
 const VIDEASY_SERVERS = [
@@ -285,24 +358,48 @@ const listVideasy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   });
 };
 
+const withFallbackImdb = (
+  extractUrl: string,
+  fallbackImdbId?: string | null,
+): string => {
+  if (!fallbackImdbId) return extractUrl;
+  try {
+    const parsed = new URL(extractUrl);
+    if (!parsed.searchParams.get('imdbId')) {
+      parsed.searchParams.set('imdbId', fallbackImdbId);
+    }
+    return parsed.toString();
+  } catch {
+    return extractUrl;
+  }
+};
+
 const extractVideasy = async (
   source: StreamflixSource,
+  signal?: AbortSignal,
+  fallbackImdbId?: string | null,
 ): Promise<StreamflixSource | null> => {
   if (!source.extractUrl) return null;
+  const requestUrl = withFallbackImdb(source.extractUrl, fallbackImdbId);
   log('videasy: GET', source.name);
-  const encRes = await streamflixFetch(source.extractUrl);
+  const encRes = await streamflixFetch(requestUrl, {}, REQUEST_TIMEOUT_MS, signal);
   if (!encRes.ok) {
     log('videasy: http', encRes.status);
     return null;
   }
   const encData = await encRes.text();
   const tmdbId =
-    new URL(source.extractUrl).searchParams.get('tmdbId') || '';
-  const decRes = await streamflixFetch(VIDEASY_DEC, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: encData, id: tmdbId }),
-  });
+    new URL(requestUrl).searchParams.get('tmdbId') || '';
+  const decRes = await streamflixFetch(
+    VIDEASY_DEC,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: encData, id: tmdbId }),
+    },
+    REQUEST_TIMEOUT_MS,
+    signal,
+  );
   if (!decRes.ok) {
     log('videasy: dec http', decRes.status);
     return null;
@@ -388,30 +485,85 @@ const listVidzee = (req: StreamflixResolveRequest): StreamflixSource[] => {
 };
 
 let vidzeeMasterKey = '';
+let vidzeeKeyFailedUntil = 0;
+let vidzeeKeyInFlight: Promise<string | null> | null = null;
 
-const getVidzeeMasterKey = async (): Promise<string | null> => {
-  if (vidzeeMasterKey) return vidzeeMasterKey;
-  try {
-    const res = await streamflixFetch(`${VIDZEE_CORE}/api-key`, {
-      headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` },
-    });
-    if (!res.ok) return null;
-    const b64 = (await res.text()).trim();
-    const data = base64ToBytes(b64);
-    if (data.length < 28) return null;
-    const iv = data.subarray(0, 12);
-    const tag = data.subarray(12, 28);
-    const ciphertext = data.subarray(28);
-    const key = sha256(utf8ToBytes(VIDZEE_PASS));
-    const combined = new Uint8Array(ciphertext.length + tag.length);
-    combined.set(ciphertext);
-    combined.set(tag, ciphertext.length);
-    vidzeeMasterKey = bytesToUtf8(gcm(key, iv).decrypt(combined));
-    return vidzeeMasterKey;
-  } catch (error) {
-    log('vidzee: master key fail', error instanceof Error ? error.message : error);
-    return null;
+const resetTransientCaches = () => {
+  vidzeeMasterKey = '';
+  vidzeeKeyFailedUntil = 0;
+  vidzeeKeyInFlight = null;
+};
+
+const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return Promise.reject(err);
   }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+};
+
+const getVidzeeMasterKey = async (
+  signal?: AbortSignal,
+): Promise<string | null> => {
+  if (vidzeeMasterKey) return vidzeeMasterKey;
+  if (Date.now() < vidzeeKeyFailedUntil) return null;
+  if (!vidzeeKeyInFlight) {
+    vidzeeKeyInFlight = (async (): Promise<string | null> => {
+      try {
+        const res = await streamflixFetch(
+          `${VIDZEE_CORE}/api-key`,
+          { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
+          VIDZEE_KEY_TIMEOUT_MS,
+        );
+        if (!res.ok) {
+          vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const b64 = (await res.text()).trim();
+        const data = base64ToBytes(b64);
+        if (data.length < 28) {
+          vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const iv = data.subarray(0, 12);
+        const tag = data.subarray(12, 28);
+        const ciphertext = data.subarray(28);
+        const key = sha256(utf8ToBytes(VIDZEE_PASS));
+        const combined = new Uint8Array(ciphertext.length + tag.length);
+        combined.set(ciphertext);
+        combined.set(tag, ciphertext.length);
+        vidzeeMasterKey = bytesToUtf8(gcm(key, iv).decrypt(combined));
+        vidzeeKeyFailedUntil = 0;
+        return vidzeeMasterKey;
+      } catch (error) {
+        log('vidzee: master key fail', error instanceof Error ? error.message : error);
+        vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
+        return null;
+      } finally {
+        vidzeeKeyInFlight = null;
+      }
+    })();
+  }
+  return raceSignal(vidzeeKeyInFlight, signal);
 };
 
 const decryptVidzeeLink = (encLink: string, masterKey: string): string | null => {
@@ -434,14 +586,18 @@ const decryptVidzeeLink = (encLink: string, masterKey: string): string | null =>
 
 const extractVidzee = async (
   source: StreamflixSource,
+  signal?: AbortSignal,
 ): Promise<StreamflixSource | null> => {
   if (!source.extractUrl) return null;
-  const masterKey = await getVidzeeMasterKey();
+  const masterKey = await getVidzeeMasterKey(signal);
   if (!masterKey) return null;
   log('vidzee: GET', source.name);
-  const res = await streamflixFetch(source.extractUrl, {
-    headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` },
-  });
+  const res = await streamflixFetch(
+    source.extractUrl,
+    { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
+    REQUEST_TIMEOUT_MS,
+    signal,
+  );
   if (!res.ok) {
     log('vidzee: http', res.status);
     return null;
@@ -465,6 +621,7 @@ const extractVidzee = async (
 
 const listSources = async (
   req: StreamflixResolveRequest,
+  signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
   log(
     'list:',
@@ -474,9 +631,15 @@ const listSources = async (
   );
   let vidrock: StreamflixSource[] = [];
   try {
-    vidrock = await listVidrock(req);
+    vidrock = await listVidrock(req, signal);
   } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw error;
     log('vidrock: error', error instanceof Error ? error.message : error);
+  }
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
   }
   const videasy = listVideasy(req);
   const vidzee = listVidzee(req);
@@ -491,12 +654,17 @@ const listSources = async (
 
 const resolveSource = async (
   source: StreamflixSource,
+  signal?: AbortSignal,
+  fallbackImdbId?: string | null,
 ): Promise<StreamflixSource | null> => {
   if (source.uri) return source;
   try {
-    if (source.extractor === 'videasy') return await extractVideasy(source);
-    if (source.extractor === 'vidzee') return await extractVidzee(source);
+    if (source.extractor === 'videasy') {
+      return await extractVideasy(source, signal, fallbackImdbId);
+    }
+    if (source.extractor === 'vidzee') return await extractVidzee(source, signal);
   } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw error;
     log('resolveSource: error', source.name, error instanceof Error ? error.message : error);
   }
   return null;
@@ -504,20 +672,55 @@ const resolveSource = async (
 
 const resolve = async (
   req: StreamflixResolveRequest,
+  signal?: AbortSignal,
 ): Promise<StreamflixResolvedStream | null> => {
-  const sources = await listSources(req);
-  for (const source of sources) {
-    const resolved = await resolveSource(source);
-    if (resolved?.uri) {
+  const sources = await listSources(req, signal);
+  const ordered = rankSources(sources).map((entry) => entry.source);
+  for (let i = 0; i < ordered.length; i += CANDIDATE_CONCURRENCY) {
+    if (signal?.aborted) return null;
+    const batch = ordered.slice(i, i + CANDIDATE_CONCURRENCY);
+    const result = await raceCandidateBatch<StreamflixSource, StreamflixSource>(
+      batch,
+      async (candidate, batchSignal) => {
+        if (candidate.uri) {
+          const status = await probeStreamUrl(
+            candidate.uri,
+            candidate.headers,
+            batchSignal,
+          );
+          return status === 'ok' || status === 'uncertain'
+            ? { status: 'ok', value: candidate }
+            : { status: 'miss' };
+        }
+        const resolved = await resolveSource(candidate, batchSignal, req.imdbId);
+        return resolved?.uri
+          ? { status: 'ok', value: resolved }
+          : { status: 'miss' };
+      },
+      { parentSignal: signal },
+    );
+    if (result.winner?.value.uri) {
+      const winner = result.winner.value;
       return {
-        uri: resolved.uri,
-        kind: resolved.kind,
-        id: resolved.id,
-        name: resolved.name,
-        headers: resolved.headers,
-        subtitles: resolved.subtitles,
+        uri: winner.uri,
+        kind: winner.kind,
+        id: winner.id,
+        name: winner.name,
+        headers: winner.headers,
+        subtitles: winner.subtitles,
       };
     }
+  }
+  const directFallback = ordered.find((s) => Boolean(s.uri));
+  if (directFallback) {
+    return {
+      uri: directFallback.uri,
+      kind: directFallback.kind,
+      id: directFallback.id,
+      name: directFallback.name,
+      headers: directFallback.headers,
+      subtitles: directFallback.subtitles,
+    };
   }
   return null;
 };
@@ -532,4 +735,6 @@ export const StreamflixService = {
   listSources,
   resolveSource,
   resolve,
+  probeStreamUrl,
+  resetTransientCaches,
 };

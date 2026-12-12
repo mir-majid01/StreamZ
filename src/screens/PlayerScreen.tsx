@@ -24,7 +24,10 @@ import {
   WebViewScraper,
   type ExtractedStream,
 } from '@/src/components/player/WebViewScraper';
-import { useServers } from '@/src/hooks/useServers';
+import {
+  DEFAULT_SCRAPER_TIMEOUT_SECONDS,
+  useServers,
+} from '@/src/hooks/useServers';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { TMDBService } from '@/src/services/TMDBService';
@@ -52,10 +55,13 @@ import {
 import { resolveFirstAiredEpisode } from '@/src/hooks/useWatchNextRecommendation';
 import {
   budgetForAttempt,
+  CANDIDATE_CONCURRENCY,
   deriveStage,
   isBudgetFailure,
   PATIENT_RETRY_CANDIDATES,
+  raceCandidateBatch,
   withinBudget,
+  type BatchCandidateOutcome,
   type FailureReason,
 } from '@/src/utils/sourceResolution';
 import {
@@ -89,27 +95,17 @@ import {
  * `FIRST_CONTACT_BUDGET_MS` from `budgetForAttempt`, which is what stops a
  * provider that never answers from occupying the screen for a minute.
  */
-const RESOLVE_CANDIDATE_BUDGET_MS = 60_000;
+const RESOLVE_CANDIDATE_BUDGET_MS = 12_000;
 
 /**
- * Wall-clock budget for the *listing* call, which until now had none.
+ * Wall-clock budget for the *listing* call.
  *
- * `StreamflixService.listSources` is not one request: `listVidrock` issues one
- * request per returned server (`pickAtlasMp4`) after the movie/episode lookup,
- * each individually aborted at 15s by `streamflixFetch`, so a slow host with
- * eight entries can hold this screen for over two minutes while the user watches
- * a spinner. 30s is the point where that stops being worth waiting for: the
- * Vidrock lookup alone gets its full 15s, plus one more round trip's worth, and
- * the Videasy/Vidzee candidates — which need no network at all to be listed —
- * are no longer starved behind a wedged CDN. FlixQuest's own single call is
- * capped at 60s internally, so this app-level bound is deliberately the tighter
- * of the two: the screen's budget is what the user experiences.
- *
- * Per-candidate *extraction* keeps its own, separate budget above, and both are
- * now the second attempt: the first gets `FIRST_CONTACT_BUDGET_MS`, so a host
- * that completes no TCP connect stops costing the whole window.
+ * `StreamflixService.listSources` queries Vidrock (with parallel `pickAtlasMp4`
+ * lookups capped at 8s) and combines the synchronous Videasy/Vidzee candidate
+ * lists. Bounding the patient attempt at 12s prevents a dead listing host from
+ * holding the player spinner for half a minute before fallback candidates run.
  */
-const LIST_SOURCES_BUDGET_MS = 30_000;
+const LIST_SOURCES_BUDGET_MS = 12_000;
 
 /** Width of the developer-only `ServerLoadingSideNav` rail, so text can dodge it. */
 const DEV_NAV_RAIL_WIDTH = 256;
@@ -118,10 +114,12 @@ const DEV_NAV_RAIL_WIDTH = 256;
  * How long to wait after a URL is handed to the player for the player to prove
  * it started. A host that returns a URL but never delivers a playable stream
  * can leave the native player in `loading` forever without ever firing an
- * error, and nothing else would fail over. Deliberately generous: ExoPlayer's
- * own startup buffer is 2.5s, but a cold CDN can take seconds more.
+ * error, and nothing else would fail over.
  */
-const PLAYBACK_STARTUP_BUDGET_MS = 25_000;
+const PLAYBACK_STARTUP_BUDGET_MS = 12_000;
+
+/** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
+const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 20;
 
 /**
  * How long the resolver waits for the IMDb id before listing without it.
@@ -473,6 +471,7 @@ export const PlayerScreen = ({
   const switchToServer = useCallback(
     (id: string, resumeFromSeconds: number) => {
       setActive(id);
+      listedCacheRef.current = null;
       triedStreamflixIdsRef.current = new Set();
       setTriedStreamflixIds(new Set());
       setTryingStreamflixSource(null);
@@ -568,6 +567,10 @@ export const PlayerScreen = ({
   const [extractorSubtitles, setExtractorSubtitles] = useState<
     StreamflixSubtitle[]
   >([]);
+  const listedCacheRef = useRef<{
+    key: string;
+    sources: StreamflixSource[];
+  } | null>(null);
   const triedStreamflixIdsRef = useRef<Set<string>>(new Set());
   const [triedStreamflixIds, setTriedStreamflixIds] = useState<Set<string>>(
     new Set(),
@@ -647,56 +650,71 @@ export const PlayerScreen = ({
     if (playingDownloaded) return;
     if (resolvedRef.current || source || noSource || waitingForHost) return;
     if (!usingRestResolver) return;
-    // Videasy folds the IMDb id into its search, so starting before the lookup
-    // answers lists sources with a weaker key and then discards that attempt the
-    // moment the id lands. FlixQuest never uses it and starts immediately.
-    if (usingStreamflix && !imdbSettled) return;
     let cancelled = false;
+    const effectController = new AbortController();
     const providerTag = usingFlixquest ? '[FlixQuest]' : '[Streamflix]';
     const run = async () => {
       const listOnce = (budgetMs: number) =>
         withinBudget(
-          () =>
+          (signal) =>
             usingFlixquest
-              ? FlixQuestService.listSources({
-                  providerId:
-                    activeServer.scraperProviderId ||
-                    activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
-                  tmdbId: item.id,
-                  mediaType: type,
-                  season,
-                  episode,
-                })
-              : StreamflixService.listSources({
-                  tmdbId: item.id,
-                  mediaType: type,
-                  season,
-                  episode,
-                  title: getTitle(item),
-                  year,
-                  imdbId: imdbIdForListingRef.current,
-                }),
+              ? FlixQuestService.listSources(
+                  {
+                    providerId:
+                      activeServer.scraperProviderId ||
+                      activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                    tmdbId: item.id,
+                    mediaType: type,
+                    season,
+                    episode,
+                  },
+                  signal,
+                )
+              : StreamflixService.listSources(
+                  {
+                    tmdbId: item.id,
+                    mediaType: type,
+                    season,
+                    episode,
+                    title: getTitle(item),
+                    year,
+                    imdbId: imdbIdForListingRef.current,
+                  },
+                  signal,
+                ),
           budgetMs,
+          effectController.signal,
         );
       try {
-        // Bounded end to end, and now bounded *early* too: the listing gets one
+        const targetKey = `${activeServer.id}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+        const cachedList =
+          listedCacheRef.current?.key === targetKey
+            ? listedCacheRef.current.sources
+            : null;
+        // Bounded end to end, and bounded *early* too: the listing gets one
         // short first attempt (`FIRST_CONTACT_BUDGET_MS`) so a host that never
         // connects stops costing the whole window, then the screen's full
         // patience if that attempt is what ran out. A listing that answered with
         // an error — any error that is not our own deadline — is failed over at
         // the server level exactly as before, because asking again returns the
-        // same answer.
+        // same answer. Reuse cached candidates on source failover so we don't
+        // re-fetch the listing from scratch.
         let listed: Awaited<ReturnType<typeof listOnce>>;
-        try {
-          listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));
-        } catch (error) {
-          if (cancelled || resolvedRef.current) return;
-          if (!isBudgetFailure(error)) throw error;
-          // eslint-disable-next-line no-console
-          console.log(providerTag, 'player: listing missed the first-contact deadline');
-          listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));
+        if (cachedList) {
+          listed = cachedList;
+        } else {
+          try {
+            listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));
+          } catch (error) {
+            if (cancelled || resolvedRef.current) return;
+            if (!isBudgetFailure(error)) throw error;
+            // eslint-disable-next-line no-console
+            console.log(providerTag, 'player: listing missed the first-contact deadline');
+            listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));
+          }
         }
         if (cancelled || resolvedRef.current) return;
+        listedCacheRef.current = { key: targetKey, sources: listed };
         // Deterministic best-first order, from `rankSources`: same candidates
         // always produce the same order, whatever order the host returned them
         // in. The stored list *is* the ranked list, so in-player failover and the
@@ -736,6 +754,7 @@ export const PlayerScreen = ({
           candidate: StreamflixSource,
           budgetMs: number,
           patient: boolean,
+          signal?: AbortSignal,
         ): Promise<'stop' | 'retry' | 'next'> => {
           if (cancelled || resolvedRef.current) return 'stop';
           setTryingStreamflixSource({ id: candidate.id, name: candidate.name });
@@ -744,8 +763,14 @@ export const PlayerScreen = ({
             resolved = usingFlixquest
               ? candidate
               : await withinBudget(
-                  () => StreamflixService.resolveSource(candidate),
+                  (budgetSignal) =>
+                    StreamflixService.resolveSource(
+                      candidate,
+                      budgetSignal,
+                      imdbIdForListingRef.current,
+                    ),
                   budgetMs,
+                  signal ?? effectController.signal,
                 );
           } catch (error) {
             if (cancelled || resolvedRef.current) return 'stop';
@@ -776,21 +801,185 @@ export const PlayerScreen = ({
           return 'next';
         };
 
-        // Fast first: every candidate gets the short deadline, so a host that
-        // never completes a connect costs seconds instead of the whole window
-        // before Smart Play reaches the provider that answers in ~1.5s. The list
-        // and its order are untouched — same candidates, same sequence, a shorter
-        // leash on the first pass.
+        // Fast first: probe/extract candidates in ranked concurrent batches so
+        // dead or hanging CDNs fail together instead of blocking one-by-one.
         const owedAPatientTurn: StreamflixSource[] = [];
-        for (const candidate of order) {
-          const outcome = await tryCandidate(
-            candidate,
-            budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
-            false,
+        const timedOutExtractors = new Set<string>();
+        let fallbackUncertainDirect: StreamflixSource | null = null;
+        let cursor = 0;
+
+        while (cursor < order.length) {
+          if (cancelled || resolvedRef.current) return;
+          const current = order[cursor];
+
+          if (current.uri) {
+            const remainingDirect = order.slice(cursor).filter((s) => Boolean(s.uri));
+            if (
+              usingFlixquest ||
+              preferredStreamflixSourceId === current.id ||
+              remainingDirect.length === 1
+            ) {
+              const outcome = await tryCandidate(
+                current,
+                budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                false,
+              );
+              if (outcome === 'stop') return;
+              cursor += 1;
+              continue;
+            }
+            const batch: StreamflixSource[] = [];
+            let end = cursor;
+            while (
+              end < order.length &&
+              batch.length < CANDIDATE_CONCURRENCY &&
+              Boolean(order[end].uri)
+            ) {
+              batch.push(order[end]);
+              end += 1;
+            }
+            setTryingStreamflixSource({ id: batch[0].id, name: batch[0].name });
+            const race = await raceCandidateBatch<
+              StreamflixSource,
+              StreamflixSource
+            >(
+              batch,
+              async (candidate, batchSignal) => {
+                const status = await StreamflixService.probeStreamUrl(
+                  candidate.uri,
+                  candidate.headers,
+                  batchSignal,
+                );
+                if (status === 'ok') return { status: 'ok', value: candidate };
+                if (status === 'uncertain' && !fallbackUncertainDirect) {
+                  fallbackUncertainDirect = candidate;
+                }
+                return { status: 'miss' };
+              },
+              { parentSignal: effectController.signal },
+            );
+            if (cancelled || resolvedRef.current) return;
+            if (race.winner?.value.uri) {
+              for (const miss of race.misses) {
+                markTriedStreamflixRef.current(miss.id);
+              }
+              setTryingStreamflixSource(null);
+              playResolvedSourceRef.current(race.winner.value);
+              const outcome = 'stop';
+              if (outcome === 'stop') return;
+            }
+            for (const miss of race.misses) {
+              markTriedStreamflixRef.current(miss.id);
+            }
+            cursor = end;
+            continue;
+          }
+
+          if (timedOutExtractors.has(current.extractor)) {
+            markTriedStreamflixRef.current(current.id);
+            cursor += 1;
+            continue;
+          }
+
+          const batch: StreamflixSource[] = [];
+          let end = cursor;
+          while (
+            end < order.length &&
+            batch.length < CANDIDATE_CONCURRENCY &&
+            !order[end].uri &&
+            !timedOutExtractors.has(order[end].extractor)
+          ) {
+            batch.push(order[end]);
+            end += 1;
+          }
+
+          setTryingStreamflixSource({ id: batch[0].id, name: batch[0].name });
+          const race = await raceCandidateBatch<
+            StreamflixSource,
+            StreamflixSource
+          >(
+            batch,
+            async (
+              candidate,
+              batchSignal,
+            ): Promise<BatchCandidateOutcome<StreamflixSource>> => {
+              try {
+                const resolved = await withinBudget(
+                  (budgetSignal) =>
+                    StreamflixService.resolveSource(
+                      candidate,
+                      budgetSignal,
+                      imdbIdForListingRef.current,
+                    ),
+                  budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                  batchSignal,
+                );
+                return resolved?.uri
+                  ? { status: 'ok', value: resolved }
+                  : { status: 'miss' };
+              } catch (error) {
+                if (isBudgetFailure(error)) return { status: 'retry' };
+                return {
+                  status: 'error',
+                  error:
+                    error instanceof Error ? error : new Error(String(error)),
+                };
+              }
+            },
+            { parentSignal: effectController.signal },
           );
-          if (outcome === 'stop') return;
-          if (outcome === 'retry') owedAPatientTurn.push(candidate);
+          if (cancelled || resolvedRef.current) return;
+          if (race.winner?.value.uri) {
+            setTryingStreamflixSource(null);
+            playResolvedSourceRef.current(race.winner.value);
+            const outcome = 'stop';
+            if (outcome === 'stop') return;
+          }
+
+          for (const miss of race.misses) {
+            markTriedStreamflixRef.current(miss.id);
+          }
+
+          const batchCountByExtractor = new Map<string, number>();
+          for (const itemInBatch of batch) {
+            batchCountByExtractor.set(
+              itemInBatch.extractor,
+              (batchCountByExtractor.get(itemInBatch.extractor) ?? 0) + 1,
+            );
+          }
+          const retryCountByExtractor = new Map<string, number>();
+          for (const retryItem of race.retries) {
+            retryCountByExtractor.set(
+              retryItem.extractor,
+              (retryCountByExtractor.get(retryItem.extractor) ?? 0) + 1,
+            );
+          }
+          for (const [extractor, count] of batchCountByExtractor) {
+            if (count >= 2 && retryCountByExtractor.get(extractor) === count) {
+              timedOutExtractors.add(extractor);
+            }
+          }
+          for (const retryItem of race.retries) {
+            if (!timedOutExtractors.has(retryItem.extractor)) {
+              owedAPatientTurn.push(retryItem);
+            }
+          }
+          if (
+            race.error &&
+            race.misses.length === 0 &&
+            race.retries.length === 0
+          ) {
+            throw race.error;
+          }
+          cursor = end;
         }
+
+        if (fallbackUncertainDirect && !cancelled && !resolvedRef.current) {
+          setTryingStreamflixSource(null);
+          playResolvedSourceRef.current(fallbackUncertainDirect);
+          return;
+        }
+
         // Then patient, for the best-ranked candidate our own deadline cut off.
         // One, because "alive but slow" is a single cold host; giving every
         // timed-out candidate its old 60s would rebuild the wall this shortens.
@@ -818,6 +1007,7 @@ export const PlayerScreen = ({
     void run();
     return () => {
       cancelled = true;
+      effectController.abort();
     };
   }, [
     playingDownloaded,
@@ -826,9 +1016,7 @@ export const PlayerScreen = ({
     waitingForHost,
     smartPlayEnabled,
     usingRestResolver,
-    usingStreamflix,
     usingFlixquest,
-    imdbSettled,
     activeServer,
     item,
     type,
@@ -991,6 +1179,7 @@ export const PlayerScreen = ({
    */
   const handleRetry = useCallback(() => {
     setTriedServerIds(new Set());
+    listedCacheRef.current = null;
     resetTriedStreamflix();
     setPreferredStreamflixSourceId(null);
     setStreamflixSources([]);
@@ -1012,6 +1201,7 @@ export const PlayerScreen = ({
       const nextEpisode = ep.episode_number;
       if (season === nextSeason && episode === nextEpisode) return;
       setTriedServerIds(new Set());
+      listedCacheRef.current = null;
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
       setStreamflixSources([]);
@@ -1038,6 +1228,7 @@ export const PlayerScreen = ({
     (nextSeason: number, nextEpisode: number) => {
       if (season === nextSeason && episode === nextEpisode) return;
       setTriedServerIds(new Set());
+      listedCacheRef.current = null;
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
       setStreamflixSources([]);
@@ -1059,6 +1250,7 @@ export const PlayerScreen = ({
 
   const resetPlaybackForParty = useCallback(() => {
     setTriedServerIds(new Set());
+    listedCacheRef.current = null;
     resetTriedStreamflix();
     setPreferredStreamflixSourceId(null);
     setStreamflixSources([]);
@@ -1344,11 +1536,31 @@ export const PlayerScreen = ({
   // resolver debug switch is explicitly on in Settings > Playback. Normal use
   // gets the clean full-screen state below, where no provider name can appear.
   const devRailVisible = scraperDebugEnabled && !playingDownloaded;
+  const needsImdbForWebview =
+    !usingRestResolver &&
+    ((type === 'tv'
+      ? activeServer.tvUrlPattern
+      : activeServer.movieUrlPattern
+    )?.includes('{imdbId}') ??
+      false);
+  const webviewReady = !needsImdbForWebview || imdbSettled;
+  const webviewTimeoutSeconds =
+    smartPlayEnabled && !scraperDebugEnabled
+      ? activeServer.scraperTimeoutSeconds === 0
+        ? 0
+        : Math.min(
+            activeServer.scraperTimeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS,
+            SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS,
+          )
+      : activeServer.scraperTimeoutSeconds;
 
   return (
     <Box className="flex-1 bg-black">
       <StatusBar hidden />
-      {!playingDownloaded && !usingRestResolver && !waitingForHost && (
+      {!playingDownloaded &&
+        !usingRestResolver &&
+        !waitingForHost &&
+        webviewReady && (
         <WebViewScraper
           server={activeServer}
           tmdbId={item.id}
@@ -1365,7 +1577,7 @@ export const PlayerScreen = ({
           debug={scraperDebugEnabled}
           muted={!scraperDebugEnabled}
           autoTap={!scraperDebugEnabled}
-          timeoutSeconds={activeServer.scraperTimeoutSeconds}
+          timeoutSeconds={webviewTimeoutSeconds}
         />
       )}
       {scraperDebugEnabled && !usingRestResolver ? (

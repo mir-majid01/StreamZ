@@ -1,15 +1,34 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+jest.mock('@noble/ciphers/aes.js', () => ({
+  cbc: () => ({ decrypt: (b: Uint8Array) => b }),
+  gcm: () => ({ decrypt: (b: Uint8Array) => b }),
+}));
+jest.mock('@noble/ciphers/utils.js', () => ({
+  bytesToUtf8: (b: Uint8Array) => Buffer.from(b).toString('utf8'),
+  hexToBytes: (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex')),
+  utf8ToBytes: (s: string) => Uint8Array.from(Buffer.from(s, 'utf8')),
+}));
+jest.mock('@noble/hashes/sha2.js', () => ({
+  sha256: (b: Uint8Array) => b,
+}));
+
 import {
   budgetForAttempt,
   BudgetExceededError,
+  CANDIDATE_CONCURRENCY,
   deriveStage,
   FIRST_CONTACT_BUDGET_MS,
   isBudgetFailure,
   PATIENT_RETRY_CANDIDATES,
+  raceCandidateBatch,
+  RequestAbortedError,
   withinBudget,
+  type BatchCandidateOutcome,
   type StageSignals,
 } from '@/src/utils/sourceResolution';
+import { StreamflixService } from '@/src/services/StreamflixService';
 
 const ROOT = resolve(__dirname, '..');
 
@@ -86,6 +105,172 @@ describe('withinBudget', () => {
     const pending = withinBudget(() => Promise.reject(boom), 5000);
     await expect(pending).rejects.toBe(boom);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('aborts the task signal on timeout and distinguishes parent abort', async () => {
+    let seenSignal: AbortSignal | undefined;
+    const timedOut = withinBudget((signal) => {
+      seenSignal = signal;
+      return new Promise<string>(() => {});
+    }, 5000);
+    expect(seenSignal?.aborted).toBe(false);
+    jest.advanceTimersByTime(5001);
+    await expect(timedOut).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(seenSignal?.aborted).toBe(true);
+
+    const parent = new AbortController();
+    let childSignal: AbortSignal | undefined;
+    const abortedByParent = withinBudget(
+      (signal) => {
+        childSignal = signal;
+        return new Promise<string>(() => {});
+      },
+      5000,
+      parent.signal,
+    );
+    parent.abort();
+    await expect(abortedByParent).rejects.toBeInstanceOf(RequestAbortedError);
+    expect(isBudgetFailure(new RequestAbortedError())).toBe(false);
+    expect(childSignal?.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});
+
+describe('raceCandidateBatch', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('picks a higher-ranked winner if it arrives within the grace window, and aborts siblings', async () => {
+    const signals: AbortSignal[] = [];
+    const race = raceCandidateBatch<string, string>(
+      ['first', 'second', 'third'],
+      (item, signal) => {
+        signals.push(signal);
+        return new Promise<BatchCandidateOutcome<string>>((resolveOutcome) => {
+          if (item === 'second') {
+            setTimeout(() => resolveOutcome({ status: 'ok', value: 'v2' }), 50);
+          } else if (item === 'first') {
+            setTimeout(() => resolveOutcome({ status: 'ok', value: 'v1' }), 150);
+          }
+        });
+      },
+      { preferenceGraceMs: 300 },
+    );
+
+    await jest.advanceTimersByTimeAsync(50);
+    await jest.advanceTimersByTimeAsync(100);
+    const result = await race;
+    expect(result.winner).toEqual({ item: 'first', value: 'v1' });
+    expect(signals[2].aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('stops waiting for a stalled top item once the grace window passes', async () => {
+    const signals: AbortSignal[] = [];
+    const race = raceCandidateBatch<string, string>(
+      ['stalled', 'fast', 'also-stalled'],
+      (item, signal) => {
+        signals.push(signal);
+        return new Promise<BatchCandidateOutcome<string>>((resolveOutcome) => {
+          if (item === 'fast') {
+            setTimeout(() => resolveOutcome({ status: 'ok', value: 'ok-fast' }), 40);
+          }
+        });
+      },
+      { preferenceGraceMs: 300 },
+    );
+
+    await jest.advanceTimersByTimeAsync(40);
+    await jest.advanceTimersByTimeAsync(300);
+    const result = await race;
+    expect(result.winner).toEqual({ item: 'fast', value: 'ok-fast' });
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[2].aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('collects retries and misses when nothing succeeds', async () => {
+    const result = await raceCandidateBatch(['a', 'b'], async (item) =>
+      item === 'a' ? { status: 'retry' } : { status: 'miss' },
+    );
+    expect(result.winner).toBeUndefined();
+    expect(result.retries).toEqual(['a']);
+    expect(result.misses).toEqual(['b']);
+    expect(CANDIDATE_CONCURRENCY).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('StreamflixService resilience and negative caching', () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    StreamflixService.resetTransientCaches();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    StreamflixService.resetTransientCaches();
+  });
+
+  it('negative-caches a failing Vidzee master key so fallback candidates do not hammer /api-key', async () => {
+    const fetchMock = jest.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not found',
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const candidates = [
+      {
+        id: 'vidzee-hindi',
+        name: 'Hindi (Vidzee)',
+        kind: 'hls' as const,
+        uri: '',
+        headers: {},
+        subtitles: [],
+        extractor: 'vidzee' as const,
+        extractUrl: 'https://player.vidzee.wtf/api/server?id=550&sr=9',
+      },
+      {
+        id: 'vidzee-nflix',
+        name: 'Nflix (Vidzee)',
+        kind: 'hls' as const,
+        uri: '',
+        headers: {},
+        subtitles: [],
+        extractor: 'vidzee' as const,
+        extractUrl: 'https://player.vidzee.wtf/api/server?id=550&sr=0',
+      },
+    ];
+
+    const results = await Promise.all(
+      candidates.map((c) => StreamflixService.resolveSource(c)),
+    );
+    expect(results).toEqual([null, null]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const third = await StreamflixService.resolveSource(candidates[1]);
+    expect(third).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies stream URL probe responses without holding dead CDNs', async () => {
+    const responses = [
+      { ok: true, status: 200, body: { cancel: async () => {} } },
+      { ok: false, status: 502, body: { cancel: async () => {} } },
+      { ok: false, status: 403, body: { cancel: async () => {} } },
+    ];
+    global.fetch = jest.fn(async () => responses.shift()!) as unknown as typeof fetch;
+
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/ok.m3u8', {}),
+    ).resolves.toBe('ok');
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
+    ).resolves.toBe('dead');
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
+    ).resolves.toBe('uncertain');
   });
 });
 

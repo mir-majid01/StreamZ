@@ -74,7 +74,13 @@ const fetchJson = async (
   path: string,
   query?: Record<string, string>,
   timeoutMs = STREAM_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> => {
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
   const url = new URL(`${apiRoot()}${path}`);
   if (query) {
     for (const [key, value] of Object.entries(query)) {
@@ -83,6 +89,8 @@ const fetchJson = async (
   }
   log('GET', url.toString());
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url.toString(), { signal: controller.signal });
@@ -104,6 +112,7 @@ const fetchJson = async (
     return body;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', onAbort);
   }
 };
 
@@ -183,6 +192,7 @@ const mapLink = (
 
 const listSources = async (
   req: FlixQuestStreamRequest,
+  signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
   const query: Record<string, string> = {
     tmdbId: String(req.tmdbId),
@@ -195,7 +205,7 @@ const listSources = async (
     query.episode = String(req.episode ?? 1);
   }
   log('stream', req.mediaType, req.tmdbId, req.providerId);
-  const body = await fetchJson(path, query);
+  const body = await fetchJson(path, query, STREAM_TIMEOUT_MS, signal);
   const rawLinks = body.links;
   if (!Array.isArray(rawLinks)) return [];
   return rawLinks

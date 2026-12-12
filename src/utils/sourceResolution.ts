@@ -51,22 +51,73 @@ export class BudgetExceededError extends Error {
   }
 }
 
+export class RequestAbortedError extends Error {
+  constructor() {
+    super('Attempt aborted');
+    this.name = 'AbortError';
+  }
+}
+
 /**
- * Run `task` with a wall-clock budget. The task itself is not cancellable (a
- * caller that can abort should pass its own signal), so a late result is simply
- * dropped: the returned promise has already rejected and whatever the task
- * eventually resolves to is discarded rather than applied to a newer attempt.
+ * Run `task` with a wall-clock budget and pass it an `AbortSignal` that aborts
+ * if the budget expires or `parentSignal` aborts, so underlying `fetch` calls
+ * tear down immediately instead of lingering in the socket pool. Callers that
+ * ignore the signal remain supported; their late results are still dropped.
  */
-export function withinBudget<T>(task: () => Promise<T>, budgetMs: number): Promise<T> {
+export function withinBudget<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  budgetMs: number,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  if (parentSignal?.aborted) {
+    return Promise.reject(new RequestAbortedError());
+  }
+  const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new BudgetExceededError(budgetMs)), budgetMs);
-    task().then(
-      (value) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
         clearTimeout(timer);
+        timer = undefined;
+      }
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    };
+    const onParentAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(new RequestAbortedError());
+    };
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(new BudgetExceededError(budgetMs));
+    }, budgetMs);
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    let pending: Promise<T>;
+    try {
+      pending = task(controller.signal);
+    } catch (error: unknown) {
+      settled = true;
+      cleanup();
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    pending.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(value);
       },
       (error: unknown) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(error instanceof Error ? error : new Error(String(error)));
       },
     );
@@ -116,4 +167,174 @@ export function budgetForAttempt(attempt: number, patientMs: number): number {
  * — the exact wait this change exists to shorten.
  */
 export const PATIENT_RETRY_CANDIDATES = 1;
+
+/** Max concurrent candidate checks per batch so dead hosts fail together. */
+export const CANDIDATE_CONCURRENCY = 4;
+
+export type BatchCandidateOutcome<R> =
+  | { status: 'ok'; value: R }
+  | { status: 'miss' }
+  | { status: 'retry' }
+  | { status: 'error'; error: Error };
+
+export interface BatchRaceResult<T, R> {
+  winner?: { item: T; value: R };
+  retries: T[];
+  misses: T[];
+  error?: Error;
+}
+
+/**
+ * Run a ranked slice of candidates concurrently and pick the best-ranked winner
+ * quickly. Index `0` wins immediately when it succeeds; a lower-ranked hit waits
+ * at most `preferenceGraceMs` for any still-pending higher-ranked item, then
+ * aborts the rest of the batch.
+ */
+export function raceCandidateBatch<T, R>(
+  items: readonly T[],
+  run: (item: T, signal: AbortSignal) => Promise<BatchCandidateOutcome<R>>,
+  options: { preferenceGraceMs?: number; parentSignal?: AbortSignal } = {},
+): Promise<BatchRaceResult<T, R>> {
+  const { preferenceGraceMs = 300, parentSignal } = options;
+  if (items.length === 0) {
+    return Promise.resolve({ retries: [], misses: [] });
+  }
+  if (parentSignal?.aborted) {
+    return Promise.resolve({
+      retries: [],
+      misses: [],
+      error: new RequestAbortedError(),
+    });
+  }
+
+  const batchController = new AbortController();
+  return new Promise<BatchRaceResult<T, R>>((resolve) => {
+    const outcomes: (BatchCandidateOutcome<R> | undefined)[] = new Array(
+      items.length,
+    );
+    let remaining = items.length;
+    let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    };
+
+    const collectResult = (winnerIndex?: number): BatchRaceResult<T, R> => {
+      const retries: T[] = [];
+      const misses: T[] = [];
+      let firstError: Error | undefined;
+      for (let i = 0; i < items.length; i += 1) {
+        const o = outcomes[i];
+        if (!o) continue;
+        if (o.status === 'retry') retries.push(items[i]);
+        else if (o.status === 'miss') misses.push(items[i]);
+        else if (o.status === 'error' && !firstError) firstError = o.error;
+      }
+      return {
+        ...(winnerIndex != null && outcomes[winnerIndex]?.status === 'ok'
+          ? {
+              winner: {
+                item: items[winnerIndex],
+                value: (outcomes[winnerIndex] as { status: 'ok'; value: R }).value,
+              },
+            }
+          : {}),
+        retries,
+        misses,
+        ...(winnerIndex == null && firstError ? { error: firstError } : {}),
+      };
+    };
+
+    const finishWithWinner = (winnerIndex: number) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      batchController.abort();
+      resolve(collectResult(winnerIndex));
+    };
+
+    const firstOkIndex = (): number | undefined => {
+      for (let i = 0; i < items.length; i += 1) {
+        if (outcomes[i]?.status === 'ok') return i;
+      }
+      return undefined;
+    };
+
+    const allEarlierSettledWithoutOk = (index: number): boolean => {
+      for (let i = 0; i < index; i += 1) {
+        if (!outcomes[i]) return false;
+      }
+      return true;
+    };
+
+    const onParentAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      batchController.abort();
+      resolve({ retries: [], misses: [], error: new RequestAbortedError() });
+    };
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+    const evaluate = () => {
+      if (settled) return;
+      const bestOk = firstOkIndex();
+      if (bestOk != null) {
+        if (allEarlierSettledWithoutOk(bestOk) || preferenceGraceMs <= 0) {
+          finishWithWinner(bestOk);
+          return;
+        }
+        if (graceTimer === undefined) {
+          graceTimer = setTimeout(() => {
+            const currentBest = firstOkIndex();
+            if (currentBest != null) finishWithWinner(currentBest);
+          }, preferenceGraceMs);
+        }
+        return;
+      }
+      if (remaining === 0) {
+        settled = true;
+        cleanup();
+        resolve(collectResult());
+      }
+    };
+
+    items.forEach((item, index) => {
+      let pending: Promise<BatchCandidateOutcome<R>>;
+      try {
+        pending = run(item, batchController.signal);
+      } catch (error) {
+        outcomes[index] = {
+          status: 'error',
+          error: error instanceof Error ? error : new Error(String(error)),
+        };
+        remaining -= 1;
+        evaluate();
+        return;
+      }
+      pending.then(
+        (outcome) => {
+          if (settled) return;
+          outcomes[index] = outcome;
+          remaining -= 1;
+          evaluate();
+        },
+        (error: unknown) => {
+          if (settled) return;
+          outcomes[index] = {
+            status: 'error',
+            error: error instanceof Error ? error : new Error(String(error)),
+          };
+          remaining -= 1;
+          evaluate();
+        },
+      );
+    });
+  });
+}
 

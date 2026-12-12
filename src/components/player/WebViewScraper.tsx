@@ -882,6 +882,10 @@ export const WebViewScraper = ({
   const [webViewKey, setWebViewKey] = useState(0);
   const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasExtractedDataRef = useRef(false);
+  const onLoadingRef = useRef(onLoading);
+  onLoadingRef.current = onLoading;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const timeoutMs =
     (timeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS) * 1000;
 
@@ -910,12 +914,31 @@ export const WebViewScraper = ({
     [timeoutMs, muteMedia, shouldAutoTap],
   );
 
-  // Reset the WebView when the target changes.
+  // Reset the WebView and arm the overall deadline as soon as loading begins
+  // so a stalled embed page cannot hang forever before `onLoadEnd` fires.
   useEffect(() => {
     hasExtractedDataRef.current = false;
     log('loading embed:', embedUrl);
     setWebViewKey((prev) => prev + 1);
-  }, [embedUrl]);
+    if (loadingTimerRef.current) {
+      clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+    if (timeoutMs <= 0) return;
+    loadingTimerRef.current = setTimeout(() => {
+      if (!hasExtractedDataRef.current) {
+        log(`timeout after ${timeoutMs}ms - no stream found`);
+        onLoadingRef.current?.(false);
+        onErrorRef.current?.('Timed out while finding a stream.');
+      }
+    }, timeoutMs);
+    return () => {
+      if (loadingTimerRef.current) {
+        clearTimeout(loadingTimerRef.current);
+        loadingTimerRef.current = null;
+      }
+    };
+  }, [embedUrl, timeoutMs]);
 
   const emitExtracted = useCallback(
     (url: string, isWebM: boolean) => {
@@ -969,22 +992,9 @@ export const WebViewScraper = ({
     onLoading?.(true);
   }, [onLoading]);
 
-  // On load end, arm a timeout: if nothing was extracted, give up. This is
-  // deliberately independent of `debug` (visibility) — a `0`/negative
-  // `timeoutSeconds` (per-server "no timeout") is what actually disables
-  // it, e.g. to leave time to solve a captcha by hand.
   const handleLoadEnd = useCallback(() => {
     log('load end');
-    if (loadingTimerRef.current) clearTimeout(loadingTimerRef.current);
-    if (timeoutMs <= 0) return;
-    loadingTimerRef.current = setTimeout(() => {
-      if (!hasExtractedDataRef.current) {
-        log(`timeout after ${timeoutMs}ms - no stream found`);
-        onLoading?.(false);
-        onError?.('Timed out while finding a stream.');
-      }
-    }, timeoutMs);
-  }, [timeoutMs, onLoading, onError]);
+  }, []);
 
   const handleError = useCallback(
     (event: WebViewErrorEvent) => {
