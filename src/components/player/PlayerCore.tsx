@@ -29,8 +29,8 @@ import Video, {
 } from 'react-native-video';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
-import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
+import { PlaybackOrb } from '@/src/components/player/PlaybackLoader';
 import { PlayerControls } from '@/src/components/player/PlayerControls';
 import { PlayerEpisodeDrawer } from '@/src/components/player/PlayerEpisodeDrawer';
 import { PlayerLockOverlay } from '@/src/components/player/PlayerLockOverlay';
@@ -1431,7 +1431,7 @@ export const PlayerCore = ({
 
       {status === 'loading' && (
         <Center style={StyleSheet.absoluteFill} pointerEvents="none">
-          <Spinner size="large" color="#E50914" />
+          <PlaybackOrb />
         </Center>
       )}
 

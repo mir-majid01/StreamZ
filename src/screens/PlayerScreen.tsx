@@ -8,7 +8,6 @@ import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
 import { Icon } from '@/components/ui/icon';
-import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import {
   Toast,
@@ -17,6 +16,7 @@ import {
   useToast,
 } from '@/components/ui/toast';
 import { Focusable } from '@/src/components/Focusable';
+import { PlaybackLoader } from '@/src/components/player/PlaybackLoader';
 import { PlayerCore } from '@/src/components/player/PlayerCore';
 import { useImmersivePlayerChrome } from '@/src/components/player/useImmersivePlayerChrome';
 import { ServerLoadingSideNav } from '@/src/components/player/ServerLoadingSideNav';
@@ -119,7 +119,10 @@ const DEV_NAV_RAIL_WIDTH = 256;
 const PLAYBACK_STARTUP_BUDGET_MS = 12_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
-const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 20;
+const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 14;
+
+/** How many WebView servers to race concurrently during Smart Play failover. */
+const WEBVIEW_RACE_CONCURRENCY = 3;
 
 /**
  * How long the resolver waits for the IMDb id before listing without it.
@@ -154,7 +157,17 @@ export const PlayerScreen = ({
   // sleep during playback (or while paused/buffering). Released on unmount.
   useKeepAwake('flick-player');
 
-  const { servers, activeServer, setActive } = useServers();
+  const { servers, activeServer: configuredServer, setActive } = useServers();
+  // Session-only active server override used by automatic Smart Play failover
+  // so cycling fallback servers never overwrites the user's saved primary server.
+  const [sessionServerId, setSessionServerId] = useState<string | null>(null);
+  const activeServer = useMemo(
+    () =>
+      (sessionServerId
+        ? servers.find((s) => s.id === sessionServerId)
+        : undefined) ?? configuredServer,
+    [servers, sessionServerId, configuredServer],
+  );
   const {
     jobs,
     getJob,
@@ -434,7 +447,10 @@ export const PlayerScreen = ({
   }, [stopLocalPlayback]);
 
   const onExtracted = useCallback(
-    ({ videoUrl: url }: ExtractedStream) => {
+    (
+      { videoUrl: url }: ExtractedStream,
+      winningServer = activeServer,
+    ) => {
       // Debug mode: a stream request was intercepted, confirming the page
       // itself is now actually playing the video — but deliberately don't
       // hand off to the native `PlayerCore`. Some streams that fail (DRM,
@@ -446,6 +462,10 @@ export const PlayerScreen = ({
         setDebugStreamFound(true);
         return;
       }
+      if (resolvedRef.current) return;
+      if (winningServer.id !== activeServer.id) {
+        setSessionServerId(winningServer.id);
+      }
       finish({
         uri: url,
         // Explicit MIME hint for HLS; react-native-video otherwise infers
@@ -456,7 +476,7 @@ export const PlayerScreen = ({
         type: url.includes('.m3u8') ? 'm3u8' : undefined,
         // Default the request origin to the selected server, which many
         // stream hosts require (403 otherwise).
-        headers: playbackHeadersFor(activeServer),
+        headers: playbackHeadersFor(winningServer),
       });
       publishHostSource(url);
     },
@@ -464,13 +484,12 @@ export const PlayerScreen = ({
   );
 
   // Shared by manual server switching (Settings > Server, in-player) and
-  // automatic failover below: resets resolution state and points `useServers`
-  // at a different server, re-arming `WebViewScraper` to resolve against it.
-  // `resumeFromSeconds` re-seeds `effectiveResumeFrom` so a switch resumes
-  // near wherever playback was, instead of restarting from 0.
+  // automatic failover below: resets resolution state and points this Player
+  // session at a different server, re-arming resolution against it.
   const switchToServer = useCallback(
-    (id: string, resumeFromSeconds: number) => {
-      setActive(id);
+    (id: string, resumeFromSeconds: number, opts?: { persist?: boolean }) => {
+      if (opts?.persist) setActive(id);
+      setSessionServerId(id);
       listedCacheRef.current = null;
       triedStreamflixIdsRef.current = new Set();
       setTriedStreamflixIds(new Set());
@@ -490,32 +509,28 @@ export const PlayerScreen = ({
   );
 
   // User-initiated switch (in-player Settings > Server, or Server Settings
-  // itself) — always starts a fresh failover cycle from the chosen server.
+  // itself) — persists the chosen server and starts a fresh failover cycle.
   const handleSelectServer = useCallback(
     (id: string, resumeFromSeconds: number) => {
       if (id === activeServer.id) return;
       setTriedServerIds(new Set());
       setLastFailure(null);
-      switchToServer(id, resumeFromSeconds);
+      switchToServer(id, resumeFromSeconds, { persist: true });
     },
     [activeServer.id, switchToServer],
   );
 
-  // Failure-driven: mark the current server as tried and move on to the
-  // first server in the list not yet tried this cycle. Once every server
-  // has failed, fall through to the "No video available" empty state.
-  //
-  // With Smart Play off this stops at the server that failed instead of
-  // quietly moving on, so the user's chosen server is never swapped out from
-  // under them — they can still switch by hand, and the empty state explains
-  // that only this server was tried.
+  // Failure-driven: mark the current server (or failed batch) as tried and move
+  // on to the first server not yet tried this cycle without persisting the
+  // fallback over the user's primary server.
   const tryNextServer = useCallback(
-    (resumeFromSeconds: number) => {
+    (resumeFromSeconds: number, extraTriedIds: readonly string[] = []) => {
       if (!smartPlayEnabled) {
         setNoSource(true);
         return;
       }
       const updated = new Set(triedServerIds).add(activeServer.id);
+      for (const extraId of extraTriedIds) updated.add(extraId);
       const next = servers.find((s) => !updated.has(s.id));
       setTriedServerIds(updated);
       if (!next) {
@@ -537,13 +552,16 @@ export const PlayerScreen = ({
   // up — no sample-URL fallback either way. Callers who want a specific
   // pre-resolved stream should push `Player` with a `localSourceId` (for
   // downloads) instead.
-  const onScrapeError = useCallback(() => {
-    // Nothing has played yet at the resolution stage — carry forward
-    // whatever resume position was already queued (continue-watching's
-    // original position, or one queued by a prior switch this cycle)
-    // instead of clobbering it with 0.
-    tryNextServer(effectiveResumeFrom ?? 0);
-  }, [tryNextServer, effectiveResumeFrom]);
+  const onScrapeError = useCallback(
+    (failedBatchIds: readonly string[] = []) => {
+      // Nothing has played yet at the resolution stage — carry forward
+      // whatever resume position was already queued (continue-watching's
+      // original position, or one queued by a prior switch this cycle)
+      // instead of clobbering it with 0.
+      tryNextServer(effectiveResumeFrom ?? 0, failedBatchIds);
+    },
+    [tryNextServer, effectiveResumeFrom],
+  );
 
   const usingStreamflix = isStreamflixServer(activeServer);
   const usingFlixquest = isFlixQuestServer(activeServer);
@@ -839,6 +857,7 @@ export const PlayerScreen = ({
               end += 1;
             }
             setTryingStreamflixSource({ id: batch[0].id, name: batch[0].name });
+            const deadDirectIds = new Set<string>();
             const race = await raceCandidateBatch<
               StreamflixSource,
               StreamflixSource
@@ -851,7 +870,9 @@ export const PlayerScreen = ({
                   batchSignal,
                 );
                 if (status === 'ok') return { status: 'ok', value: candidate };
-                if (status === 'uncertain' && !fallbackUncertainDirect) {
+                if (status === 'dead') {
+                  deadDirectIds.add(candidate.id);
+                } else if (!fallbackUncertainDirect) {
                   fallbackUncertainDirect = candidate;
                 }
                 return { status: 'miss' };
@@ -861,7 +882,9 @@ export const PlayerScreen = ({
             if (cancelled || resolvedRef.current) return;
             if (race.winner?.value.uri) {
               for (const miss of race.misses) {
-                markTriedStreamflixRef.current(miss.id);
+                if (deadDirectIds.has(miss.id)) {
+                  markTriedStreamflixRef.current(miss.id);
+                }
               }
               setTryingStreamflixSource(null);
               playResolvedSourceRef.current(race.winner.value);
@@ -869,7 +892,9 @@ export const PlayerScreen = ({
               if (outcome === 'stop') return;
             }
             for (const miss of race.misses) {
-              markTriedStreamflixRef.current(miss.id);
+              if (deadDirectIds.has(miss.id)) {
+                markTriedStreamflixRef.current(miss.id);
+              }
             }
             cursor = end;
             continue;
@@ -1178,6 +1203,7 @@ export const PlayerScreen = ({
    * "a clear error with a retry", not an apology the user has to leave.
    */
   const handleRetry = useCallback(() => {
+    setSessionServerId(null);
     setTriedServerIds(new Set());
     listedCacheRef.current = null;
     resetTriedStreamflix();
@@ -1200,6 +1226,7 @@ export const PlayerScreen = ({
     (nextSeason: number, ep: Episode) => {
       const nextEpisode = ep.episode_number;
       if (season === nextSeason && episode === nextEpisode) return;
+      setSessionServerId(null);
       setTriedServerIds(new Set());
       listedCacheRef.current = null;
       resetTriedStreamflix();
@@ -1227,6 +1254,7 @@ export const PlayerScreen = ({
   const applyPartyEpisode = useCallback(
     (nextSeason: number, nextEpisode: number) => {
       if (season === nextSeason && episode === nextEpisode) return;
+      setSessionServerId(null);
       setTriedServerIds(new Set());
       listedCacheRef.current = null;
       resetTriedStreamflix();
@@ -1249,6 +1277,7 @@ export const PlayerScreen = ({
   );
 
   const resetPlaybackForParty = useCallback(() => {
+    setSessionServerId(null);
     setTriedServerIds(new Set());
     listedCacheRef.current = null;
     resetTriedStreamflix();
@@ -1408,6 +1437,51 @@ export const PlayerScreen = ({
     [navigation],
   );
 
+  const webviewBatch = useMemo(() => {
+    if (playingDownloaded || usingRestResolver || waitingForHost || source || noSource) {
+      return [];
+    }
+    if (!smartPlayEnabled || scraperDebugEnabled) {
+      return activeServer.id ? [activeServer] : [];
+    }
+    const candidates = servers.filter(
+      (s) =>
+        !triedServerIds.has(s.id) &&
+        !isStreamflixServer(s) &&
+        !isFlixQuestServer(s),
+    );
+    const ordered = candidates.some((s) => s.id === activeServer.id)
+      ? [activeServer, ...candidates.filter((s) => s.id !== activeServer.id)]
+      : candidates;
+    return ordered.slice(0, WEBVIEW_RACE_CONCURRENCY);
+  }, [
+    playingDownloaded,
+    usingRestResolver,
+    waitingForHost,
+    source,
+    noSource,
+    smartPlayEnabled,
+    scraperDebugEnabled,
+    activeServer,
+    servers,
+    triedServerIds,
+  ]);
+
+  const failedWebviewIdsRef = useRef<Set<string>>(new Set());
+  const webviewBatchKey = webviewBatch.map((s) => s.id).join(',');
+  useEffect(() => {
+    failedWebviewIdsRef.current = new Set();
+  }, [webviewBatchKey]);
+
+  const handleBatchScrapeError = useCallback(
+    (serverId: string) => {
+      failedWebviewIdsRef.current.add(serverId);
+      if (failedWebviewIdsRef.current.size < webviewBatch.length) return;
+      onScrapeError(webviewBatch.map((s) => s.id));
+    },
+    [webviewBatch, onScrapeError],
+  );
+
   if (source) {
     return (
       <PlayerCore
@@ -1454,19 +1528,19 @@ export const PlayerScreen = ({
     return (
       <Box className="flex-1 bg-black">
         <StatusBar hidden />
-        <Center className="flex-1 px-8">
-          <Spinner size="large" color="#E50914" />
-          <Text size="lg" bold className="mt-4 text-center text-foreground">
-            Host is picking something else…
-          </Text>
-          <Text size="sm" className="mt-2 text-center text-muted-foreground">
-            Stay in the room. Playback starts when they choose a title.
-          </Text>
-        </Center>
+        <PlaybackLoader
+          title="Host is picking something else…"
+          subtitle="Stay in the room. Playback starts when they choose a title."
+        />
         <Pressable
           onPress={handleLeaveParty}
           hitSlop={16}
-          style={{ position: 'absolute', top: 24, left: 16, zIndex: 10 }}
+          style={{
+            position: 'absolute',
+            top: 24,
+            left: Math.max(insets.left, 16),
+            zIndex: 10,
+          }}
         >
           <Icon as={ArrowLeft} size="xl" className="text-foreground" />
         </Pressable>
@@ -1481,10 +1555,8 @@ export const PlayerScreen = ({
         <Center
           className="flex-1"
           style={{
-            paddingTop: insets.top + 16,
-            paddingBottom: insets.bottom + 16,
-            paddingLeft: insets.left + 72,
-            paddingRight: insets.right + 16,
+            paddingVertical: 16,
+            paddingHorizontal: 32,
           }}
         >
           <Icon
@@ -1524,7 +1596,12 @@ export const PlayerScreen = ({
         <Pressable
           onPress={() => navigation.goBack()}
           hitSlop={16}
-          style={{ position: 'absolute', top: 24, left: 16, zIndex: 10 }}
+          style={{
+            position: 'absolute',
+            top: 24,
+            left: Math.max(insets.left, 16),
+            zIndex: 10,
+          }}
         >
           <Icon as={ArrowLeft} size="xl" className="text-foreground" />
         </Pressable>
@@ -1536,50 +1613,46 @@ export const PlayerScreen = ({
   // resolver debug switch is explicitly on in Settings > Playback. Normal use
   // gets the clean full-screen state below, where no provider name can appear.
   const devRailVisible = scraperDebugEnabled && !playingDownloaded;
-  const needsImdbForWebview =
-    !usingRestResolver &&
-    ((type === 'tv'
-      ? activeServer.tvUrlPattern
-      : activeServer.movieUrlPattern
-    )?.includes('{imdbId}') ??
-      false);
+  const needsImdbForWebview = webviewBatch.some((srv) => {
+    const pattern = type === 'tv' ? srv.tvUrlPattern : srv.movieUrlPattern;
+    return Boolean(pattern?.includes('{imdbId}'));
+  });
   const webviewReady = !needsImdbForWebview || imdbSettled;
-  const webviewTimeoutSeconds =
+  const webviewTimeoutFor = (srv: typeof activeServer) =>
     smartPlayEnabled && !scraperDebugEnabled
-      ? activeServer.scraperTimeoutSeconds === 0
+      ? srv.scraperTimeoutSeconds === 0
         ? 0
         : Math.min(
-            activeServer.scraperTimeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS,
+            srv.scraperTimeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS,
             SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS,
           )
-      : activeServer.scraperTimeoutSeconds;
+      : srv.scraperTimeoutSeconds;
 
   return (
     <Box className="flex-1 bg-black">
       <StatusBar hidden />
-      {!playingDownloaded &&
-        !usingRestResolver &&
-        !waitingForHost &&
-        webviewReady && (
-        <WebViewScraper
-          server={activeServer}
-          tmdbId={item.id}
-          imdbId={imdbId}
-          type={type}
-          season={season}
-          episode={episode}
-          // Use the raw item title (not the episode-suffixed display `title`
-          // state) so servers with a `{slug}` in their URL pattern always
-          // slugify the show/movie name, not "Show — Episode Name".
-          title={getTitle(item)}
-          onDataExtracted={onExtracted}
-          onError={onScrapeError}
-          debug={scraperDebugEnabled}
-          muted={!scraperDebugEnabled}
-          autoTap={!scraperDebugEnabled}
-          timeoutSeconds={webviewTimeoutSeconds}
-        />
-      )}
+      {webviewReady &&
+        webviewBatch.map((srv) => (
+          <WebViewScraper
+            key={srv.id}
+            server={srv}
+            tmdbId={item.id}
+            imdbId={imdbId}
+            type={type}
+            season={season}
+            episode={episode}
+            // Use the raw item title (not the episode-suffixed display `title`
+            // state) so servers with a `{slug}` in their URL pattern always
+            // slugify the show/movie name, not "Show — Episode Name".
+            title={getTitle(item)}
+            onDataExtracted={(data) => onExtracted(data, srv)}
+            onError={() => handleBatchScrapeError(srv.id)}
+            debug={scraperDebugEnabled}
+            muted={!scraperDebugEnabled}
+            autoTap={!scraperDebugEnabled}
+            timeoutSeconds={webviewTimeoutFor(srv)}
+          />
+        ))}
       {scraperDebugEnabled && !usingRestResolver ? (
         // Debug: keep the WebView visible/interactive — once a stream is
         // found we deliberately keep showing it (see `onExtracted`) instead
@@ -1597,27 +1670,11 @@ export const PlayerScreen = ({
           </Text>
         </Center>
       ) : (
-        <Center
-          className="flex-1"
-          style={{
-            paddingTop: insets.top + 16,
-            paddingBottom: insets.bottom + 16,
-            // Clear the back arrow on the left, and the diagnostics rail on the
-            // right when it is up: "centred" only reads as centred inside the
-            // area the user can actually see.
-            paddingLeft: insets.left + 72,
-            paddingRight:
-              insets.right + (devRailVisible ? DEV_NAV_RAIL_WIDTH + 16 : 16),
-          }}
-        >
-          <Spinner size="large" color="#E50914" />
-          <Text size="lg" bold className="mt-4 text-center text-foreground">
-            Preparing playback…
-          </Text>
-          <Text size="sm" className="mt-2 text-center text-muted-foreground">
-            {progressLine}
-          </Text>
-        </Center>
+        <PlaybackLoader
+          title="Preparing playback…"
+          subtitle={progressLine}
+          rightOffset={devRailVisible ? DEV_NAV_RAIL_WIDTH : 0}
+        />
       )}
       {devRailVisible && (
         <ServerLoadingSideNav
@@ -1651,7 +1708,12 @@ export const PlayerScreen = ({
       <Pressable
         onPress={() => navigation.goBack()}
         hitSlop={16}
-        style={{ position: 'absolute', top: 24, left: 16, zIndex: 10 }}
+        style={{
+          position: 'absolute',
+          top: 24,
+          left: Math.max(insets.left, 16),
+          zIndex: 10,
+        }}
       >
         <Icon as={ArrowLeft} size="xl" className="text-foreground" />
       </Pressable>

@@ -175,6 +175,19 @@ export const STREAMFLIX_SERVER: PlaybackServer = {
 const isLegacyMoviebox = (server: { id?: string; resolver?: string }) =>
   server.id === 'moviebox' || server.resolver === 'moviebox';
 
+/**
+ * Upstream built-in servers whose domains no longer resolve (`vidsrc.sbs`,
+ * `www.cineplay.to`, `player.videasy.to`) or redirect title embeds to a generic
+ * homepage (`cinejoy.to` -> `cinejoy.pk/`). Excluding them prevents 20s waits
+ * and homepage trailer/wrong-movie matches during Smart Play failover.
+ */
+const DEAD_UPSTREAM_SERVER_IDS = new Set([
+  'vidsrc',
+  'cineplay',
+  'videasy',
+  'cinejoy',
+]);
+
 const withLocalResolvers = (
   list: PlaybackServer[],
   flixQuestServers: PlaybackServer[],
@@ -183,6 +196,7 @@ const withLocalResolvers = (
     (s) =>
       s.id !== STREAMFLIX_SERVER.id &&
       !isLegacyMoviebox(s) &&
+      !DEAD_UPSTREAM_SERVER_IDS.has(s.id) &&
       s.resolver !== 'streamflix' &&
       !isFlixQuestServer(s),
   );
@@ -360,7 +374,9 @@ export const ServersProvider = ({ children }: { children: ReactNode }) => {
           });
         setCustomServers(custom.filter((s) => !isLegacyMoviebox(s)));
         const nextActive =
-          parsed.activeId === 'moviebox' || parsed.activeId === 'moviebox.ph'
+          parsed.activeId === 'moviebox' ||
+          parsed.activeId === 'moviebox.ph' ||
+          (parsed.activeId != null && DEAD_UPSTREAM_SERVER_IDS.has(parsed.activeId))
             ? STREAMFLIX_SERVER_ID
             : (parsed.activeId ?? '');
         setActiveId(nextActive);

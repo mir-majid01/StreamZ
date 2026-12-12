@@ -256,21 +256,40 @@ describe('StreamflixService resilience and negative caching', () => {
 
   it('classifies stream URL probe responses without holding dead CDNs', async () => {
     const responses = [
-      { ok: true, status: 200, body: { cancel: async () => {} } },
+      { ok: true, status: 206, body: { cancel: async () => {} } },
       { ok: false, status: 502, body: { cancel: async () => {} } },
       { ok: false, status: 403, body: { cancel: async () => {} } },
+      { ok: false, status: 416, body: { cancel: async () => {} } },
     ];
-    global.fetch = jest.fn(async () => responses.shift()!) as unknown as typeof fetch;
+    const fetchMock = jest.fn(async () => responses.shift()!);
+    global.fetch = fetchMock as unknown as typeof fetch;
 
     await expect(
-      StreamflixService.probeStreamUrl('https://cdn.example/ok.m3u8', {}),
+      StreamflixService.probeStreamUrl('https://cdn.example/ok.mp4', {}),
     ).resolves.toBe('ok');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://cdn.example/ok.mp4',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Range: 'bytes=0-1023' }),
+      }),
+    );
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
     ).resolves.toBe('dead');
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
     ).resolves.toBe('uncertain');
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/tiny.m3u8', {}),
+    ).resolves.toBe('uncertain');
+  });
+
+  it('keeps automatic failover session-scoped without overwriting the saved server', () => {
+    const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
+    expect(player).toContain('if (opts?.persist) setActive(id);');
+    expect(player).toContain('switchToServer(id, resumeFromSeconds, { persist: true });');
+    expect(player).toContain('switchToServer(next.id, resumeFromSeconds);');
+    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 3');
   });
 });
 

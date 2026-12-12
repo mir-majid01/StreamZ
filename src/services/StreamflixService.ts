@@ -29,7 +29,7 @@ const REQUEST_TIMEOUT_MS = 10000;
 const VIDROCK_LIST_TIMEOUT_MS = 8000;
 const VIDZEE_KEY_TIMEOUT_MS = 6000;
 const VIDZEE_KEY_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 2500;
+const PROBE_TIMEOUT_MS = 4000;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 
@@ -190,6 +190,7 @@ const probeStreamUrl = async (
       headers: {
         'User-Agent': USER_AGENT,
         Accept: '*/*',
+        Range: 'bytes=0-1023',
         ...headers,
       },
       signal: controller.signal,
@@ -198,7 +199,9 @@ const probeStreamUrl = async (
     void res.body?.cancel?.().catch(() => {});
     controller.abort();
     if (res.ok) return 'ok';
-    if (res.status === 403 || res.status === 405) return 'uncertain';
+    if (res.status === 403 || res.status === 405 || res.status === 416) {
+      return 'uncertain';
+    }
     return 'dead';
   } catch (error) {
     if (isAbortError(error)) return 'timeout';

@@ -117,14 +117,15 @@ const buildInjectedJavaScript = (
   var VIDEO_RE = /\\.(m3u8|mpd|mp4|webm|mkv)($|\\?)/i;
   var VIDEO_HINT_RE = /m3u8|mpegurl|\\.mpd($|\\?)/i;
   var SKIP_RE = /\\.(jpe?g|png|gif|webp|svg|ico|css|woff2?|js|vtt|srt)($|\\?)/i;
-  var SKIP_HOST_RE = /image\\.tmdb\\.org|wsrv\\.nl|googletagmanager|doubleclick|adsystem|google-analytics|clarity\\.ms|yandex/i;
+  var SKIP_HOST_RE = /image\\.tmdb\\.org|wsrv\\.nl|googletagmanager|doubleclick|adsystem|google-analytics|clarity\\.ms|yandex|googlesyndication|adserver|exoclick|popads|juicyads|trafficjunky|hilltopads/i;
+  var SKIP_AD_RE = /(?:^|[/?&._-])(vast|vpaid|preroll|trailer|teaser|sample)(?:$|[/?&._-])/i;
   function isStreamFound() { return !!window.__flickStreamFound; }
 
   function isHttpUrl(url) {
     return typeof url === 'string' && /^https?:\\/\\//i.test(url);
   }
   function isSkippable(url) {
-    return !isHttpUrl(url) || SKIP_RE.test(url) || SKIP_HOST_RE.test(url);
+    return !isHttpUrl(url) || SKIP_RE.test(url) || SKIP_HOST_RE.test(url) || SKIP_AD_RE.test(url);
   }
   function emitVideo(url, source) {
     if (isStreamFound() || isSkippable(url)) return;
@@ -244,6 +245,7 @@ const buildInjectedJavaScript = (
       var v = nodes[i];
       var url = v.currentSrc || v.getAttribute('src') || '';
       if (!url || url.indexOf('blob:') === 0) continue;
+      if (v.duration > 0 && v.duration < 90 && !VIDEO_HINT_RE.test(url)) continue;
       reportIfVideo(url, 'video.currentSrc');
       if (!v.paused && isHttpUrl(url) && !isSkippable(url) &&
           url.split('#')[0] !== location.href.split('#')[0]) {
@@ -882,6 +884,7 @@ export const WebViewScraper = ({
   const [webViewKey, setWebViewKey] = useState(0);
   const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasExtractedDataRef = useRef(false);
+  const settledRef = useRef(false);
   const onLoadingRef = useRef(onLoading);
   onLoadingRef.current = onLoading;
   const onErrorRef = useRef(onError);
@@ -914,10 +917,22 @@ export const WebViewScraper = ({
     [timeoutMs, muteMedia, shouldAutoTap],
   );
 
+  const failScrape = useCallback((reason: string) => {
+    if (hasExtractedDataRef.current || settledRef.current) return;
+    settledRef.current = true;
+    if (loadingTimerRef.current) {
+      clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+    onLoadingRef.current?.(false);
+    onErrorRef.current?.(reason);
+  }, []);
+
   // Reset the WebView and arm the overall deadline as soon as loading begins
   // so a stalled embed page cannot hang forever before `onLoadEnd` fires.
   useEffect(() => {
     hasExtractedDataRef.current = false;
+    settledRef.current = false;
     log('loading embed:', embedUrl);
     setWebViewKey((prev) => prev + 1);
     if (loadingTimerRef.current) {
@@ -926,10 +941,9 @@ export const WebViewScraper = ({
     }
     if (timeoutMs <= 0) return;
     loadingTimerRef.current = setTimeout(() => {
-      if (!hasExtractedDataRef.current) {
+      if (!hasExtractedDataRef.current && !settledRef.current) {
         log(`timeout after ${timeoutMs}ms - no stream found`);
-        onLoadingRef.current?.(false);
-        onErrorRef.current?.('Timed out while finding a stream.');
+        failScrape('Timed out while finding a stream.');
       }
     }, timeoutMs);
     return () => {
@@ -938,12 +952,13 @@ export const WebViewScraper = ({
         loadingTimerRef.current = null;
       }
     };
-  }, [embedUrl, timeoutMs]);
+  }, [embedUrl, timeoutMs, failScrape]);
 
   const emitExtracted = useCallback(
     (url: string, isWebM: boolean) => {
-      if (hasExtractedDataRef.current) return;
+      if (hasExtractedDataRef.current || settledRef.current) return;
       hasExtractedDataRef.current = true;
+      settledRef.current = true;
       if (loadingTimerRef.current) {
         clearTimeout(loadingTimerRef.current);
         loadingTimerRef.current = null;
@@ -1000,14 +1015,34 @@ export const WebViewScraper = ({
     (event: WebViewErrorEvent) => {
       const { nativeEvent } = event;
       log('WebView error:', nativeEvent.code, nativeEvent.description);
-      if (loadingTimerRef.current) {
-        clearTimeout(loadingTimerRef.current);
-        loadingTimerRef.current = null;
-      }
-      onLoading?.(false);
-      onError?.('WebView load error');
+      failScrape('WebView load error');
     },
-    [onLoading, onError],
+    [failScrape],
+  );
+
+  const handleNavigationStateChange = useCallback(
+    (navState: { url?: string }) => {
+      const current = navState.url;
+      if (!current || debug) return;
+      try {
+        const orig = new URL(embedUrl);
+        const next = new URL(current);
+        // If an embed URL with a title path redirected to a bare homepage
+        // (like dead domains redirecting to `/`), fail fast instead of scraping
+        // unrelated homepage promos.
+        if (
+          orig.pathname.length > 1 &&
+          next.pathname === '/' &&
+          !next.search
+        ) {
+          log('redirected to homepage, failing fast:', current);
+          failScrape('Server redirected away from title.');
+        }
+      } catch {
+        /* ignore unparseable URL */
+      }
+    },
+    [embedUrl, debug, failScrape],
   );
 
   // Cleanup on unmount.
@@ -1042,6 +1077,7 @@ export const WebViewScraper = ({
         onLoadStart={handleLoadStart}
         onLoadEnd={handleLoadEnd}
         onError={handleError}
+        onNavigationStateChange={handleNavigationStateChange}
         onShouldStartLoadWithRequest={(req) => {
           log('navigation:', req.url);
           // Native media loads (esp. iOS HLS) sometimes show up here
