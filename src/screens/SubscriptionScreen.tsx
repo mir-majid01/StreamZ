@@ -224,7 +224,11 @@ export const SubscriptionScreen = () => {
           <RiseIn delay={100} reduced={reduced} style={styles.chipRow}>
             <View style={styles.chip}>
               <ShieldCheck size={16} color={AUTH.muted} />
-              <StreamZText style={styles.chipLabel}>Signed in with Google</StreamZText>
+              {/* The address, not just "signed in": a key is bound to one Google account, so a
+                  refusal is often the wrong account rather than the wrong key. */}
+              <StreamZText style={styles.chipLabel} numberOfLines={1}>
+                {user.email ? `Signed in as ${user.email}` : 'Signed in with Google'}
+              </StreamZText>
               <View style={styles.chipDot} />
             </View>
           </RiseIn>
@@ -521,6 +525,7 @@ const styles = StyleSheet.create({
   chipRow: { marginTop: 34 },
   chip: {
     alignSelf: 'flex-start',
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -532,7 +537,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AUTH.edge,
   },
-  chipLabel: { fontFamily: FONT.sansMedium, fontSize: 13, color: '#C9C9D1' },
+  chipLabel: { flexShrink: 1, fontFamily: FONT.sansMedium, fontSize: 13, color: '#C9C9D1' },
   chipDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: AUTH.success },
   heading: { marginTop: 34, gap: SPACE.md },
   fieldLabel: { fontFamily: FONT.sansMedium, fontSize: 13, color: AUTH.muted },

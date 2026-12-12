@@ -35,7 +35,13 @@ export type ActivateCode =
   | 'REVOKED'
   | 'ALREADY_BOUND'
   | 'CEILING'
-  | 'UNAUTHENTICATED';
+  | 'UNAUTHENTICATED'
+  /**
+   * The key document was readable, but the transaction that would have applied it was
+   * refused. A rules refusal on a write is not a verdict on the key, and it must not be
+   * reported with the copy that means "this device cannot see that key".
+   */
+  | 'ACTIVATION_REFUSED';
 
 export type GateDecision =
   | 'bootstrapping'

@@ -104,6 +104,7 @@ const ALL_STATES: KeyState[] = [
   'ALREADY_BOUND',
   'CEILING',
   'UNAUTHENTICATED',
+  'ACTIVATION_REFUSED',
   'CHECK_UNREACHABLE',
   'CHECK_REFUSED',
   'CHECK_UNEXPECTED',
@@ -169,7 +170,8 @@ describe('every observed key state maps to exactly one distinct message', () => 
 
   it('routes the activation codes through the same mapping the screens use', () => {
     for (const code of ['ACTIVATED', 'ALREADY_OWNED', 'NOT_FOUND', 'EXPIRED', 'REVOKED',
-                        'ALREADY_BOUND', 'CEILING', 'UNAUTHENTICATED'] as const) {
+                        'ALREADY_BOUND', 'CEILING', 'UNAUTHENTICATED',
+                        'ACTIVATION_REFUSED'] as const) {
       // An activation code always names the key document, because that is the only document
       // the transaction reads before it refuses.
       expect(describeActivation(code)).toBe(

@@ -238,6 +238,14 @@ describe('activate', () => {
       activatedAt: NOWISH - DAY,
     };
     mockStore['config/app'] = { maxInstallationRotations: 5 };
+    mockStore['devices/u1__old-inst'] = {
+      uid: 'u1',
+      installationId: 'old-inst',
+      deviceModel: 'Pixel 7',
+      appVersion: '0.9.0',
+      activatedAt: NOWISH - 60 * DAY,
+      rotatedAt: null,
+    };
     expect((await activate(KEY)).code).toBe('ACTIVATED');
     expect(writeFor('users/u1')).toMatchObject({ installationRotations: 1 });
     // The record that is being closed out carries the appVersion and deviceModel of the
@@ -284,14 +292,62 @@ describe('activate', () => {
     expect(writeFor('devices/u1__inst-1')).toEqual({ rotatedAt: null });
   });
 
-  it('never reports a rules refusal as a network failure', async () => {
+  it('closes out a replaced installation that never had a device record', async () => {
+    // The previous fix narrowed the old record's write to `rotatedAt` — correct for a record
+    // that exists, but the rules let a device *create* a record only with `rotatedAt == null`,
+    // so writing to a missing one refused the whole transaction and a valid key failed.
+    mockStore[KEY_PATH] = unusedKey;
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: 'other',
+      installationId: 'old-inst',
+      installationRotations: 0,
+    };
+    mockStore['config/app'] = { maxInstallationRotations: 5 };
+    // No `devices/u1__old-inst` in the store.
+    const r = await activate(KEY);
+    expect(r.code).toBe('ACTIVATED');
+    expect(writeFor('devices/u1__old-inst')).toBeUndefined();
+    expect(writeFor('users/u1')).toMatchObject({ installationRotations: 1 });
+  });
+
+  it('reads the ceiling the rules read, so a missing config is a ceiling of zero', async () => {
+    // rotationCeiling() returns 0 when config/app is absent. The client used to fall back to
+    // its own default, pass this pre-check, and be refused by the rules instead — turning a
+    // device-change limit into "the check couldn't be completed".
+    mockStore[KEY_PATH] = unusedKey;
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: 'other',
+      installationId: 'old-inst',
+      installationRotations: 0,
+    };
+    expect((await activate(KEY)).code).toBe('CEILING');
+    expect(mockWrites).toHaveLength(0);
+  });
+
+  it('says the key was readable when only the write was refused', async () => {
+    // A refusal that arrives after the key read succeeded is an account-side refusal. The
+    // read outside the transaction states that fact, so the screen can stop blaming the key.
     mockStore[KEY_PATH] = unusedKey;
     mockStore['users/u1'] = { status: 'active', installationId: 'inst-1', installationRotations: 0 };
     mockStore['config/app'] = { maxInstallationRotations: 5 };
-    firestore().runTransaction.mockImplementationOnce(
-      () => Promise.reject(new Error('firestore/permission-denied Missing or insufficient permissions.')),
+    firestore().runTransaction.mockImplementationOnce(() =>
+      Promise.reject(new Error('firestore/permission-denied Missing or insufficient permissions.')),
     );
-    await expect(activate(KEY)).rejects.not.toBeInstanceOf(TransportError);
+    const r = await activate(KEY);
+    expect(r.code).toBe('ACTIVATION_REFUSED');
+    expect(keyOutcomeMessage(keyOutcomeOfActivateResult(r))).toMatch(/readable/i);
+  });
+
+  it('keeps a refusal of an unreadable key a thrown refusal, not a verdict', async () => {
+    mockStore[KEY_PATH] = null;
+    mockStore['users/u1'] = { status: 'active', installationId: 'inst-1', installationRotations: 0 };
+    mockStore['config/app'] = { maxInstallationRotations: 5 };
+    firestore().runTransaction.mockImplementationOnce(() =>
+      Promise.reject(new Error('firestore/permission-denied Missing or insufficient permissions.')),
+    );
+    await expect(activate(KEY)).rejects.toThrow(/permission-denied/);
   });
 });
 

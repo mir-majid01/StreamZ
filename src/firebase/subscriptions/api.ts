@@ -266,8 +266,13 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
         const boundTo = typeof existing?.installationId === 'string' ? existing.installationId : null;
         const rotating = boundTo !== null && boundTo !== installationId;
         const rotations = num(existing?.installationRotations, 0);
-        const config = asRecord((await tx.get(doc(db, 'config', 'app'))).data());
-        const maxRotations = num(config.maxInstallationRotations, CONFIG_DEFAULTS.maxInstallationRotations);
+        // Mirror `rotationCeiling()` in firestore.rules exactly: the ceiling is the counter on
+        // an existing config/app, and zero when that document is absent. Substituting the client
+        // default here let the pre-check pass and the user-document write be refused, so the
+        // user saw "the check couldn't be completed" instead of the real device-change limit.
+        const configSnap = await tx.get(doc(db, 'config', 'app'));
+        const config = configSnap.exists() ? asRecord(configSnap.data()) : {};
+        const maxRotations = configSnap.exists() ? num(config.maxInstallationRotations, 0) : 0;
         if (rotating && rotations >= maxRotations) return refused('CEILING');
 
         // The record this installation already owns is history, and the rules let a device
@@ -277,6 +282,13 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
         // transaction may not read after it has written.
         const selfDeviceRef = doc(db, 'devices', deviceDocId(uid, installationId));
         const selfDevice = await tx.get(selfDeviceRef);
+        // The installation being replaced may have no record at all: the binding can predate the
+        // devices collection, have been seeded by hand in the admin app, or survive a data clear
+        // that wiped SecureStore but not Firestore. The rules let a device create a record only
+        // with `rotatedAt == null`, so stamping one here is refused — and one refused write
+        // cancels the whole transaction, which is how a valid key came to fail activation.
+        const oldDeviceRef = rotating ? doc(db, 'devices', deviceDocId(uid, boundTo!)) : null;
+        const oldDevice = oldDeviceRef ? await tx.get(oldDeviceRef) : null;
 
         const expiresAt = now + durationMs;
 
@@ -315,13 +327,13 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
           });
         }
 
-        if (rotating) {
+        if (oldDeviceRef && oldDevice?.exists()) {
           // Only `rotatedAt` may move on a record that already exists. The rules keep a
           // device's history immutable, and that record carries the appVersion and
           // deviceModel of the installation that left — re-asserting them here refused the
           // write, and one refused write cancels the whole transaction, so an install whose
           // id had been reset could never activate a key.
-          tx.set(doc(db, 'devices', deviceDocId(uid, boundTo!)), { rotatedAt: now }, { merge: true });
+          tx.set(oldDeviceRef, { rotatedAt: now }, { merge: true });
         }
         if (!selfDevice.exists()) {
           tx.set(selfDeviceRef, deviceRecord(uid, installationId, now, null), { merge: true });
@@ -343,7 +355,36 @@ export async function activate(rawKey: string): Promise<ActivateResult> {
     return result;
   } catch (e) {
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
+    // `permission-denied` is not proof the key was unreadable. The transaction's first read can
+    // succeed and one of its writes can still be refused, and Firestore reports both the same
+    // way — which is why a valid key used to produce "this device can't read that key". One read
+    // outside the transaction separates the two with exactly the permission the transaction had:
+    // if the key is readable, the refusal was on the account side and the key is not the problem.
+    if (isRulesRefusalError(e) && (await keyIsReadable(db, keyId))) {
+      return refused('ACTIVATION_REFUSED');
+    }
     throw e;
+  }
+}
+
+/**
+ * Whether this device may read the key document at all, asked under the same rule the
+ * transaction's first read is subject to. Only called after a refusal, to choose between the
+ * "we cannot see this key" sentence and the "this account was refused" sentence. It never
+ * widens what the caller can learn: same document, same caller, same rules.
+ */
+async function keyIsReadable(
+  db: ReturnType<typeof getFirestore>,
+  keyId: string,
+): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'subscriptionKeys', keyId));
+    // A document this caller may not see and a document that does not exist both fail this
+    // probe, which is the same refusal the transaction met. Only a document that was actually
+    // read proves the key was reachable.
+    return snap.exists();
+  } catch {
+    return false;
   }
 }
 

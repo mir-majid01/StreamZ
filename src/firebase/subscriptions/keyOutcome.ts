@@ -215,6 +215,16 @@ const OUTCOMES: Record<Exclude<KeyState, 'EXPIRED'>, OutcomeCopy> & { EXPIRED: n
     detail: 'Sign in with Google first, then enter your key.',
     status: 'Sign in first',
   },
+  ACTIVATION_REFUSED: {
+    // The one refusal that is provably NOT about the key: the same document was read
+    // successfully outside the transaction, so what the rules refused was a write. Saying
+    // "we couldn't check that key" here sent people re-typing a key that was never the
+    // problem, so this sentence names the account side and the one client-owned value the
+    // rules compare against a server clock.
+    detail:
+      'Your key was readable, but the subscription service refused to apply the activation, so nothing was changed. The problem is on this account rather than with the key. Check that this device\'s date and time are set automatically, then try again — if it keeps happening, contact support.',
+    status: 'Activation refused',
+  },
   CHECK_UNREACHABLE: {
     // Must never read as a verdict about the key. Nothing was observed, so nothing was concluded.
     detail: "We couldn't reach the subscription service to check this key, so nothing was activated. Check your connection and try again.",
