@@ -53,8 +53,29 @@ const HEADLINES: Partial<Record<KeyState, { icon: LucideIcon; title: string }>> 
 export const BlockedScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const { decision, access, refresh } = useSession();
+  const { decision, access, integrityTampered, tamperReasons, refresh } = useSession();
   const [retrying, setRetrying] = useState(false);
+
+  if (integrityTampered) {
+    return (
+      <Box className="flex-1 bg-background">
+        <Box className="absolute inset-0" pointerEvents="none">
+          <StreamZAmbient intensity={0.6} />
+        </Box>
+        <VStack
+          className="flex-1 px-6"
+          space="md"
+          style={{ paddingBottom: insets.bottom + 24, paddingTop: insets.top + 24 }}
+        >
+          <StreamZStateView
+            icon={ShieldX}
+            title="Security Check Failed"
+            message={`StreamZ detected modified app binaries or runtime tampering (${tamperReasons.join(', ') || 'integrity_mismatch'}). Please install an official unmodified build to continue.`}
+          />
+        </VStack>
+      </Box>
+    );
+  }
 
   const outcome = keyOutcomeOfGate(decision, access);
   const headline = HEADLINES[outcome.state] ?? HEADLINES.default;

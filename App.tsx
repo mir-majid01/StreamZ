@@ -7,9 +7,11 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { GluestackUIProvider } from '@/components/ui/gluestack-ui-provider';
 import { AppNavigator } from '@/src/navigation/AppNavigator';
 import { SessionProvider } from '@/src/firebase/auth/SessionProvider';
+import { AudioSettingsProvider } from '@/src/hooks/useAudioSettings';
 import { SubtitleSettingsProvider } from '@/src/hooks/useSubtitleSettings';
 import { ContinueWatchingProvider } from '@/src/hooks/useContinueWatching';
 import { FinishedMoviesProvider } from '@/src/hooks/useFinishedMovies';
+import { WatchHistoryProvider } from '@/src/hooks/useWatchHistory';
 import { ServersProvider } from '@/src/hooks/useServers';
 import { MyListProvider } from '@/src/hooks/useMyList';
 import { CatalogRegionProvider } from '@/src/hooks/useCatalogRegion';
@@ -81,12 +83,14 @@ export default function App() {
             <MyListProvider>
               <CatalogRegionProvider>
                 <HomeDataProvider>
+                  <AudioSettingsProvider>
                   <SubtitleSettingsProvider>
                     <VideoQualityProvider>
                       <VideoAspectProvider>
                         <PlayerDebugSettingsProvider>
                           <PlaybackSettingsProvider>
                             <FinishedMoviesProvider>
+                              <WatchHistoryProvider>
                               <ContinueWatchingProvider>
                                 <DownloadsProvider>
                                   <WatchPartyProvider>
@@ -99,12 +103,14 @@ export default function App() {
                                   </WatchPartyProvider>
                                 </DownloadsProvider>
                               </ContinueWatchingProvider>
+                              </WatchHistoryProvider>
                             </FinishedMoviesProvider>
                           </PlaybackSettingsProvider>
                         </PlayerDebugSettingsProvider>
                       </VideoAspectProvider>
                     </VideoQualityProvider>
                   </SubtitleSettingsProvider>
+                  </AudioSettingsProvider>
                 </HomeDataProvider>
               </CatalogRegionProvider>
             </MyListProvider>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   BackHandler,
   Platform,
   Pressable,
@@ -65,10 +66,14 @@ import { useTVRemote } from '@/src/components/player/useTVRemote';
 import { isRtlLanguage } from '@/src/constants/languages';
 import {
   audioTracksNotice,
+  findPreferredAudioTrackIndex,
   resolveActiveAudioIndex,
   toAudioTrackOptions,
 } from '@/src/utils/audioTracks';
+import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
+import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useWatchSession } from '@/src/hooks/useWatchSession';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import { useDevicePlaybackLevels } from '@/src/hooks/useDevicePlaybackLevels';
@@ -221,6 +226,8 @@ export const PlayerCore = ({
   const isFocused = useIsFocused();
   const { servers, activeServer } = useServers();
   const { upsert, advanceEpisode } = useContinueWatching();
+  const { recordWatch } = useWatchHistory();
+  const { settings: audioSettings } = useAudioSettings();
   const { note: noteWatchSession } = useWatchSession(item, season, episode);
   const {
     enabled: partyEnabled,
@@ -304,9 +311,33 @@ export const PlayerCore = ({
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(
     null,
   );
-  const onAudioTracks = useCallback((data: OnAudioTracksData) => {
-    setAudioTracks(data.audioTracks ?? []);
-    setAudioTracksReported(true);
+  const manualAudioPickRef = useRef(false);
+  const defaultAudioIndexRef = useRef<number | null>(null);
+  const onAudioTracks = useCallback(
+    (data: OnAudioTracksData) => {
+      const tracks = data.audioTracks ?? [];
+      setAudioTracks(tracks);
+      setAudioTracksReported(true);
+      if (defaultAudioIndexRef.current == null && tracks.length > 0) {
+        defaultAudioIndexRef.current =
+          tracks.find((t) => t.selected)?.index ?? tracks[0]?.index ?? 0;
+      }
+      if (!manualAudioPickRef.current && audioSettings.preferredLanguage) {
+        const preferred = findPreferredAudioTrackIndex(
+          tracks,
+          audioSettings.preferredLanguage,
+        );
+        if (preferred !== null) {
+          setSelectedAudioIndex(preferred);
+        }
+      }
+    },
+    [audioSettings.preferredLanguage],
+  );
+
+  const handleSelectAudio = useCallback((index: number | null) => {
+    manualAudioPickRef.current = true;
+    setSelectedAudioIndex(index);
   }, []);
 
   // What the Audio row reports and highlights. `selectedAudioIndex` is only the
@@ -1128,22 +1159,49 @@ export const PlayerCore = ({
     [],
   );
 
-  // Persist continue-watching progress. Reads ONLY from refs.
-  const saveProgress = useCallback(() => {
-    const pos = currentTimeRef.current;
-    const dur = durationRef.current;
-    // Recorded from the same seam as Continue Watching: it already fires on a throttle and
-    // on unmount, so the session rides a path that is known not to touch a released player.
-    noteWatchSession(pos, dur);
-    if (pos < 5) return;
-    upsert({ item, position: pos, duration: dur, season, episode });
-  }, [upsert, item, season, episode, noteWatchSession]);
+  // Persist continue-watching, watch-history, and reopen-resume checkpoints. Reads ONLY from refs.
+  const saveProgress = useCallback(
+    (allowReopenCheckpoint = true) => {
+      const pos = currentTimeRef.current;
+      const dur = durationRef.current;
+      noteWatchSession(pos, dur);
+      if (pos < 5) return;
+      upsert({ item, position: pos, duration: dur, season, episode });
+      if (pos >= 10) {
+        recordWatch({ item, position: pos, duration: dur, season, episode });
+        if (dur > 0 && pos / dur > 0.95) {
+          void clearReopenResume();
+        } else if (allowReopenCheckpoint) {
+          void saveReopenResume({
+            item,
+            position: pos,
+            duration: dur,
+            season,
+            episode,
+            subtitle,
+          });
+        }
+      }
+    },
+    [upsert, recordWatch, item, season, episode, subtitle, noteWatchSession],
+  );
 
   useEffect(() => {
     if (currentTime - lastSavedRef.current < 5) return;
     lastSavedRef.current = currentTime;
-    saveProgress();
+    saveProgress(true);
   }, [currentTime, saveProgress]);
+
+  // Flush exact position immediately when the user switches away or closes
+  // the app while watching so reopen-resume lands at the right timestamp.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background' || nextState === 'inactive') {
+        saveProgress(true);
+      }
+    });
+    return () => sub.remove();
+  }, [saveProgress]);
 
   useEffect(() => {
     return () => {
@@ -1151,9 +1209,9 @@ export const PlayerCore = ({
       // episode — `playNextEpisode` already re-pointed the Continue
       // Watching entry at the new episode, and this call's ratio>0.95
       // removal would otherwise immediately delete it again (same
-      // per-show dedupe key).
+      // per-show dedupe key). Unmount does not re-create reopen checkpoints.
       if (advancingRef.current) return;
-      saveProgress();
+      saveProgress(false);
     };
   }, [saveProgress]);
 
@@ -1417,7 +1475,9 @@ export const PlayerCore = ({
           selectedAudioTrack={
             selectedAudioIndex != null
               ? { type: SelectedTrackType.INDEX, value: selectedAudioIndex }
-              : undefined
+              : manualAudioPickRef.current && defaultAudioIndexRef.current != null
+                ? { type: SelectedTrackType.INDEX, value: defaultAudioIndexRef.current }
+                : undefined
           }
           selectedVideoTrack={selectedVideoTrack}
           maxBitRate={maxBitRate}
@@ -1569,7 +1629,8 @@ export const PlayerCore = ({
         audioTracks={audioTrackOptions}
         audioTracksNotice={audioTracksNotice(audioTracks.length, audioTracksReported)}
         selectedAudioIndex={activeAudioIndex}
-        onSelectAudio={setSelectedAudioIndex}
+        onSelectAudio={handleSelectAudio}
+        preferredAudioLanguage={audioSettings.preferredLanguage}
         variants={variants}
         selectedVariantUri={selectedVariantUri}
         onSelectQuality={onSelectQuality}

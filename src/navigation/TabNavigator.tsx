@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { useWindowDimensions } from 'react-native';
+import { View, useWindowDimensions } from 'react-native';
 import {
   BottomTabBar,
   createBottomTabNavigator,
@@ -9,6 +9,7 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import { PartySessionBar } from '@/src/components/party/PartySessionBar';
+import { ReopenContinueToast } from '@/src/components/ReopenContinueToast';
 import {
   Home as HomeIcon,
   Radio as LiveIcon,
@@ -60,6 +61,11 @@ const ShellInsetBoundary = ({ children }: { children: ReactNode }) => {
   );
 };
 
+const ReopenToastOverlay = () => {
+  const insets = useSafeAreaInsets();
+  return <ReopenContinueToast bottomOffset={64 + Math.max(insets.bottom, 0)} />;
+};
+
 export const TabNavigator = () => {
   const { width, height } = useWindowDimensions();
   const phone = !isTVLayout && !isTablet(width, height);
@@ -70,6 +76,7 @@ export const TabNavigator = () => {
 
   return (
     <ShellInsetBoundary>
+      <View style={{ flex: 1 }}>
       <Tab.Navigator
       tabBar={(props) => (
         <>
@@ -123,6 +130,8 @@ export const TabNavigator = () => {
         }}
       />
       </Tab.Navigator>
+      <ReopenToastOverlay />
+      </View>
     </ShellInsetBoundary>
   );
 };

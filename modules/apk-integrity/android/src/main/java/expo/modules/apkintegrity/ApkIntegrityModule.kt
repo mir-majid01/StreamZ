@@ -1,34 +1,60 @@
 package expo.modules.apkintegrity
 
+import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Debug
+import android.os.SystemClock
+import android.util.Base64
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Reads the three facts the in-app updater must be able to answer about a downloaded APK before it
- * is handed to the Android installer: which bytes this file is (SHA-256), which application claims
- * to be inside it (package name), and who signed it (SHA-256 of the DER signing certificate).
- *
- * None of this is reachable from JavaScript. `expo-file-system` exposes no digest API, reading
- * `AndroidManifest.xml` out of the archive by hand would say nothing about the signature, and a
- * certificate only becomes comparable once it is decoded and hashed the way `keytool -list` and
- * `apksigner verify --print-certs` hash it — which is what lets a published policy be checked
- * against the device's own read-out.
- *
- * Every field is nullable and null means "could not be measured". `evaluateApkIntegrity` treats a
- * missing measurement as a refusal, so an unreadable archive, a truncated download, or a device
- * whose package manager declines to parse the file cannot be mistaken for a verified update.
+ * is handed to the Android installer, enforces runtime integrity (signing certificate anchor,
+ * anti-debug, hook detection, clone guard), unseals build-time AES-256-GCM encrypted credentials,
+ * and drives the foreground background-download keepalive service.
  */
 class ApkIntegrityModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("ExpoApkIntegrity")
+
+    Constants {
+      val integrity = verifyRuntimeIntegritySnapshot()
+      val sealed = unsealConfigSnapshot()
+      mapOf(
+        "runtimeIntegrity" to integrity,
+        "sealedConfig" to sealed,
+      )
+    }
+
+    Function("unsealConfig") {
+      unsealConfigSnapshot()
+    }
+
+    Function("monotonicUptimeMs") {
+      SystemClock.elapsedRealtime().toDouble()
+    }
+
+    Function("verifyRuntimeIntegrity") {
+      verifyRuntimeIntegritySnapshot()
+    }
+
+    AsyncFunction("verifyRuntimeIntegrityAsync") {
+      verifyRuntimeIntegritySnapshot()
+    }
 
     // AsyncFunction bodies run on Expo's module queue rather than the UI thread, which is where a
     // hash over tens of megabytes belongs.
@@ -47,6 +73,230 @@ class ApkIntegrityModule : Module() {
     // installer would refuse. Null means the package manager would not say, never zero.
     AsyncFunction("installedVersionCode") {
       installedVersionCode()
+    }
+
+    AsyncFunction("startBackgroundDownload") { title: String, body: String, progress: Int, indeterminate: Boolean ->
+      val context = appContext.reactContext ?: return@AsyncFunction false
+      runCatching {
+        val intent = Intent().apply {
+          setClassName(context.packageName, "${context.packageName}.DownloadKeepAliveService")
+          action = "stream.z.action.DOWNLOAD_KEEPALIVE_UPDATE"
+          putExtra("title", title)
+          putExtra("body", body)
+          putExtra("progress", progress)
+          putExtra("indeterminate", indeterminate)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          context.startForegroundService(intent)
+        } else {
+          context.startService(intent)
+        }
+        true
+      }.getOrDefault(false)
+    }
+
+    AsyncFunction("stopBackgroundDownload") {
+      val context = appContext.reactContext ?: return@AsyncFunction false
+      runCatching {
+        val intent = Intent().apply {
+          setClassName(context.packageName, "${context.packageName}.DownloadKeepAliveService")
+        }
+        context.stopService(intent)
+      }.getOrDefault(false)
+    }
+  }
+
+  private fun readResString(name: String): String {
+    val context = appContext.reactContext ?: return ""
+    return runCatching {
+      val id = context.resources.getIdentifier(name, "string", context.packageName)
+      if (id != 0) context.resources.getString(id).trim() else ""
+    }.getOrDefault("")
+  }
+
+  private fun sha256Hex(input: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(input).toHex()
+
+  private fun sha256Hex(input: String): String =
+    sha256Hex(input.toByteArray(StandardCharsets.UTF_8))
+
+  private fun installedSigningCertSha256(): String? {
+    val context = appContext.reactContext ?: return null
+    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      PackageManager.GET_SIGNING_CERTIFICATES
+    } else {
+      @Suppress("DEPRECATION")
+      PackageManager.GET_SIGNATURES
+    }
+    val info = runCatching { context.packageManager.getPackageInfo(context.packageName, flags) }.getOrNull()
+      ?: return null
+    val der = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      runCatching { info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray() }.getOrNull()
+    } else {
+      @Suppress("DEPRECATION")
+      info.signatures?.firstOrNull()?.toByteArray()
+    } ?: return null
+    val cert = runCatching {
+      CertificateFactory.getInstance("X.509")
+        .generateCertificate(ByteArrayInputStream(der)) as? X509Certificate
+    }.getOrNull() ?: return null
+    return sha256Hex(cert.encoded)
+  }
+
+  private fun hasRuntimeHooks(): Boolean {
+    val xposedClass = runCatching {
+      Class.forName("de.robv.android.xposed.XposedBridge")
+      true
+    }.getOrDefault(false)
+    if (xposedClass) return true
+
+    val lsposedClass = runCatching {
+      Class.forName("org.lsposed.lspd.core.Startup")
+      true
+    }.getOrDefault(false)
+    if (lsposedClass) return true
+
+    val suspiciousTokens = listOf(
+      "frida",
+      "gum-js-loop",
+      "linjector",
+      "xposed",
+      "lsposed",
+      "edxposed",
+      "cydiasubstrate",
+      "libsubstrate",
+      "zygisk_gadget",
+    )
+    return runCatching {
+      val maps = File("/proc/self/maps")
+      if (!maps.isFile || !maps.canRead()) return@runCatching false
+      maps.useLines { seq ->
+        seq.any { line ->
+          val lower = line.lowercase()
+          suspiciousTokens.any { token -> lower.contains(token) }
+        }
+      }
+    }.getOrDefault(false)
+  }
+
+  private fun isClonedEnvironment(packageName: String): Boolean {
+    val context = appContext.reactContext ?: return false
+    val path = runCatching { context.filesDir.absolutePath }.getOrDefault("")
+    if (path.isBlank()) return false
+    val lower = path.lowercase()
+    if (!lower.contains(packageName.lowercase())) return true
+    val cloneTokens = listOf("virtualapp", "parallelspace", "dualspace", "multiaccounts", "lbe.parallel")
+    return cloneTokens.any { lower.contains(it) }
+  }
+
+  private fun verifyRuntimeIntegritySnapshot(): Map<String, Any?> {
+    val context = appContext.reactContext ?: return mapOf(
+      "ok" to false,
+      "releaseBuild" to false,
+      "reasons" to listOf("missing_context"),
+      "signingAnchorValid" to false,
+      "certAnchor" to "",
+      "packageName" to "",
+      "monotonicMs" to SystemClock.elapsedRealtime().toDouble(),
+    )
+
+    val pkg = context.packageName
+    val sealMode = readResString("streamz_seal_mode")
+    val releaseBuild = sealMode == "release"
+    val expectedAnchor = readResString("streamz_cert_anchor").lowercase()
+    val liveCert = installedSigningCertSha256()?.lowercase()
+    val liveAnchor = if (liveCert != null) sha256Hex("streamz-cert-anchor:$liveCert:$pkg") else ""
+
+    val reasons = mutableListOf<String>()
+    if (pkg != "stream.z") {
+      reasons.add("package_mismatch")
+    }
+
+    val anchorValid = if (expectedAnchor.isNotEmpty()) {
+      liveAnchor.isNotEmpty() && liveAnchor == expectedAnchor
+    } else {
+      !releaseBuild
+    }
+    if (!anchorValid) {
+      reasons.add("signature_mismatch")
+    }
+
+    if (releaseBuild) {
+      val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+      if (isDebuggable) reasons.add("debuggable_release")
+      if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) reasons.add("debugger_attached")
+      if (hasRuntimeHooks()) reasons.add("hook_detected")
+      if (isClonedEnvironment(pkg)) reasons.add("cloned_environment")
+    }
+
+    return mapOf(
+      "ok" to reasons.isEmpty(),
+      "releaseBuild" to releaseBuild,
+      "reasons" to reasons,
+      "signingAnchorValid" to anchorValid,
+      "certAnchor" to liveAnchor,
+      "packageName" to pkg,
+      "monotonicMs" to SystemClock.elapsedRealtime().toDouble(),
+    )
+  }
+
+  private fun unsealConfigSnapshot(): Map<String, Any?> {
+    val context = appContext.reactContext ?: return mapOf("unsealed" to false, "tampered" to true)
+    val sealedB64 = readResString("streamz_sealed_creds")
+    val nonceHex = readResString("streamz_sealed_nonce")
+    val expectedAnchor = readResString("streamz_cert_anchor").lowercase()
+    val sealMode = readResString("streamz_seal_mode")
+
+    if (sealedB64.isEmpty() || nonceHex.isEmpty() || expectedAnchor.isEmpty()) {
+      return mapOf("unsealed" to false, "tampered" to (sealMode == "release"))
+    }
+
+    val certSha = installedSigningCertSha256()?.lowercase()
+      ?: return mapOf("unsealed" to false, "tampered" to true)
+    val pkg = context.packageName
+    val liveAnchor = sha256Hex("streamz-cert-anchor:$certSha:$pkg")
+    if (liveAnchor != expectedAnchor) {
+      return mapOf("unsealed" to false, "tampered" to true)
+    }
+
+    val versionCode = installedVersionCode()
+      ?: return mapOf("unsealed" to false, "tampered" to true)
+
+    return runCatching {
+      val combined = Base64.decode(sealedB64, Base64.DEFAULT)
+      if (combined.size <= 12) return@runCatching mapOf("unsealed" to false, "tampered" to true)
+      val iv = combined.copyOfRange(0, 12)
+      val ct = combined.copyOfRange(12, combined.size)
+
+      val keyMaterial = "$certSha:$pkg:$nonceHex:streamz-env-seal-v1"
+      val keyBytes = MessageDigest.getInstance("SHA-256")
+        .digest(keyMaterial.toByteArray(StandardCharsets.UTF_8))
+      val aad = "$pkg:$certSha:$versionCode".toByteArray(StandardCharsets.UTF_8)
+
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(
+        Cipher.DECRYPT_MODE,
+        SecretKeySpec(keyBytes, "AES"),
+        GCMParameterSpec(128, iv),
+      )
+      cipher.updateAAD(aad)
+      val plainJson = String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+      val json = JSONObject(plainJson)
+
+      mapOf(
+        "unsealed" to true,
+        "tampered" to false,
+        "tmdbApiKey" to json.optString("tmdbApiKey", ""),
+        "tmdbBaseUrl" to json.optString("tmdbBaseUrl", ""),
+        "tmdbImageBaseUrl" to json.optString("tmdbImageBaseUrl", ""),
+        "wyzieBaseUrl" to json.optString("wyzieBaseUrl", ""),
+        "wyzieApiKey" to json.optString("wyzieApiKey", ""),
+        "watchPartyUrl" to json.optString("watchPartyUrl", ""),
+        "flixquestApiUrl" to json.optString("flixquestApiUrl", ""),
+        "googleWebClientId" to json.optString("googleWebClientId", ""),
+      )
+    }.getOrElse {
+      mapOf("unsealed" to false, "tampered" to true)
     }
   }
 

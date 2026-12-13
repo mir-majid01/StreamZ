@@ -29,7 +29,11 @@ import {
   useServers,
 } from '@/src/hooks/useServers';
 import { useDownloads } from '@/src/hooks/useDownloads';
+import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
+import { useSession } from '@/src/firebase/auth/SessionProvider';
+import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
+import { clearReopenResume } from '@/src/utils/reopenResume';
 import { TMDBService } from '@/src/services/TMDBService';
 import { buildEmbedUrl } from '@/src/utils/streamUrl';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
@@ -188,6 +192,10 @@ export const PlayerScreen = ({
   // what the embed page is doing. Toggled from Settings > Playback
   // ("Resolver view"); off is the normal path.
   const { scraperDebugEnabled, smartPlayEnabled } = usePlayerDebugSettings();
+  const { settings: audioSettings } = useAudioSettings();
+  const { decision, integrityTampered } = useSession();
+  const gateAuthorized =
+    !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
   const toast = useToast();
   // The pre-playback screen is full-bleed landscape, so its centred block has to
   // be inset by the notch/cutout and dodge the back arrow — "centred" is not the
@@ -665,6 +673,7 @@ export const PlayerScreen = ({
   markTriedStreamflixRef.current = markTriedStreamflix;
 
   useEffect(() => {
+    if (!gateAuthorized) return;
     if (playingDownloaded) return;
     if (resolvedRef.current || source || noSource || waitingForHost) return;
     if (!usingRestResolver) return;
@@ -737,7 +746,12 @@ export const PlayerScreen = ({
         // always produce the same order, whatever order the host returned them
         // in. The stored list *is* the ranked list, so in-player failover and the
         // source picker walk candidates in the same order the resolver does.
-        const ranked = rankSources(listed, { platform: Platform.OS });
+        const ranked = rankSources(listed, {
+          platform: Platform.OS,
+          preferredAudioLanguages: buildPreferredAudioOrder(
+            audioSettings.preferredLanguage,
+          ),
+        });
         setSourceRanking(ranked);
         const ordered = ranked.map((entry) => entry.source);
         setStreamflixSources(ordered);
@@ -1371,12 +1385,21 @@ export const PlayerScreen = ({
 
   const handleLeaveParty = useCallback(() => {
     stayInRoomOnExitRef.current = false;
+    void clearReopenResume();
     leaveRoom();
     navigation.goBack();
   }, [leaveRoom, navigation]);
 
   const handleBack = useCallback(() => {
+    void clearReopenResume();
     navigation.goBack();
+  }, [navigation]);
+
+  useEffect(() => {
+    const unsub = navigation.addListener('beforeRemove', () => {
+      void clearReopenResume();
+    });
+    return unsub;
   }, [navigation]);
 
   /**
@@ -1476,6 +1499,14 @@ export const PlayerScreen = ({
     },
     [webviewBatch, onScrapeError],
   );
+
+  if (!gateAuthorized) {
+    return (
+      <Box className="flex-1 bg-black">
+        <StatusBar hidden />
+      </Box>
+    );
+  }
 
   if (source) {
     return (

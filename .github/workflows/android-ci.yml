@@ -122,14 +122,16 @@ jobs:
           {
             printf 'APP_VERSION=%s\n' "$APP_VERSION"
             printf 'ANDROID_VERSION_CODE=%s\n' "$ANDROID_VERSION_CODE"
-            printf 'EXPO_PUBLIC_TMDB_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_BASE_URL:-https://api.themoviedb.org/3}"
-            printf 'EXPO_PUBLIC_TMDB_IMAGE_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_IMAGE_BASE_URL:-https://image.tmdb.org/t/p/w500}"
-            printf 'EXPO_PUBLIC_WYZIE_BASE_URL=%s\n' "${EXPO_PUBLIC_WYZIE_BASE_URL:-https://sub.wyzie.io}"
             printf 'EXPO_PUBLIC_UPDATE_REPO_OWNER=mir-majid01\n'
             printf 'EXPO_PUBLIC_UPDATE_REPO_NAME=StreamZ\n'
-            for k in EXPO_PUBLIC_TMDB_API_KEY EXPO_PUBLIC_WYZIE_API_KEY EXPO_PUBLIC_WATCH_PARTY_URL; do
-              eval "v=\${$k}"
-              if [ -n "$v" ]; then printf '%s=%s\n' "$k" "$v"; fi
+            printf 'STREAMZ_SEAL_TMDB_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_BASE_URL:-https://api.themoviedb.org/3}"
+            printf 'STREAMZ_SEAL_TMDB_IMAGE_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_IMAGE_BASE_URL:-https://image.tmdb.org/t/p/w500}"
+            printf 'STREAMZ_SEAL_WYZIE_BASE_URL=%s\n' "${EXPO_PUBLIC_WYZIE_BASE_URL:-https://sub.wyzie.io}"
+            for k in TMDB_API_KEY WYZIE_API_KEY WATCH_PARTY_URL; do
+              pub="EXPO_PUBLIC_${k}"
+              seal="STREAMZ_SEAL_${k}"
+              eval "v=\${$pub}"
+              if [ -n "$v" ]; then printf '%s=%s\n' "$seal" "$v"; fi
             done
           } > .env
 

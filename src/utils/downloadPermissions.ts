@@ -1,5 +1,6 @@
 import { Alert, Linking, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import notifee, { AuthorizationStatus } from '@notifee/react-native';
 import * as Notifications from 'expo-notifications';
 import { BRAND } from '@/src/config/brand';
 
@@ -79,7 +80,12 @@ export const bootstrapDownloadPermissions = async (): Promise<void> => {
 export const ensureDownloadPermissions = async (): Promise<boolean> => {
   try {
     const current = await Notifications.getPermissionsAsync();
-    if (current.granted || current.status === 'granted') return true;
+    if (current.granted || current.status === 'granted') {
+      if (Platform.OS === 'android') {
+        await notifee.requestPermission().catch(() => undefined);
+      }
+      return true;
+    }
 
     if (canAskAgain(current)) {
       const next = await Notifications.requestPermissionsAsync({
@@ -91,7 +97,10 @@ export const ensureDownloadPermissions = async (): Promise<boolean> => {
         },
       });
       if (next.granted || next.status === 'granted') return true;
-      // Fall through to the "please open settings" prompt below.
+      if (Platform.OS === 'android') {
+        const nf = await notifee.requestPermission().catch(() => null);
+        if (nf && nf.authorizationStatus >= AuthorizationStatus.AUTHORIZED) return true;
+      }
     }
 
     // Ask the user whether they want to enable it via Settings. We still

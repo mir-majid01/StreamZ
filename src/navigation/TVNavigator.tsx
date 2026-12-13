@@ -7,6 +7,7 @@ import { SearchScreen } from '@/src/screens/SearchScreen';
 import { SettingsScreen } from '@/src/screens/SettingsScreen';
 import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
 import { LiveTvScreen } from '@/src/screens/LiveTvScreen';
+import { ReopenContinueToast } from '@/src/components/ReopenContinueToast';
 
 /**
  * TV shell: a persistent left rail plus the active content area.
@@ -25,6 +26,7 @@ export const TVNavigator = () => {
         {activeTab === 'Live' && <LiveTvScreen />}
         {activeTab === 'Downloads' && <DownloadsScreen />}
         {activeTab === 'Settings' && <SettingsScreen />}
+        <ReopenContinueToast bottomOffset={24} />
       </Box>
     </HStack>
   );

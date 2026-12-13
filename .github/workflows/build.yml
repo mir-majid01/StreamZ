@@ -153,6 +153,18 @@ jobs:
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/streamz-release.keystore"
           test -s "$RUNNER_TEMP/streamz-release.keystore"
 
+      - name: Seal .env credentials for Android release
+        run: |
+          set -euo pipefail
+          if [ -f .env ]; then
+            sed -E \
+              -e 's/^EXPO_PUBLIC_(TMDB_API_KEY|TMDB_BASE_URL|TMDB_IMAGE_BASE_URL|WYZIE_API_KEY|WYZIE_BASE_URL|WATCH_PARTY_URL)=/STREAMZ_SEAL_\1=/' \
+              -e '/^TMDB_API_KEY=/d' \
+              .env > .env.sealed
+            mv .env.sealed .env
+            chmod 600 .env
+          fi
+
       - name: Assemble release APK
         working-directory: android
         env:

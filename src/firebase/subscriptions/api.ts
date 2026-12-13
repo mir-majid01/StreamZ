@@ -7,6 +7,13 @@ import { normalizeKeyBody } from '@/src/firebase/subscriptions/keyFormat';
 import { saveActivationKey } from '@/src/firebase/subscriptions/savedKey';
 import { keyDocId } from '@/src/firebase/subscriptions/keyHash';
 import { sha256Hex } from '@/src/firebase/subscriptions/digests';
+import {
+  fetchNetworkTimeMs,
+  trustedNowSyncMs,
+  resolveTrustedNowMs,
+  recordClockAnchor,
+} from '@/src/firebase/subscriptions/trustedClock';
+import { getMonotonicUptimeMs } from '@/src/utils/apkIntegrity';
 import { getAppVersion } from '@/src/utils/appVersion';
 import {
   CONFIG_DEFAULTS,
@@ -86,12 +93,11 @@ const verdict = (
   status: AccessStatus,
   expiresAt: number | null,
   expiryOwner: ExpiryOwner = 'unknown',
+  serverTimeMs: number = trustedNowSyncMs(),
 ): AccessResult => ({
   status,
   expiresAt,
-  // No server clock any more: the "server time" the gate compares against is this device's
-  // own reading, which is exactly what the rules' expiry arithmetic is checked against too.
-  serverTimeMs: Date.now(),
+  serverTimeMs,
   // Only a verdict that names an instant can name whose instant it was.
   expiryOwner: expiresAt === null ? 'unknown' : expiryOwner,
 });
@@ -149,19 +155,29 @@ export async function validate(): Promise<AccessResult> {
   const db = getFirestore();
 
   try {
-    const userSnap = await withTimeout(getDoc(doc(db, 'users', uid)), VALIDATE_TIMEOUT_MS);
+    const [userSnap, netNow] = await Promise.all([
+      withTimeout(getDoc(doc(db, 'users', uid)), VALIDATE_TIMEOUT_MS),
+      fetchNetworkTimeMs(1500),
+    ]);
+    const nowMs = resolveTrustedNowMs(
+      Date.now(),
+      netNow,
+      null,
+      getMonotonicUptimeMs(),
+    );
+    recordClockAnchor(nowMs, getMonotonicUptimeMs());
     // Rules do not reveal whether a document exists, so "absent" covers both the account
     // that has never activated and a document this caller may not read. Both mean: no
     // subscription on this account.
-    if (!userSnap.exists()) return verdict('needsKey', null);
+    if (!userSnap.exists()) return verdict('needsKey', null, 'unknown', nowMs);
     const user = asRecord(userSnap.data());
     const status = String(user.status ?? 'active');
-    if (status === 'suspended') return verdict('suspended', null);
-    if (status === 'disabled') return verdict('disabled', null);
+    if (status === 'suspended') return verdict('suspended', null, 'unknown', nowMs);
+    if (status === 'disabled') return verdict('disabled', null, 'unknown', nowMs);
 
     const subscriptionId = typeof user.subscriptionId === 'string' ? user.subscriptionId : null;
     const userExpiry = num(user.expiresAt, 0);
-    if (!subscriptionId || userExpiry <= 0) return verdict('needsKey', null);
+    if (!subscriptionId || userExpiry <= 0) return verdict('needsKey', null, 'unknown', nowMs);
 
     const keySnap = await withTimeout(
       getDoc(doc(db, 'subscriptionKeys', subscriptionId)),
@@ -171,32 +187,27 @@ export async function validate(): Promise<AccessResult> {
       // The account points at a key this device cannot see. Trust the lower of the two
       // available answers rather than granting access on a document that may be gone.
       // The only expiry left to honour is the account's own, so the verdict says so.
-      return userExpiry > Date.now()
-        ? verdict('authorized', userExpiry, 'account')
-        : verdict('expired', userExpiry, 'account');
+      return userExpiry > nowMs
+        ? verdict('authorized', userExpiry, 'account', nowMs)
+        : verdict('expired', userExpiry, 'account', nowMs);
     }
     const key = asRecord(keySnap.data());
     const keyStatus = String(key.status ?? '').toUpperCase();
     const keyExpiry = maybeNum(key.expiresAt);
-    if (keyStatus === 'REVOKED') return verdict('revoked', null);
+    if (keyStatus === 'REVOKED') return verdict('revoked', null, 'unknown', nowMs);
     if (keyStatus === 'EXPIRED') {
-      // The admin's own statement that this key is out of date. Its `expiresAt`, when the
-      // document has one, is the instant it says the key ran out — carry it so the screen can
-      // answer "how long ago" instead of only "when", and leave it null when the document
-      // never recorded one rather than inventing a duration from the account's expiry.
-      return verdict('expired', keyExpiry, keyExpiry === null ? 'unknown' : 'key');
+      return verdict('expired', keyExpiry, keyExpiry === null ? 'unknown' : 'key', nowMs);
     }
 
-    if (keyStatus !== 'ACTIVE' || keyExpiry === null || keyExpiry <= 0) return verdict('needsKey', null);
-    // Two documents, two expiries, and the earlier one governs. Which one that was is a fact
-    // the user is entitled to: "your key expired" and "your account term ended" are different
-    // problems with different fixes, and the old copy called both of them "Expired".
+    if (keyStatus !== 'ACTIVE' || keyExpiry === null || keyExpiry <= 0) {
+      return verdict('needsKey', null, 'unknown', nowMs);
+    }
     const effective = Math.min(userExpiry, keyExpiry);
     const owner: ExpiryOwner =
       keyExpiry < userExpiry ? 'key' : userExpiry < keyExpiry ? 'account' : 'both';
-    return effective > Date.now()
-      ? verdict('authorized', effective, owner)
-      : verdict('expired', effective, owner);
+    return effective > nowMs
+      ? verdict('authorized', effective, owner, nowMs)
+      : verdict('expired', effective, owner, nowMs);
   } catch (e) {
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;

@@ -22,10 +22,15 @@ export interface GateFacts {
   lastGoodAuthorizedAt: number | null;
   nowMs: number;
   graceMs: number;
+  /** False when native runtime integrity check detected tampering. */
+  integrityOk?: boolean;
+  /** Verified expiration ceiling from sealed offline cache. */
+  cachedExpiresAt?: number | null;
 }
 
 /**
  * Ordering rules, in the order they are applied:
+ *  -1. Runtime integrity failure (signature mismatch, debugger/hook in release) locks the gate.
  *  0. Auth has to be known before anything else can be. An app that cannot say whether a
  *     session exists says so, and never guesses `signedOut` — a guess here is the one that
  *     shows Login for a moment before the real verdict replaces it.
@@ -35,10 +40,11 @@ export interface GateFacts {
  *  2. A live positive verdict is honoured only while the server is reachable. Once the
  *     transport is failing it stops being authoritative and the bounded grace window
  *     takes over, so an `authorized` verdict cannot grant access for the whole term.
- *  3. Grace applies only from a recorded prior authorization, inside the window, and
- *     only for a non-negative age (a future-dated cache entry is not trusted).
+ *  3. Grace applies only from a recorded prior authorization, inside the window, before
+ *     cached expiry, and only for a non-negative age (a future-dated cache entry is not trusted).
  */
 export function decideGate(f: GateFacts): GateDecision {
+  if (f.integrityOk === false) return 'blocked';
   // A device that cannot reach auth has not reached a signed-out state; it has reached the
   // same dead end as a device that cannot reach the server, and `needsServerContact` is the
   // one decision that routes there. It outranks everything below because nothing else is
@@ -67,6 +73,7 @@ export function decideGate(f: GateFacts): GateDecision {
 
 function grace(f: GateFacts): GateDecision {
   if (f.lastGoodAuthorizedAt === null) return 'needsServerContact';
+  if (f.cachedExpiresAt != null && f.nowMs >= f.cachedExpiresAt) return 'blocked';
   const age = f.nowMs - f.lastGoodAuthorizedAt;
   if (age < 0) return 'needsServerContact';
   return age <= f.graceMs ? 'offlineCached' : 'needsServerContact';

@@ -21,6 +21,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {
+  AudioLines,
   Bookmark,
   Captions,
   CheckCircle2,
@@ -31,6 +32,7 @@ import {
   Gauge,
   Globe,
   Heart,
+  History,
   Info,
   KeyRound,
   LogOut,
@@ -56,7 +58,9 @@ import {
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { useServers } from '@/src/hooks/useServers';
 import { UPDATE_CONFIG, WATCH_PARTY_CONFIG } from '@/src/config/env';
+import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
+import { getAudioLanguageLabel } from '@/src/utils/audioTracks';
 import { getQualityLabel, useVideoQuality } from '@/src/hooks/useVideoQuality';
 import { getAspectLabel, useVideoAspect } from '@/src/hooks/useVideoAspect';
 import { getLanguageLabel } from '@/src/constants/languages';
@@ -71,6 +75,7 @@ import {
   type UpdateDecision,
 } from '@/src/utils/releasePolicy';
 import { useFinishedMovies } from '@/src/hooks/useFinishedMovies';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useMyList } from '@/src/hooks/useMyList';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
@@ -109,13 +114,16 @@ export const SettingsScreen = () => {
   const navigation = useNavigation<Nav>();
   const { activeServer } = useServers();
   const { entries: finishedMovies } = useFinishedMovies();
+  const { entries: watchHistory } = useWatchHistory();
   const { items: myList } = useMyList();
   const { jobs: downloadJobs } = useDownloads();
   const { forwardBufferSeconds, effectiveForwardBufferSeconds, deviceTotalMemory } =
     usePlaybackSettings();
+  const { settings: audioSettings } = useAudioSettings();
   const { settings: subtitleSettings } = useSubtitleSettings();
   const { preference: videoQuality } = useVideoQuality();
   const { aspect: videoAspect } = useVideoAspect();
+  const audioLangLabel = getAudioLanguageLabel(audioSettings.preferredLanguage);
   const subtitleLangLabel = getLanguageLabel(subtitleSettings.defaultLanguage);
   const videoQualityLabel = getQualityLabel(videoQuality);
   const videoAspectLabel = getAspectLabel(videoAspect);
@@ -417,6 +425,12 @@ export const SettingsScreen = () => {
             onPress={() => navigation.navigate('VideoAspectSettings')}
           />
           <Row
+            icon={AudioLines}
+            title="Audio"
+            value={`Default: ${audioLangLabel}`}
+            onPress={() => navigation.navigate('AudioSettings')}
+          />
+          <Row
             icon={Captions}
             title="Subtitles"
             value={`Default: ${subtitleLangLabel}`}
@@ -436,6 +450,12 @@ export const SettingsScreen = () => {
             title="Catalog region"
             value={regionName}
             onPress={() => navigation.navigate('RegionSettings')}
+          />
+          <Row
+            icon={History}
+            title="Watch history"
+            value={`${watchHistory.length} watched`}
+            onPress={() => navigation.navigate('WatchHistory')}
           />
           <Row
             icon={Bookmark}

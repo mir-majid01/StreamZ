@@ -6,7 +6,15 @@
 export {
   apkIntegrityAvailable,
   canInstallFromUnknownSources,
+  checkRuntimeIntegrity,
+  checkRuntimeIntegritySync,
   getInstalledVersionCode,
+  getMonotonicUptimeMs,
   inspectApk,
+  readSealedEnvConfig,
+  startNativeDownloadKeepAlive,
+  stopNativeDownloadKeepAlive,
   type ApkMeasurements,
+  type RuntimeIntegrityReport,
+  type SealedEnvConfig,
 } from '../../modules/apk-integrity/src';

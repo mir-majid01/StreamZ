@@ -24,11 +24,13 @@ import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { BrowseChips } from '@/src/components/BrowseChips';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
 import { useHomeData } from '@/src/hooks/useHomeData';
 import { useMyList } from '@/src/hooks/useMyList';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { getReleaseDate, getTitle, type MediaItem } from '@/src/types';
 import { getComingSoon } from '@/src/utils/comingSoon';
@@ -69,12 +71,14 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
   const { items: myList, isInList, toggle } = useMyList();
   const { entries: continueWatching, remove: removeContinue } =
     useContinueWatching();
+  const { entries: watchHistory, remove: removeHistory } = useWatchHistory();
 
   // Row-scoped selection mode: long-pressing a card in "Continue Watching"
   // only affects that row (and same for "My List"). Users tap "Done" in the
   // header to exit selection mode without deleting anything.
   const [cwSelecting, setCwSelecting] = useState(false);
   const [myListSelecting, setMyListSelecting] = useState(false);
+  const [historySelecting, setHistorySelecting] = useState(false);
 
   // Cold-start stage 10: the first time real catalogue rows exist to render.
   const contentMarkedRef = useRef(false);
@@ -182,6 +186,41 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
     return `S${entry.season} E${entry.episode}`;
   };
 
+  const historyItems = watchHistory.map((e) => e.item);
+  const findHistoryEntry = (item: MediaItem) =>
+    watchHistory.find(
+      (e) =>
+        e.item.id === item.id &&
+        (e.item.media_type ?? 'movie') === (item.media_type ?? 'movie'),
+    );
+  const playHistory = (item: MediaItem) => {
+    const entry = findHistoryEntry(item);
+    navigation.navigate('Player', {
+      item,
+      title: getTitle(item),
+      season: entry?.season,
+      episode: entry?.episode,
+      subtitle:
+        entry?.season != null && entry?.episode != null
+          ? `S${entry.season} E${entry.episode}`
+          : undefined,
+      resumeFrom: entry && !entry.completed && entry.position > 0 ? entry.position : undefined,
+    });
+  };
+  const historyProgress = (item: MediaItem) => {
+    const entry = findHistoryEntry(item);
+    if (!entry || entry.duration <= 0) return undefined;
+    return entry.completed ? 1 : entry.position / entry.duration;
+  };
+  const historyCaption = (item: MediaItem) => {
+    const entry = findHistoryEntry(item);
+    if (!entry) return undefined;
+    if ((item.media_type ?? 'movie') === 'tv' && entry.season != null && entry.episode != null) {
+      return entry.completed ? `S${entry.season} E${entry.episode} · Watched` : `S${entry.season} E${entry.episode}`;
+    }
+    return entry.completed ? 'Watched' : undefined;
+  };
+
   // Trending / Popular endpoints only return `MediaItem` (no TMDB `status`)
   // so we detect "coming soon" purely from the release/first-air date here.
   // The Detail screen re-checks with `status` once details are fetched.
@@ -206,6 +245,14 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         getContinueProgress={continueProgress}
         getContinueCaption={continueCaption}
         onRemoveContinue={removeContinue}
+        historyItems={historyItems}
+        onPlayHistory={playHistory}
+        getHistoryProgress={historyProgress}
+        getHistoryCaption={historyCaption}
+        onRemoveHistory={removeHistory}
+        onOpenHistory={() => navigation.navigate('WatchHistory')}
+        historySelecting={historySelecting}
+        setHistorySelecting={setHistorySelecting}
         cwSelecting={cwSelecting}
         setCwSelecting={setCwSelecting}
         myListSelecting={myListSelecting}
@@ -307,6 +354,20 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
               confirmTitle="Remove from My List?"
             />
           )}
+
+          <WatchHistoryRow
+            items={historyItems}
+            deviceKind={deviceKind}
+            layoutWidth={layout.width}
+            onItemPress={playHistory}
+            onViewMore={() => navigation.navigate('WatchHistory')}
+            getProgress={historyProgress}
+            getCaption={historyCaption}
+            selectionEnabled={historySelecting}
+            onEnterSelection={() => setHistorySelecting(true)}
+            onExitSelection={() => setHistorySelecting(false)}
+            onConfirmDelete={(item) => removeHistory(item)}
+          />
 
           {rows.map((row) => (
             <CatalogRow

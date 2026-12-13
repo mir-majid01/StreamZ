@@ -1,9 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAuth, onAuthStateChanged, type User } from '@react-native-firebase/auth';
 import { decideGate, routeFor, shouldRevalidate, type GateFacts } from '@/src/firebase/subscriptions/gate';
 import { readConfig, validate, TransportError } from '@/src/firebase/subscriptions/api';
+import {
+  clearSealedAccessCache,
+  effectiveOfflineNowMs,
+  loadSealedAccessCache,
+  saveSealedAccessCache,
+  type SealedAccessRecord,
+} from '@/src/firebase/subscriptions/offlineCache';
+import { trustedNowSyncMs } from '@/src/firebase/subscriptions/trustedClock';
 import { startPresenceHeartbeat } from '@/src/firebase/analytics/appEvents';
 import { disableAdvertisingId, ensureFirebase, setAnalyticsUser } from '@/src/firebase/init';
 import {
@@ -13,14 +20,18 @@ import {
   type AppConfigDoc,
 } from '@/src/firebase/models';
 import type { GateDecision } from '@/src/firebase/models';
+import {
+  checkRuntimeIntegrity,
+  checkRuntimeIntegritySync,
+  getMonotonicUptimeMs,
+} from '@/src/utils/apkIntegrity';
 import { mark } from '@/src/utils/startupTiming';
 import {
   AUTH_HYDRATION_BUDGET_MS,
   didAuthHydrationTimeOut,
 } from '@/src/utils/startupSequence';
 
-const CACHE_KEY = 'streamz.access.cache';
-const REVALIDATE_MS = 15 * 60_000;
+const REVALIDATE_MS = 10 * 60_000;
 
 export interface SessionSnapshot {
   uid: string | null;
@@ -34,25 +45,12 @@ interface SessionValue {
   route: 'Login' | 'Subscription' | 'Main' | 'Blocked';
   user: SessionSnapshot | null;
   access: AccessResult | null;
+  integrityTampered: boolean;
+  tamperReasons: string[];
   refresh: () => Promise<void>;
 }
 
 const Ctx = createContext<SessionValue | null>(null);
-
-type CachedAccess = { lastGoodAuthorizedAt: number | null };
-
-const readCache = async (): Promise<CachedAccess> => {
-  try {
-    const raw = await AsyncStorage.getItem(CACHE_KEY);
-    if (!raw) return { lastGoodAuthorizedAt: null };
-    const parsed = JSON.parse(raw) as Partial<CachedAccess>;
-    // Only the timestamp of the last server authorization is trusted, and only to bound
-    // grace. Expiry itself always comes from a live server verdict.
-    return { lastGoodAuthorizedAt: typeof parsed.lastGoodAuthorizedAt === 'number' ? parsed.lastGoodAuthorizedAt : null };
-  } catch {
-    return { lastGoodAuthorizedAt: null };
-  }
-};
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [uid, setUid] = useState<string | null>(null);
@@ -60,9 +58,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [liveUid, setLiveUid] = useState<string | null>(null);
   const [live, setLive] = useState<AccessResult | null>(null);
   const [transportFailed, setTransportFailed] = useState(false);
-  const [lastGoodAuthorizedAt, setLastGood] = useState<number | null>(null);
+  const [sealedCache, setSealedCache] = useState<SealedAccessRecord | null>(null);
   const [config, setConfig] = useState<AppConfigDoc>(CONFIG_DEFAULTS);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => trustedNowSyncMs());
+  const [integrityTampered, setIntegrityTampered] = useState(() => {
+    const report = checkRuntimeIntegritySync();
+    return Boolean(report && !report.ok);
+  });
+  const [tamperReasons, setTamperReasons] = useState<string[]>(() => {
+    const report = checkRuntimeIntegritySync();
+    return report && !report.ok ? report.reasons : [];
+  });
   // Two separate facts, because `uid === null` means two different things depending on
   // whether Firebase has reported yet. Collapsing them is what let the app answer
   // "signed out" for a returning user and flash Login before the real session landed.
@@ -121,23 +127,44 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const verifyIntegrityNow = useCallback(async (): Promise<boolean> => {
+    const report = await checkRuntimeIntegrity();
+    if (report && !report.ok) {
+      setIntegrityTampered(true);
+      setTamperReasons(report.reasons);
+      mark(`runtime-integrity-failed:${report.reasons.join(',')}`);
+      return false;
+    }
+    return true;
+  }, []);
+
   useEffect(() => {
     void disableAdvertisingId();
-    void readCache().then((c) => setLastGood(c.lastGoodAuthorizedAt));
+    void verifyIntegrityNow();
     // Grace is configured, not hardcoded: the admin may shorten it, and a device that kept
     // using the compiled default would silently enforce a policy the project changed.
     void readConfig()
       .then(setConfig)
       .catch(() => setConfig(CONFIG_DEFAULTS));
-  }, []);
+  }, [verifyIntegrityNow]);
+
+  useEffect(() => {
+    if (!uid) {
+      setSealedCache(null);
+      return;
+    }
+    let cancelled = false;
+    void loadSealedAccessCache(uid).then((rec) => {
+      if (!cancelled) setSealedCache(rec);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [uid]);
 
   const refresh = useCallback(async (): Promise<void> => {
-    // The dead end the gate reaches when auth never reports is retryable, because BlockedScreen's
-    // retry button calls exactly this. Guarded on the budget already having expired: before that
-    // point `currentUser` is not trustworthy on Android — FirebaseAuth restores persistence
-    // asynchronously and can answer `null` for a signed-in device, which is precisely the guess
-    // this whole change exists to stop. After twelve silent seconds it is the best answer
-    // available, and a `null` there is an observed signed-out state rather than an assumption.
+    const intact = await verifyIntegrityNow();
+    if (!intact) return;
     if (authInitFailedRef.current && !authHydratedRef.current && ensureFirebase()) {
       acceptAuthReport(getAuth().currentUser, 'retry');
     }
@@ -147,34 +174,55 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       if (!target) {
         setLive(null);
         setLiveUid(null);
+        await clearSealedAccessCache();
         return;
+      }
+      // Verify Firebase Auth ID token has not been remotely disabled/revoked.
+      try {
+        const current = getAuth().currentUser;
+        if (current) {
+          await current.getIdTokenResult(true);
+        }
+      } catch (tokenErr) {
+        const code = String((tokenErr as { code?: unknown })?.code ?? '');
+        if (code.includes('user-disabled') || code.includes('user-token-expired') || code.includes('user-not-found')) {
+          await clearSealedAccessCache();
+          setLive({ status: 'disabled', expiresAt: null, serverTimeMs: trustedNowSyncMs() });
+          setLiveUid(target);
+          return;
+        }
       }
       try {
         const result = await validate();
-        setNowMs(Date.now());
+        setNowMs(result.serverTimeMs);
         setLive(result);
         setLiveUid(target);
         setTransportFailed(false);
         mark(`subscription-verdict:${result.status}`);
-        if (result.status === 'authorized') {
-          setLastGood(result.serverTimeMs);
-          await AsyncStorage.setItem(
-            CACHE_KEY,
-            JSON.stringify({ lastGoodAuthorizedAt: result.serverTimeMs }),
-          );
+        if (result.status === 'authorized' && result.expiresAt !== null) {
+          await saveSealedAccessCache(target, result.serverTimeMs, result.expiresAt);
+          setSealedCache({
+            uid: target,
+            lastGoodAuthorizedAt: result.serverTimeMs,
+            expiresAt: result.expiresAt,
+            monotonicAt: getMonotonicUptimeMs(),
+            certAnchor: checkRuntimeIntegritySync()?.certAnchor ?? '',
+          });
+        } else {
+          await clearSealedAccessCache();
+          setSealedCache(null);
         }
       } catch (e) {
-        setNowMs(Date.now());
+        setNowMs(effectiveOfflineNowMs(trustedNowSyncMs(), sealedCache, getMonotonicUptimeMs()));
         if (e instanceof TransportError) {
           setTransportFailed(true);
           mark('subscription-verdict:transport-error');
           return;
         }
-        // A non-transport failure (e.g. a rejected custom claim) is a real answer that we
-        // cannot turn into a subscription state. Record it as `error`, which blocks and is
-        // never grace-eligible, rather than inventing a plausible status.
         setTransportFailed(false);
-        setLive({ status: 'error', expiresAt: null, serverTimeMs: Date.now() });
+        await clearSealedAccessCache();
+        setSealedCache(null);
+        setLive({ status: 'error', expiresAt: null, serverTimeMs: trustedNowSyncMs() });
         setLiveUid(target);
       }
     })();
@@ -184,7 +232,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     } finally {
       inFlight.current = null;
     }
-  }, [uid, acceptAuthReport]);
+  }, [uid, acceptAuthReport, verifyIntegrityNow, sealedCache]);
 
   useEffect(() => {
     if (!ensureFirebase()) {
@@ -220,12 +268,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && shouldRevalidate(live?.serverTimeMs ?? null, Date.now(), REVALIDATE_MS)) {
-        void refresh();
+      if (state === 'active') {
+        void verifyIntegrityNow();
+        if (shouldRevalidate(live?.serverTimeMs ?? null, trustedNowSyncMs(), REVALIDATE_MS)) {
+          void refresh();
+        }
       }
     });
     return () => sub.remove();
-  }, [live, refresh]);
+  }, [live, refresh, verifyIntegrityNow]);
+
+  const effectiveOfflineNow = effectiveOfflineNowMs(nowMs, sealedCache, getMonotonicUptimeMs());
 
   const facts: GateFacts = useMemo(
     () => ({
@@ -235,9 +288,13 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       liveUid,
       live,
       transportFailed,
-      lastGoodAuthorizedAt,
-      nowMs,
+      lastGoodAuthorizedAt:
+        sealedCache && sealedCache.uid === uid ? sealedCache.lastGoodAuthorizedAt : null,
+      nowMs: effectiveOfflineNow,
       graceMs: graceMsFrom(config),
+      integrityOk: !integrityTampered,
+      cachedExpiresAt:
+        sealedCache && sealedCache.uid === uid ? sealedCache.expiresAt : null,
     }),
     [
       uid,
@@ -246,9 +303,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       liveUid,
       live,
       transportFailed,
-      lastGoodAuthorizedAt,
-      nowMs,
+      sealedCache,
+      effectiveOfflineNow,
       config,
+      integrityTampered,
     ],
   );
 
@@ -265,6 +323,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     route: routeFor(decision),
     user,
     access: liveUid === uid ? live : null,
+    integrityTampered,
+    tamperReasons,
     refresh,
   };
 

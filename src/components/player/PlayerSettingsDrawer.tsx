@@ -26,7 +26,11 @@ import {
   VIDEO_ASPECT_OPTIONS,
   type VideoAspect,
 } from '@/src/hooks/useVideoAspect';
-import type { AudioTrackOption } from '@/src/utils/audioTracks';
+import {
+  formatAudioTrackLabel,
+  getAudioLanguageLabel,
+  type AudioTrackOption,
+} from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
@@ -115,6 +119,8 @@ interface PlayerSettingsDrawerProps {
   selectedAudioIndex?: number | null;
   /** `null` hands the choice back to the player's default track selection. */
   onSelectAudio?: (index: number | null) => void;
+  /** User's preferred audio language code for context in the Audio drawer. */
+  preferredAudioLanguage?: string;
   variants: Variant[];
   /** `null` means "Auto" (master ABR). */
   selectedVariantUri: string | null;
@@ -166,6 +172,7 @@ export const PlayerSettingsDrawer = ({
   audioTracksNotice,
   selectedAudioIndex,
   onSelectAudio,
+  preferredAudioLanguage,
   variants,
   selectedVariantUri,
   onSelectQuality,
@@ -209,18 +216,20 @@ export const PlayerSettingsDrawer = ({
       ? 'Off'
       : subtitleTracks.find((t) => t.id === selectedSubtitleId)?.label ??
         'On';
+  const activeSource = streamflixSources.find(
+    (s) => s.id === activeStreamflixSourceId,
+  );
   const activeSourceName =
-    streamflixSources.find((s) => s.id === activeStreamflixSourceId)?.name ??
-    streamflixSources[0]?.name ??
-    'Auto';
-  // `null` here means nobody told us which track is playing — the player picked
-  // one by its own rules and never reported it. Say so instead of naming the
-  // first track, which is a guess about what the user is hearing.
-  const audioValue =
+    activeSource?.name ?? streamflixSources[0]?.name ?? 'Auto';
+  const rawAudioLabel =
     selectedAudioIndex == null
-      ? 'Default'
+      ? activeSource?.language ||
+        (preferredAudioLanguage
+          ? `Default (${getAudioLanguageLabel(preferredAudioLanguage)})`
+          : 'Default')
       : audioTracks.find((t) => t.index === selectedAudioIndex)?.label ??
         'Default';
+  const audioValue = formatAudioTrackLabel(rawAudioLabel);
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -298,15 +307,18 @@ export const PlayerSettingsDrawer = ({
                 />
               </SettingsSection>
 
-              <SettingsSection title="Audio & subtitles">
-                {onSelectAudio && audioTracks.length > 1 && (
+              <SettingsSection title="Audio">
+                {onSelectAudio || streamflixSources.length > 0 ? (
                   <SettingsMenuRow
                     icon={AudioLines}
-                    label="Audio"
+                    label="Audio track"
                     value={audioValue}
                     onPress={() => setActiveCategory('audio')}
                   />
-                )}
+                ) : null}
+              </SettingsSection>
+
+              <SettingsSection title="Subtitles">
                 <SettingsMenuRow
                   icon={Captions}
                   label="Subtitles"
@@ -362,36 +374,66 @@ export const PlayerSettingsDrawer = ({
           )}
 
           {activeCategory === 'audio' && (
-            <VStack space="xs">
-              {/* Without this the control is one-way: a wrong pick — or a track
-                  the stream switches mid-playback — could not be undone without
-                  leaving the player. */}
-              <OptionRow
-                label="Default"
-                hint="Player's choice"
-                active={selectedAudioIndex == null}
-                hasTVPreferredFocus
-                onPress={() => {
-                  onSelectAudio?.(null);
-                  setActiveCategory(null);
-                }}
-              />
-              {audioTracks.map((track, idx) => (
+            <VStack space="md">
+              <VStack space="xs">
+                <Text
+                  size="2xs"
+                  bold
+                  className="px-2 uppercase tracking-wide text-muted-foreground"
+                >
+                  Stream audio tracks
+                </Text>
                 <OptionRow
-                  key={track.index}
-                  label={track.label}
-                  active={track.index === selectedAudioIndex}
-                  hasTVPreferredFocus={idx === 0}
+                  label="Default"
+                  hint="Player's choice"
+                  active={selectedAudioIndex == null}
+                  hasTVPreferredFocus
                   onPress={() => {
-                    onSelectAudio?.(track.index);
+                    onSelectAudio?.(null);
                     setActiveCategory(null);
                   }}
                 />
-              ))}
-              {audioTracksNotice ? (
-                <Text size="sm" className="py-2 text-muted-foreground">
-                  {audioTracksNotice}
-                </Text>
+                {audioTracks.map((track, idx) => (
+                  <OptionRow
+                    key={track.index}
+                    label={formatAudioTrackLabel(track.label)}
+                    active={track.index === selectedAudioIndex}
+                    hasTVPreferredFocus={idx === 0 && audioTracks.length > 1}
+                    onPress={() => {
+                      onSelectAudio?.(track.index);
+                      setActiveCategory(null);
+                    }}
+                  />
+                ))}
+                {audioTracksNotice ? (
+                  <Text size="xs" className="px-2 py-1 text-muted-foreground">
+                    {audioTracksNotice}
+                  </Text>
+                ) : null}
+              </VStack>
+
+              {onSelectStreamflixSource && streamflixSources.length > 1 ? (
+                <VStack space="xs" className="border-t border-border/50 pt-3">
+                  <Text
+                    size="2xs"
+                    bold
+                    className="px-2 uppercase tracking-wide text-muted-foreground"
+                  >
+                    Switch audio stream / dub
+                  </Text>
+                  {streamflixSources.map((s) => (
+                    <OptionRow
+                      key={s.id}
+                      label={s.language ? `${s.name} · ${s.language}` : s.name}
+                      hint={s.id === activeStreamflixSourceId ? 'Playing' : 'Switch'}
+                      active={s.id === activeStreamflixSourceId}
+                      onPress={() => {
+                        onSelectStreamflixSource(s.id);
+                        setActiveCategory(null);
+                      }}
+                    />
+                  ))}
+                </VStack>
               ) : null}
             </VStack>
           )}

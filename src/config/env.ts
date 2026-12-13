@@ -1,10 +1,24 @@
 /**
  * Centralized runtime configuration.
- * Values are read from `EXPO_PUBLIC_*` variables so secrets live in `.env`,
- * never hardcoded in source. See `.env.example` for the required keys.
+ * On Android builds, sensitive keys are sealed with AES-256-GCM bound to the
+ * app signing certificate and unsealed in native memory by `ExpoApkIntegrity`.
+ * Other platforms and tests fall back to `EXPO_PUBLIC_*` variables.
  */
 
 import { FEATURES } from '@/src/config/features';
+import { readSealedEnvConfig } from '@/src/utils/apkIntegrity';
+
+const sealed =
+  typeof readSealedEnvConfig === 'function' ? readSealedEnvConfig() : null;
+
+const readCredential = (
+  sealedVal: string | undefined,
+  envVal: string | undefined,
+): string | undefined => {
+  if (sealed?.tampered) return undefined;
+  const candidate = sealed?.unsealed ? sealedVal : envVal;
+  return candidate?.trim() || envVal?.trim() || undefined;
+};
 
 const required = (value: string | undefined, name: string): string => {
   if (!value) {
@@ -18,17 +32,29 @@ export const TMDB_CONFIG = {
   // Not secrets and never change, so an unset value falls back to the documented default
   // instead of producing a base URL of '' — which makes `new URL()` throw before the first
   // request is even attempted. The CI workflow already supplies these same two defaults.
-  BASE_URL: process.env.EXPO_PUBLIC_TMDB_BASE_URL?.trim() || 'https://api.themoviedb.org/3',
+  BASE_URL:
+    readCredential(sealed?.tmdbBaseUrl, process.env.EXPO_PUBLIC_TMDB_BASE_URL) ||
+    'https://api.themoviedb.org/3',
   IMAGE_BASE_URL:
-    process.env.EXPO_PUBLIC_TMDB_IMAGE_BASE_URL?.trim() || 'https://image.tmdb.org/t/p/w500',
+    readCredential(sealed?.tmdbImageBaseUrl, process.env.EXPO_PUBLIC_TMDB_IMAGE_BASE_URL) ||
+    'https://image.tmdb.org/t/p/w500',
   // The key gets no fallback: it is a secret, and a build without one has to say so plainly
   // rather than let every request come back as a TMDB 401 that reads like a blocked network.
-  API_KEY: required(process.env.EXPO_PUBLIC_TMDB_API_KEY, 'EXPO_PUBLIC_TMDB_API_KEY'),
+  API_KEY: required(
+    readCredential(sealed?.tmdbApiKey, process.env.EXPO_PUBLIC_TMDB_API_KEY),
+    'EXPO_PUBLIC_TMDB_API_KEY',
+  ),
 } as const;
 
 export const WYZIE_SUBS_CONFIG = {
-  BASE_URL: required(process.env.EXPO_PUBLIC_WYZIE_BASE_URL, 'EXPO_PUBLIC_WYZIE_BASE_URL'),
-  API_KEY: required(process.env.EXPO_PUBLIC_WYZIE_API_KEY, 'EXPO_PUBLIC_WYZIE_API_KEY'),
+  BASE_URL: required(
+    readCredential(sealed?.wyzieBaseUrl, process.env.EXPO_PUBLIC_WYZIE_BASE_URL),
+    'EXPO_PUBLIC_WYZIE_BASE_URL',
+  ),
+  API_KEY: required(
+    readCredential(sealed?.wyzieApiKey, process.env.EXPO_PUBLIC_WYZIE_API_KEY),
+    'EXPO_PUBLIC_WYZIE_API_KEY',
+  ),
   TIMEOUT: 10000,
 } as const;
 
@@ -42,17 +68,23 @@ export const SAMPLE_VIDEO_URL =
 // GitHub repository the in-app updater polls for the latest release. Override
 // via `.env` if you fork the project into your own repo.
 // Watch-party WebSocket, e.g. wss://flickv4.nibbleph.dev
+const watchPartyUrl =
+  readCredential(sealed?.watchPartyUrl, process.env.EXPO_PUBLIC_WATCH_PARTY_URL) || '';
+
 export const WATCH_PARTY_CONFIG = {
-  url: process.env.EXPO_PUBLIC_WATCH_PARTY_URL?.trim() || '',
+  url: watchPartyUrl,
   // The flag wins over the environment: a build that hides a feature must hide it even when
   // a server URL is configured, or the settings row and player buttons stay visible.
-  enabled: FEATURES.watchParty && Boolean(process.env.EXPO_PUBLIC_WATCH_PARTY_URL?.trim()),
+  enabled: FEATURES.watchParty && Boolean(watchPartyUrl),
 } as const;
 
 /** FlixQuest scraper API (VOD providers + DLHD live TV). Empty = feature off. */
+const flixquestUrl =
+  readCredential(sealed?.flixquestApiUrl, process.env.EXPO_PUBLIC_FLIXQUEST_API_URL) || '';
+
 export const FLIXQUEST_CONFIG = {
-  url: process.env.EXPO_PUBLIC_FLIXQUEST_API_URL?.trim() || '',
-  enabled: Boolean(process.env.EXPO_PUBLIC_FLIXQUEST_API_URL?.trim()),
+  url: flixquestUrl,
+  enabled: Boolean(flixquestUrl),
 } as const;
 
 /**
@@ -79,7 +111,7 @@ export const LIVE_TV_CONFIG = {
  * Override with EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID when a different project is wired.
  */
 export const GOOGLE_WEB_CLIENT_ID =
-  process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID?.trim() ||
+  readCredential(sealed?.googleWebClientId, process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID) ||
   '283831382421-edj7c7vbvl8m2ksmuan5o318d7lee7ql.apps.googleusercontent.com';
 
 /**

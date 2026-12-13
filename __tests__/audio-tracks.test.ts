@@ -10,6 +10,10 @@
 import type { AudioTrack } from 'react-native-video';
 import {
   audioTracksNotice,
+  buildPreferredAudioOrder,
+  findPreferredAudioTrackIndex,
+  formatAudioTrackLabel,
+  normalizeAudioLanguageCode,
   resolveActiveAudioIndex,
   toAudioTrackOptions,
 } from '@/src/utils/audioTracks';
@@ -122,5 +126,38 @@ describe('audioTracksNotice', () => {
     // A report of zero tracks is not evidence of "one muxed track" — saying that
     // would describe the stream, not what the player said.
     expect(audioTracksNotice(0, true)).not.toMatch(/muxed|one track/i);
+  });
+});
+
+describe('preferred audio language matching', () => {
+  it('normalizes ISO 639-1, ISO 639-2, and language words', () => {
+    expect(normalizeAudioLanguageCode('eng')).toBe('en');
+    expect(normalizeAudioLanguageCode('en-US')).toBe('en');
+    expect(normalizeAudioLanguageCode('Hindi [5.1]')).toBe('hi');
+    expect(normalizeAudioLanguageCode('hin')).toBe('hi');
+    expect(normalizeAudioLanguageCode('und')).toBe('');
+  });
+
+  it('formats bare codes into readable names while keeping full titles intact', () => {
+    expect(formatAudioTrackLabel('eng')).toBe('English');
+    expect(formatAudioTrackLabel('hi')).toBe('Hindi');
+    expect(formatAudioTrackLabel('Director commentary')).toBe('Director commentary');
+  });
+
+  it('selects the preferred embedded track index even when another language sits at index 0', () => {
+    const dualAudio = [
+      track({ index: 0, language: 'hin', selected: true }),
+      track({ index: 1, language: 'eng' }),
+    ];
+    expect(findPreferredAudioTrackIndex(dualAudio, 'en')).toBe(1);
+    expect(findPreferredAudioTrackIndex(dualAudio, 'hi')).toBe(0);
+    expect(findPreferredAudioTrackIndex(dualAudio, 'ja')).toBeNull();
+    expect(findPreferredAudioTrackIndex(dualAudio, '')).toBeNull();
+  });
+
+  it('prioritizes English first when preferred is en and avoids keeping Hindi ahead of English', () => {
+    expect(buildPreferredAudioOrder('en')).toEqual(['en']);
+    expect(buildPreferredAudioOrder('hi')).toEqual(['hi', 'en']);
+    expect(buildPreferredAudioOrder('')).toEqual(['en', 'hi']);
   });
 });

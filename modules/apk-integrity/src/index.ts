@@ -13,10 +13,46 @@ export interface ApkMeasurements {
   sizeBytes: number | null;
 }
 
+export interface RuntimeIntegrityReport {
+  ok: boolean;
+  releaseBuild: boolean;
+  reasons: string[];
+  signingAnchorValid: boolean;
+  certAnchor: string;
+  packageName: string;
+  monotonicMs: number;
+}
+
+export interface SealedEnvConfig {
+  unsealed: boolean;
+  tampered: boolean;
+  tmdbApiKey?: string;
+  tmdbBaseUrl?: string;
+  tmdbImageBaseUrl?: string;
+  wyzieBaseUrl?: string;
+  wyzieApiKey?: string;
+  watchPartyUrl?: string;
+  flixquestApiUrl?: string;
+  googleWebClientId?: string;
+}
+
 interface NativeApkIntegrity {
+  sealedConfig?: SealedEnvConfig;
+  runtimeIntegrity?: RuntimeIntegrityReport;
+  unsealConfig?: () => SealedEnvConfig;
+  monotonicUptimeMs?: (() => number) | number;
+  verifyRuntimeIntegrity?: () => RuntimeIntegrityReport;
+  verifyRuntimeIntegrityAsync?: () => Promise<RuntimeIntegrityReport>;
   inspectApk(path: string): Promise<Partial<ApkMeasurements> | null>;
   canInstallFromUnknownSources(): Promise<boolean>;
   installedVersionCode(): Promise<number | null>;
+  startBackgroundDownload?: (
+    title: string,
+    body: string,
+    progress: number,
+    indeterminate: boolean,
+  ) => Promise<boolean>;
+  stopBackgroundDownload?: () => Promise<boolean>;
 }
 
 // Resolved lazily: the native side only exists on Android, and touching it at module scope would
@@ -48,13 +84,87 @@ const toFsPath = (uriOrPath: string): string =>
 /** False when the platform, the build, or the link is missing the native verifier. */
 export const apkIntegrityAvailable = (): boolean => getNative() !== null;
 
+/** Synchronously reads the build-time AES-256-GCM unsealed credentials on Android. */
+export const readSealedEnvConfig = (): SealedEnvConfig | null => {
+  const native = getNative();
+  if (!native) return null;
+  if (native.sealedConfig) return native.sealedConfig;
+  try {
+    return typeof native.unsealConfig === 'function' ? native.unsealConfig() : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Synchronously checks runtime tamper signals (signature anchor, debug/hook/clone checks). */
+export const checkRuntimeIntegritySync = (): RuntimeIntegrityReport | null => {
+  const native = getNative();
+  if (!native) return null;
+  try {
+    if (typeof native.verifyRuntimeIntegrity === 'function') {
+      return native.verifyRuntimeIntegrity();
+    }
+    return native.runtimeIntegrity ?? null;
+  } catch {
+    return null;
+  }
+};
+
+export const checkRuntimeIntegrity = async (): Promise<RuntimeIntegrityReport | null> => {
+  const native = getNative();
+  if (!native) return null;
+  try {
+    if (typeof native.verifyRuntimeIntegrityAsync === 'function') {
+      return await native.verifyRuntimeIntegrityAsync();
+    }
+    return checkRuntimeIntegritySync();
+  } catch {
+    return checkRuntimeIntegritySync();
+  }
+};
+
+/** Monotonic device uptime in milliseconds (immune to wall-clock rollback). */
+export const getMonotonicUptimeMs = (): number | null => {
+  const native = getNative();
+  if (!native) return null;
+  try {
+    const val =
+      typeof native.monotonicUptimeMs === 'function'
+        ? native.monotonicUptimeMs()
+        : native.monotonicUptimeMs;
+    return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
+  } catch {
+    return null;
+  }
+};
+
+export const startNativeDownloadKeepAlive = async (
+  title: string,
+  body: string,
+  progress: number,
+  indeterminate: boolean,
+): Promise<boolean> => {
+  const native = getNative();
+  if (!native?.startBackgroundDownload) return false;
+  try {
+    return await native.startBackgroundDownload(title, body, progress, indeterminate);
+  } catch {
+    return false;
+  }
+};
+
+export const stopNativeDownloadKeepAlive = async (): Promise<boolean> => {
+  const native = getNative();
+  if (!native?.stopBackgroundDownload) return false;
+  try {
+    return await native.stopBackgroundDownload();
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Whether Android will let this app start an installer at all.
- *
- * A device that cannot answer is reported as allowed. That is deliberate and it is the opposite
- * of the digest rule: guessing "no" here would lock a user out of an update they are permitted to
- * install, while guessing "yes" costs nothing but Android's own prompt. A wrong digest, by
- * contrast, would install somebody else's file, so unknown there means refusal.
  */
 export const canInstallFromUnknownSources = async (): Promise<boolean> => {
   const native = getNative();
@@ -68,9 +178,6 @@ export const canInstallFromUnknownSources = async (): Promise<boolean> => {
 
 /**
  * The `versionCode` of the package the user is running, or null when nothing could be read.
- *
- * Null rather than 0: an unreadable code must leave the decision to the version names, where a
- * fabricated 0 would make every published release look newer than the installed app.
  */
 export const getInstalledVersionCode = async (): Promise<number | null> => {
   const native = getNative();
@@ -98,10 +205,19 @@ export const inspectApk = async (
     const report = await native.inspectApk(toFsPath(uriOrPath));
     if (!report) return null;
     return {
-      sha256: report.sha256 ?? null,
-      packageName: report.packageName ?? null,
-      signingCertSha256: report.signingCertSha256 ?? null,
-      sizeBytes: typeof report.sizeBytes === 'number' ? report.sizeBytes : null,
+      sha256: typeof report.sha256 === 'string' && report.sha256.length > 0 ? report.sha256 : null,
+      packageName:
+        typeof report.packageName === 'string' && report.packageName.length > 0
+          ? report.packageName
+          : null,
+      signingCertSha256:
+        typeof report.signingCertSha256 === 'string' && report.signingCertSha256.length > 0
+          ? report.signingCertSha256
+          : null,
+      sizeBytes:
+        typeof report.sizeBytes === 'number' && Number.isFinite(report.sizeBytes) && report.sizeBytes > 0
+          ? Math.floor(report.sizeBytes)
+          : null,
     };
   } catch {
     return null;

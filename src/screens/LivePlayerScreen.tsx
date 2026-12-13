@@ -47,6 +47,7 @@ import {
 } from '@/src/services/liveTv/livePlaybackTuning';
 import { FONT } from '@/src/theme/tokens';
 import { isTV } from '@/src/utils/tv';
+import { useSession } from '@/src/firebase/auth/SessionProvider';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 const playbackDiagnosticSummary = (failure: PlaybackFailure | null): string | null => {
@@ -70,6 +71,9 @@ export const LivePlayerScreen = ({
 }: RootStackScreenProps<'LivePlayer'>) => {
   const { channel: initialChannel, stream: initialStream } = route.params;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const { decision, integrityTampered } = useSession();
+  const gateAuthorized =
+    !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
 
   // The channel list is read from the service rather than handed in through params: the
   // merged catalogue is ~12.5k entries, and as a param every one of them stayed reachable
@@ -309,6 +313,7 @@ export const LivePlayerScreen = ({
   }, [primeContainer, resetAttemptState]);
 
   useEffect(() => {
+    if (!gateAuthorized) return;
     if (!initialStream?.url) {
       void loadStream(initialChannel);
       return;
@@ -518,6 +523,14 @@ export const LivePlayerScreen = ({
 
   const openChannels = useCallback(() => setChannelsOpen(true), []);
   const handleBack = useCallback(() => navigation.goBack(), [navigation]);
+
+  if (!gateAuthorized) {
+    return (
+      <Box className="flex-1 bg-black">
+        <StatusBar hidden />
+      </Box>
+    );
+  }
 
   return (
     <Box className="flex-1 bg-black">

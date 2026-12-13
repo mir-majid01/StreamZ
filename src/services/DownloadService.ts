@@ -20,10 +20,16 @@ import {
   type Variant,
 } from '@/src/utils/hlsVariants';
 import {
+  clearJobNotificationDedupe,
+  computeDownloadPct,
   dismissJobNotification,
   ensureChannel as ensureNotifChannel,
   publishJobNotification,
 } from './DownloadNotifier';
+import {
+  startNativeDownloadKeepAlive,
+  stopNativeDownloadKeepAlive,
+} from '@/src/utils/apkIntegrity';
 import { serveLocalHls, stopLocalHlsServer } from './LocalDownloadServer';
 import { WyzieService } from './WyzieService';
 
@@ -154,8 +160,9 @@ export interface EnqueueOptions {
 // ---------------------------------------------------------------------------
 
 const STORAGE_KEY = 'flick.downloads';
-const SEGMENT_CONCURRENCY = 4;
+const SEGMENT_CONCURRENCY = 6;
 const SEGMENT_RETRIES = 3;
+const KEEPALIVE_SYNC_INTERVAL_MS = 450;
 
 const TAG = '[DownloadService]';
 // eslint-disable-next-line no-console
@@ -287,6 +294,8 @@ class DownloadServiceImpl {
   private abortControllers = new Map<string, Set<AbortController>>();
   /** Cancellation flags per job. */
   private cancelled = new Set<string>();
+  private keepAliveActive = false;
+  private lastKeepAliveSyncAt = 0;
 
   // -------------------------------------------------------------------------
   // Bootstrap / persistence
@@ -549,8 +558,10 @@ class DownloadServiceImpl {
       updatedAt: now,
     };
     this.jobs.set(id, job);
+    clearJobNotificationDedupe(id);
     this.persist();
     this.emit();
+    void this.syncBackgroundKeepAlive(true);
 
     // Kick off pipeline async — do not block the caller. A rejection here means
     // downloadHls/downloadSingleFile threw before setting their own terminal
@@ -595,7 +606,9 @@ class DownloadServiceImpl {
       return;
     }
     this.cancelled.delete(id);
+    clearJobNotificationDedupe(id);
     this.updateJob(id, { status: 'queued', error: undefined });
+    void this.syncBackgroundKeepAlive(true);
     const resolvedServer =
       server ??
       job.server ??
@@ -658,6 +671,7 @@ class DownloadServiceImpl {
     }
     this.jobs.delete(id);
     this.persist();
+    void this.syncBackgroundKeepAlive(true);
     void dismissJobNotification(id);
     this.emit();
   }
@@ -1267,6 +1281,49 @@ class DownloadServiceImpl {
   // Reactivity helpers
   // -------------------------------------------------------------------------
 
+  private async syncBackgroundKeepAlive(force = false): Promise<void> {
+    if (Platform.OS !== 'android') return;
+    const active = Array.from(this.jobs.values()).filter(
+      (j) =>
+        j.status === 'queued' ||
+        j.status === 'resolving' ||
+        j.status === 'downloading',
+    );
+    if (active.length === 0) {
+      if (this.keepAliveActive) {
+        this.keepAliveActive = false;
+        this.lastKeepAliveSyncAt = 0;
+        await stopNativeDownloadKeepAlive();
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && this.keepAliveActive && now - this.lastKeepAliveSyncAt < KEEPALIVE_SYNC_INTERVAL_MS) {
+      return;
+    }
+    this.lastKeepAliveSyncAt = now;
+
+    const lead = active[0];
+    const totalPct = active.reduce((sum, j) => sum + computeDownloadPct(j), 0);
+    const avgPct = Math.round(totalPct / active.length);
+    const title =
+      active.length === 1
+        ? `Downloading ${lead.title}`
+        : `Downloading ${active.length} items`;
+    const body =
+      lead.status === 'resolving' && avgPct === 0
+        ? `Preparing ${lead.title}…`
+        : `${avgPct}% · Downloading in background`;
+    const started = await startNativeDownloadKeepAlive(
+      title,
+      body,
+      avgPct,
+      avgPct === 0,
+    );
+    this.keepAliveActive = started;
+  }
+
   private updateJob(id: string, patch: Partial<DownloadJob>): void {
     const current = this.jobs.get(id);
     if (!current) return;
@@ -1274,14 +1331,11 @@ class DownloadServiceImpl {
     this.jobs.set(id, next);
     this.persist();
     this.emit();
-    // Publish a notification off the same source-of-truth as the UI. This
-    // is the *only* place we notify from — segment progress and terminal
-    // transitions both flow through here, so we don't have to sprinkle
-    // notification calls across the download pipeline.
-    //
-    // `publishJobNotification` has its own 500 ms throttle per job, so
-    // calling it from every progress tick is safe.
-    void publishJobNotification(next);
+    const isTerminal = next.status === 'completed' || next.status === 'failed' || next.status === 'paused';
+    void this.syncBackgroundKeepAlive(isTerminal);
+    void publishJobNotification(next, {
+      nativeKeepAliveActive: this.keepAliveActive,
+    });
   }
 
   private emit(): void {

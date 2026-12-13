@@ -21,6 +21,7 @@ export type RootStackParamList = {
   Downloads: undefined;
   Detail: { item: MediaItem };
   ViewMore: { title: string; query: CategoryQuery };
+  AudioSettings: undefined;
   SubtitleSettings: undefined;
   ServerSettings: undefined;
   VideoQualitySettings: undefined;
@@ -30,6 +31,7 @@ export type RootStackParamList = {
   Disclaimer: undefined;
   Credits: undefined;
   FinishedMovies: undefined;
+  WatchHistory: undefined;
   MyList: undefined;
   JoinParty: { code?: string };
   LivePlayer: {

@@ -6,13 +6,98 @@ export interface AudioTrackOption {
   label: string;
 }
 
+export interface AudioLanguageOption {
+  code: string;
+  label: string;
+}
+
+export const AUDIO_LANGUAGES: AudioLanguageOption[] = [
+  { code: 'en', label: 'English' },
+  { code: 'hi', label: 'Hindi' },
+  { code: '', label: 'Original / Default' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'zh', label: 'Chinese' },
+  { code: 'ta', label: 'Tamil' },
+  { code: 'te', label: 'Telugu' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'it', label: 'Italian' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'ru', label: 'Russian' },
+  { code: 'tr', label: 'Turkish' },
+  { code: 'id', label: 'Indonesian' },
+];
+
+const ISO2_TO_ISO1: Record<string, string> = {
+  en: 'en',
+  eng: 'en',
+  english: 'en',
+  hi: 'hi',
+  hin: 'hi',
+  hindi: 'hi',
+  es: 'es',
+  spa: 'es',
+  spanish: 'es',
+  espanol: 'es',
+  fr: 'fr',
+  fra: 'fr',
+  fre: 'fr',
+  french: 'fr',
+  de: 'de',
+  deu: 'de',
+  ger: 'de',
+  german: 'de',
+  ja: 'ja',
+  jpn: 'ja',
+  japanese: 'ja',
+  ko: 'ko',
+  kor: 'ko',
+  korean: 'ko',
+  zh: 'zh',
+  zho: 'zh',
+  chi: 'zh',
+  cmn: 'zh',
+  chinese: 'zh',
+  mandarin: 'zh',
+  ta: 'ta',
+  tam: 'ta',
+  tamil: 'ta',
+  te: 'te',
+  tel: 'te',
+  telugu: 'te',
+  pt: 'pt',
+  por: 'pt',
+  portuguese: 'pt',
+  it: 'it',
+  ita: 'it',
+  italian: 'it',
+  ar: 'ar',
+  ara: 'ar',
+  arabic: 'ar',
+  ru: 'ru',
+  rus: 'ru',
+  russian: 'ru',
+  tr: 'tr',
+  tur: 'tr',
+  turkish: 'tr',
+  id: 'id',
+  ind: 'id',
+  indonesian: 'id',
+};
+
+const CODE_TO_LABEL: Record<string, string> = Object.fromEntries(
+  AUDIO_LANGUAGES.filter((l) => l.code).map((l) => [l.code, l.label]),
+);
+
 /**
  * Turn the player's track list into picker options.
  *
  * A track is named exactly as far as the stream named it: title, then language,
  * then a neutral position. Labeling an unnamed track "English" would advertise
- * audio the app has no evidence for, which is the same mistake the server list
- * used to make.
+ * audio the app has no evidence for.
  */
 export const toAudioTrackOptions = (tracks: AudioTrack[]): AudioTrackOption[] =>
   tracks.map((track, position) => {
@@ -38,19 +123,68 @@ export const resolveActiveAudioIndex = (
 
 /**
  * What to say in the audio menu when there is nothing to pick.
- *
- * An empty list means one of two quite different things: the player reported its
- * tracks and the stream carries no separable audio, or the track event has not
- * arrived yet. Both render as a menu with one "Default" row, which is how a
- * working player got read as a broken one.
- *
- * It states only what the app was told. A stream that carries one muxed track and
- * a stream that reports nothing both produce an empty list here, and guessing
- * between them would advertise a property of the stream nobody measured.
  */
 export const audioTracksNotice = (trackCount: number, reported: boolean): string | null => {
   if (trackCount > 0) return null;
   return reported
     ? 'This stream has no separate audio tracks to choose from.'
     : 'Audio tracks appear once the stream has reported them.';
+};
+
+/** Normalize ISO 639-1, ISO 639-2/B/T, BCP-47 tags, or language words to ISO 639-1. */
+export const normalizeAudioLanguageCode = (raw?: string | null): string => {
+  if (!raw) return '';
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned || cleaned === 'und' || cleaned === 'unknown') return '';
+  const direct = ISO2_TO_ISO1[cleaned];
+  if (direct) return direct;
+  const primary = cleaned.split(/[-_\s/()[\],]+/).filter(Boolean);
+  for (const token of primary) {
+    if (ISO2_TO_ISO1[token]) return ISO2_TO_ISO1[token];
+  }
+  return '';
+};
+
+export const getAudioLanguageLabel = (code: string): string => {
+  const norm = normalizeAudioLanguageCode(code);
+  if (!code) return 'Original / Default';
+  return CODE_TO_LABEL[norm] ?? code;
+};
+
+/** Turn bare player language tags (`eng`, `hi`) into readable names in UI labels. */
+export const formatAudioTrackLabel = (rawLabel: string): string => {
+  const trimmed = rawLabel.trim();
+  if (!trimmed) return rawLabel;
+  const normalized = ISO2_TO_ISO1[trimmed.toLowerCase()];
+  if (normalized && CODE_TO_LABEL[normalized]) {
+    return CODE_TO_LABEL[normalized];
+  }
+  return trimmed;
+};
+
+/** Find the first track index whose language or title matches `preferredCode`. */
+export const findPreferredAudioTrackIndex = (
+  tracks: AudioTrack[],
+  preferredCode: string,
+): number | null => {
+  const target = normalizeAudioLanguageCode(preferredCode);
+  if (!target || !tracks.length) return null;
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    const langMatch = normalizeAudioLanguageCode(track.language) === target;
+    const titleMatch = normalizeAudioLanguageCode(track.title) === target;
+    if (langMatch || titleMatch) {
+      return track.index ?? i;
+    }
+  }
+  return null;
+};
+
+/** Preferred audio list for `rankSources`, falling back cleanly when unset. */
+export const buildPreferredAudioOrder = (preferredCode: string): string[] => {
+  const norm = normalizeAudioLanguageCode(preferredCode);
+  if (!norm) return ['en', 'hi'];
+  if (norm === 'en') return ['en'];
+  return [norm, 'en'];
 };

@@ -6,6 +6,7 @@ import { HeroBannerTV } from '@/src/components/tv/HeroBannerTV';
 import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
 import type { HomeRow } from '@/src/hooks/useHomeData';
 import type { CategoryQuery } from '@/src/services/categories';
@@ -25,6 +26,14 @@ interface HomeScreenTVProps {
   getContinueProgress: (item: MediaItem) => number | undefined;
   getContinueCaption: (item: MediaItem) => string | undefined;
   onRemoveContinue: (item: MediaItem) => void;
+  historyItems?: MediaItem[];
+  onPlayHistory?: (item: MediaItem) => void;
+  getHistoryProgress?: (item: MediaItem) => number | undefined;
+  getHistoryCaption?: (item: MediaItem) => string | undefined;
+  onRemoveHistory?: (item: MediaItem) => void;
+  onOpenHistory?: () => void;
+  historySelecting?: boolean;
+  setHistorySelecting?: (value: boolean) => void;
   cwSelecting: boolean;
   setCwSelecting: (value: boolean) => void;
   myListSelecting: boolean;
@@ -64,6 +73,14 @@ export const HomeScreenTV = ({
   getContinueProgress,
   getContinueCaption,
   onRemoveContinue,
+  historyItems = [],
+  onPlayHistory,
+  getHistoryProgress,
+  getHistoryCaption,
+  onRemoveHistory,
+  onOpenHistory,
+  historySelecting = false,
+  setHistorySelecting,
   cwSelecting,
   setCwSelecting,
   myListSelecting,
@@ -143,6 +160,22 @@ export const HomeScreenTV = ({
                 confirmTitle="Remove from My List?"
               />
             )}
+
+            {historyItems.length > 0 && onPlayHistory && onOpenHistory && getHistoryProgress && getHistoryCaption && onRemoveHistory && setHistorySelecting ? (
+              <WatchHistoryRow
+                items={historyItems}
+                deviceKind="tv"
+                layoutWidth={paneSize.width}
+                onItemPress={onPlayHistory}
+                onViewMore={onOpenHistory}
+                getProgress={getHistoryProgress}
+                getCaption={getHistoryCaption}
+                selectionEnabled={historySelecting}
+                onEnterSelection={() => setHistorySelecting(true)}
+                onExitSelection={() => setHistorySelecting(false)}
+                onConfirmDelete={onRemoveHistory}
+              />
+            ) : null}
 
             <GenreGrid deviceKind="tv" onSelect={onSelectGenre} />
 

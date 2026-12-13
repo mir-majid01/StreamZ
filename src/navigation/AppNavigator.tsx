@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useWindowDimensions } from 'react-native';
 import {
   NavigationContainer,
@@ -16,6 +16,7 @@ import { DetailScreen } from '@/src/screens/DetailScreen';
 import { PlayerScreen } from '@/src/screens/PlayerScreen';
 import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
+import { AudioSettingsScreen } from '@/src/screens/AudioSettingsScreen';
 import { SubtitleSettingsScreen } from '@/src/screens/SubtitleSettingsScreen';
 import { ServerSettingsScreen } from '@/src/screens/ServerSettingsScreen';
 import { VideoQualitySettingsScreen } from '@/src/screens/VideoQualitySettingsScreen';
@@ -25,6 +26,7 @@ import { PlaybackPerformanceScreen } from '@/src/screens/PlaybackPerformanceScre
 import { DisclaimerScreen } from '@/src/screens/DisclaimerScreen';
 import { CreditsScreen } from '@/src/screens/CreditsScreen';
 import { FinishedMoviesScreen } from '@/src/screens/FinishedMoviesScreen';
+import { HistoryScreen } from '@/src/screens/HistoryScreen';
 import { MyListScreen } from '@/src/screens/MyListScreen';
 import { TabNavigator } from './TabNavigator';
 import { TVNavigator } from './TVNavigator';
@@ -58,22 +60,12 @@ const navigationRef = createNavigationContainerRef<RootStackParamList>();
  */
 const GateSync = ({ currentRouteName }: { currentRouteName: string | undefined }) => {
   const { route: sessionRoute, decision } = useSession();
-  const prevRoute = useRef(sessionRoute);
 
   useEffect(() => {
     if (decision === 'bootstrapping') return;
     if (!navigationRef.isReady()) return;
-    // The container is ready but has not reported a route yet, so there is nothing to compare
-    // the verdict against. Returning here without consuming the verdict is the point: consuming
-    // it would leave the stack showing a route the gate no longer authorises until the next
-    // gate change.
     if (currentRouteName === undefined) return;
-    if (prevRoute.current === sessionRoute) return;
-    prevRoute.current = sessionRoute;
 
-    // Checked at the moment the gate changes, not on every navigation: the route the user
-    // is standing on may be a tab or a pushed screen inside `Main`, and the gate still
-    // owns the decision about whether they belong there.
     const resetTo = gateResetFor(sessionRoute, currentRouteName);
     if (resetTo) navigationRef.reset({ index: 0, routes: [{ name: resetTo }] });
   }, [sessionRoute, decision, currentRouteName]);
@@ -164,6 +156,7 @@ export const AppNavigator = () => {
           options={{ animation: 'slide_from_bottom' }}
         />
         <Stack.Screen name="ViewMore" component={ViewMoreScreen} />
+        <Stack.Screen name="AudioSettings" component={AudioSettingsScreen} />
         <Stack.Screen
           name="SubtitleSettings"
           component={SubtitleSettingsScreen}
@@ -185,6 +178,7 @@ export const AppNavigator = () => {
         <Stack.Screen name="Disclaimer" component={DisclaimerScreen} />
         <Stack.Screen name="Credits" component={CreditsScreen} />
         <Stack.Screen name="FinishedMovies" component={FinishedMoviesScreen} />
+        <Stack.Screen name="WatchHistory" component={HistoryScreen} />
         <Stack.Screen name="MyList" component={MyListScreen} />
         <Stack.Screen name="JoinParty" component={JoinPartyScreen} />
         <Stack.Screen
