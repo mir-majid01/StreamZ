@@ -22,19 +22,37 @@ const shortUrl = (url: string): string => {
 };
 
 const MAIN_URL = 'https://vidrock.net';
+const ENC_DEC_API = 'https://enc-dec.app/api';
 const STREAM_KEY = hexToBytes(
   '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f',
 );
-const REQUEST_TIMEOUT_MS = 10000;
-const VIDROCK_LIST_TIMEOUT_MS = 8000;
-const VIDZEE_KEY_TIMEOUT_MS = 6000;
+const REQUEST_TIMEOUT_MS = 6000;
+const VIDROCK_LIST_TIMEOUT_MS = 4500;
+const HEXA_TIMEOUT_MS = 4500;
+const VIDLINK_TIMEOUT_MS = 4500;
+const MEOWTV_TIMEOUT_MS = 4500;
+const VIDEASY_REQUEST_TIMEOUT_MS = 3500;
+const VIDZEE_KEY_TIMEOUT_MS = 2500;
 const VIDZEE_KEY_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 4000;
+const VIDEASY_NEGATIVE_TTL_MS = 120000;
+const HEXA_TOKEN_TTL_MS = 8 * 60 * 1000;
+const HEXA_TOKEN_MAX_USES = 18;
+const HEXA_NEGATIVE_TTL_MS = 60000;
+const MEOWTV_TICKET_TTL_MS = 8 * 60 * 1000;
+const MEOWTV_NEGATIVE_TTL_MS = 60000;
+const PROBE_TIMEOUT_MS = 2800;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
+const DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
 
+const HEXA_CAP = 'https://cap.hexa.su/15d2cf0395';
+const HEXA_API = 'https://theemoviedb.hexa.su/api/tmdb';
+const VIDLINK_ORIGIN = 'https://vidlink.pro';
+const MEOWTV_ORIGIN = 'https://meowtv.ru';
+const MEOWTV_API = 'https://api.meowtv.ru';
 const VIDEASY_API = 'https://api.videasy.net';
-const VIDEASY_DEC = 'https://enc-dec.app/api/dec-videasy';
+const VIDEASY_DEC = `${ENC_DEC_API}/dec-videasy`;
 const VIDZEE_PLAYER = 'https://player.vidzee.wtf';
 const VIDZEE_CORE = 'https://core.vidzee.wtf';
 const VIDZEE_PASS = '4f2a9c7d1e8b3a6f0d5c2e9a7b1f4d8c';
@@ -70,7 +88,14 @@ export interface StreamflixSource {
   uri: string;
   headers: Record<string, string>;
   subtitles: StreamflixSubtitle[];
-  extractor: 'vidrock' | 'videasy' | 'vidzee' | 'flixquest';
+  extractor:
+    | 'vidrock'
+    | 'hexa'
+    | 'vidlink'
+    | 'meowtv'
+    | 'videasy'
+    | 'vidzee'
+    | 'flixquest';
   extractUrl?: string;
 }
 
@@ -377,15 +402,31 @@ const withFallbackImdb = (
   }
 };
 
+let videasyFailedUntil = 0;
+
 const extractVideasy = async (
   source: StreamflixSource,
   signal?: AbortSignal,
   fallbackImdbId?: string | null,
 ): Promise<StreamflixSource | null> => {
   if (!source.extractUrl) return null;
+  if (Date.now() < videasyFailedUntil) return null;
   const requestUrl = withFallbackImdb(source.extractUrl, fallbackImdbId);
   log('videasy: GET', source.name);
-  const encRes = await streamflixFetch(requestUrl, {}, REQUEST_TIMEOUT_MS, signal);
+  let encRes: Response;
+  try {
+    encRes = await streamflixFetch(
+      requestUrl,
+      {},
+      VIDEASY_REQUEST_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    videasyFailedUntil = Date.now() + VIDEASY_NEGATIVE_TTL_MS;
+    log('videasy: fetch fail', error instanceof Error ? error.message : error);
+    return null;
+  }
   if (!encRes.ok) {
     log('videasy: http', encRes.status);
     return null;
@@ -491,10 +532,31 @@ let vidzeeMasterKey = '';
 let vidzeeKeyFailedUntil = 0;
 let vidzeeKeyInFlight: Promise<string | null> | null = null;
 
+let hexaToken = '';
+let hexaTokenExpiresAt = 0;
+let hexaTokenUsesLeft = 0;
+let hexaTokenFailedUntil = 0;
+let hexaTokenInFlight: Promise<string | null> | null = null;
+
+let meowTicket = '';
+let meowTicketExpiresAt = 0;
+let meowTicketFailedUntil = 0;
+let meowTicketInFlight: Promise<string | null> | null = null;
+
 const resetTransientCaches = () => {
+  videasyFailedUntil = 0;
   vidzeeMasterKey = '';
   vidzeeKeyFailedUntil = 0;
   vidzeeKeyInFlight = null;
+  hexaToken = '';
+  hexaTokenExpiresAt = 0;
+  hexaTokenUsesLeft = 0;
+  hexaTokenFailedUntil = 0;
+  hexaTokenInFlight = null;
+  meowTicket = '';
+  meowTicketExpiresAt = 0;
+  meowTicketFailedUntil = 0;
+  meowTicketInFlight = null;
 };
 
 const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -622,6 +684,456 @@ const extractVidzee = async (
   return { ...source, uri: url, kind: partySourceKind(url), subtitles };
 };
 
+const capitalize = (text: string): string =>
+  text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+
+const randomHexBytes = (byteCount: number): string => {
+  const bytes = new Uint8Array(byteCount);
+  const cryptoObj = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (cryptoObj?.getRandomValues) {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteCount; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+};
+
+const getHexaToken = async (signal?: AbortSignal): Promise<string | null> => {
+  if (
+    hexaToken &&
+    hexaTokenUsesLeft > 0 &&
+    Date.now() < hexaTokenExpiresAt
+  ) {
+    return hexaToken;
+  }
+  if (Date.now() < hexaTokenFailedUntil) return null;
+  if (!hexaTokenInFlight) {
+    hexaTokenInFlight = (async (): Promise<string | null> => {
+      try {
+        const capHeaders = {
+          Origin: 'https://hexa.su',
+          Referer: 'https://hexa.su/',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'User-Agent': DESKTOP_USER_AGENT,
+        };
+        const chRes = await streamflixFetch(
+          `${HEXA_CAP}/challenge`,
+          { method: 'POST', headers: capHeaders, body: '' },
+          HEXA_TIMEOUT_MS,
+        );
+        if (!chRes.ok) {
+          hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const challenge = (await chRes.json()) as unknown;
+        const encRes = await streamflixFetch(
+          `${ENC_DEC_API}/enc-hexa`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ challenge_data: challenge }),
+          },
+          HEXA_TIMEOUT_MS,
+        );
+        if (!encRes.ok) {
+          hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const encJson = (await encRes.json()) as {
+          status?: number;
+          result?: unknown;
+        };
+        if (!encJson.result) {
+          hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const redeemRes = await streamflixFetch(
+          `${HEXA_CAP}/redeem`,
+          {
+            method: 'POST',
+            headers: {
+              ...capHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(encJson.result),
+          },
+          HEXA_TIMEOUT_MS,
+        );
+        if (!redeemRes.ok) {
+          hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const redeemJson = (await redeemRes.json()) as { token?: string };
+        if (!redeemJson.token) {
+          hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+          return null;
+        }
+        hexaToken = redeemJson.token;
+        hexaTokenExpiresAt = Date.now() + HEXA_TOKEN_TTL_MS;
+        hexaTokenUsesLeft = HEXA_TOKEN_MAX_USES;
+        hexaTokenFailedUntil = 0;
+        return hexaToken;
+      } catch (error) {
+        log('hexa: token fail', error instanceof Error ? error.message : error);
+        hexaTokenFailedUntil = Date.now() + HEXA_NEGATIVE_TTL_MS;
+        return null;
+      } finally {
+        hexaTokenInFlight = null;
+      }
+    })();
+  }
+  return raceSignal(hexaTokenInFlight, signal);
+};
+
+const listHexa = async (
+  req: StreamflixResolveRequest,
+  signal?: AbortSignal,
+): Promise<StreamflixSource[]> => {
+  const tmdbId = Number(req.tmdbId);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
+  const token = await getHexaToken(signal);
+  if (!token) return [];
+  hexaTokenUsesLeft = Math.max(0, hexaTokenUsesLeft - 1);
+
+  const path =
+    req.mediaType === 'tv' && req.season != null && req.episode != null
+      ? `tv/${tmdbId}/season/${req.season}/episode/${req.episode}`
+      : `movie/${tmdbId}`;
+  const apiKey = randomHexBytes(32);
+  log('hexa: GET', path);
+  const res = await streamflixFetch(
+    `${HEXA_API}/${path}/images`,
+    {
+      headers: {
+        'User-Agent': DESKTOP_USER_AGENT,
+        Origin: 'https://hexa.su',
+        Referer: 'https://hexa.su/',
+        Accept: 'text/plain',
+        'X-Fingerprint-Lite': 'e9136c41504646444',
+        'X-Cap-Token': token,
+        'X-Api-Key': apiKey,
+      },
+    },
+    HEXA_TIMEOUT_MS,
+    signal,
+  );
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      hexaToken = '';
+      hexaTokenUsesLeft = 0;
+    }
+    log('hexa: http', res.status);
+    return [];
+  }
+  const encrypted = (await res.text()).trim();
+  if (!encrypted) return [];
+  const decRes = await streamflixFetch(
+    `${ENC_DEC_API}/dec-hexa`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: encrypted, key: apiKey }),
+    },
+    HEXA_TIMEOUT_MS,
+    signal,
+  );
+  if (!decRes.ok) {
+    log('hexa: dec http', decRes.status);
+    return [];
+  }
+  const decJson = (await decRes.json()) as {
+    status?: number;
+    result?: {
+      sources?: { server?: string; url?: string; language?: string }[];
+      subtitles?: { url?: string; label?: string; lang?: string }[];
+    };
+  };
+  const rawSources = decJson.result?.sources;
+  if (!Array.isArray(rawSources)) return [];
+  const subtitles: StreamflixSubtitle[] = (decJson.result?.subtitles ?? [])
+    .filter((t): t is { url: string; label?: string; lang?: string } => Boolean(t?.url))
+    .map((t) => ({ label: t.label || t.lang || 'Unknown', file: t.url }));
+
+  const out: StreamflixSource[] = [];
+  for (const s of rawSources) {
+    const url = typeof s?.url === 'string' ? s.url.trim() : '';
+    const server = typeof s?.server === 'string' ? s.server.trim() : '';
+    if (!url || !/^https?:\/\//i.test(url) || !server) continue;
+    log('hexa: source', server, shortUrl(url));
+    out.push({
+      id: `hexa-${slugId(server)}`,
+      name: `${capitalize(server)} (Hexa)`,
+      language: s.language || undefined,
+      kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
+      uri: url,
+      headers: {
+        Referer: 'https://hexa.su/',
+        Origin: 'https://hexa.su',
+        'User-Agent': USER_AGENT,
+      },
+      subtitles,
+      extractor: 'hexa',
+    });
+  }
+  return out;
+};
+
+const listVidlinkApi = async (
+  req: StreamflixResolveRequest,
+  signal?: AbortSignal,
+): Promise<StreamflixSource[]> => {
+  const tmdbId = Number(req.tmdbId);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
+  log('vidlink: GET', req.mediaType, tmdbId);
+  const encRes = await streamflixFetch(
+    `${ENC_DEC_API}/enc-vidlink?text=${tmdbId}`,
+    {},
+    VIDLINK_TIMEOUT_MS,
+    signal,
+  );
+  if (!encRes.ok) {
+    log('vidlink: enc http', encRes.status);
+    return [];
+  }
+  const encJson = (await encRes.json()) as { status?: number; result?: string };
+  const encryptedId = encJson.result;
+  if (!encryptedId) return [];
+
+  const apiPath =
+    req.mediaType === 'tv' && req.season != null && req.episode != null
+      ? `tv/${encryptedId}/${req.season}/${req.episode}`
+      : `movie/${encryptedId}`;
+  const dataRes = await streamflixFetch(
+    `${VIDLINK_ORIGIN}/api/b/${apiPath}`,
+    {
+      headers: {
+        'User-Agent': DESKTOP_USER_AGENT,
+        Origin: VIDLINK_ORIGIN,
+        Referer: `${VIDLINK_ORIGIN}/`,
+      },
+    },
+    VIDLINK_TIMEOUT_MS,
+    signal,
+  );
+  if (!dataRes.ok) {
+    log('vidlink: api http', dataRes.status);
+    return [];
+  }
+  const body = (await dataRes.json()) as {
+    sourceId?: string;
+    stream?: {
+      playlist?: string;
+      requiresProxy?: boolean;
+      qualities?: Record<string, { url?: string; type?: string }>;
+      captions?: { url?: string; language?: string; label?: string }[];
+    };
+  };
+  const stream = body?.stream;
+  if (!stream) return [];
+
+  const subtitles: StreamflixSubtitle[] = (stream.captions ?? [])
+    .filter((c): c is { url: string; language?: string; label?: string } => Boolean(c?.url))
+    .map((c) => ({ label: c.language || c.label || 'Unknown', file: c.url }));
+  const headers = {
+    Referer: `${VIDLINK_ORIGIN}/`,
+    Origin: VIDLINK_ORIGIN,
+    'User-Agent': DESKTOP_USER_AGENT,
+  };
+  const out: StreamflixSource[] = [];
+  const playlistUrl =
+    typeof stream.playlist === 'string' ? stream.playlist.trim() : '';
+  if (playlistUrl && /^https?:\/\//i.test(playlistUrl) && stream.requiresProxy !== true) {
+    log('vidlink: playlist', shortUrl(playlistUrl));
+    out.push({
+      id: `vidlink-${slugId(body.sourceId || 'hls')}`,
+      name: `${body.sourceId ? capitalize(body.sourceId) : 'HLS'} (VidLink)`,
+      kind: 'hls',
+      uri: playlistUrl,
+      headers,
+      subtitles,
+      extractor: 'vidlink',
+    });
+  }
+
+  const qualities = stream.qualities ?? {};
+  const best = Object.entries(qualities)
+    .filter(([, q]) => typeof q?.url === 'string' && /^https?:\/\//i.test(q.url.trim()))
+    .sort(([a], [b]) => (Number(b) || 0) - (Number(a) || 0))[0];
+  if (best) {
+    const [quality, info] = best;
+    const rawUrl = info.url!.trim().replace(/ /g, '%20');
+    // fzmovies/*.htm paths are HTML pages, not direct media streams.
+    if (!/fzmovies\.[^/]+\/.*\.html?(?:$|\/)/i.test(rawUrl)) {
+      log('vidlink: file', quality, shortUrl(rawUrl));
+      out.push({
+        id: `vidlink-${slugId(body.sourceId || 'direct')}-${quality}`,
+        name: `${body.sourceId ? capitalize(body.sourceId) : 'Direct'} ${quality}p (VidLink)`,
+        kind: partySourceKind(rawUrl),
+        uri: rawUrl,
+        headers,
+        subtitles,
+        extractor: 'vidlink',
+      });
+    }
+  }
+  return out;
+};
+
+const MEOWTV_SERVERS = [
+  { id: 'english', name: 'English', language: 'English' },
+  { id: 'hindi', name: 'Hindi', language: 'Hindi' },
+  { id: 'acme', name: 'Acme' },
+] as const;
+
+const getMeowTicket = async (signal?: AbortSignal): Promise<string | null> => {
+  if (meowTicket && Date.now() < meowTicketExpiresAt) return meowTicket;
+  if (Date.now() < meowTicketFailedUntil) return null;
+  if (!meowTicketInFlight) {
+    meowTicketInFlight = (async (): Promise<string | null> => {
+      try {
+        const res = await streamflixFetch(
+          `${MEOWTV_API}/streams/ticket`,
+          {
+            method: 'POST',
+            headers: {
+              'User-Agent': DESKTOP_USER_AGENT,
+              Origin: MEOWTV_ORIGIN,
+              Referer: `${MEOWTV_ORIGIN}/`,
+            },
+          },
+          MEOWTV_TIMEOUT_MS,
+        );
+        if (!res.ok) {
+          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+          return null;
+        }
+        const json = (await res.json()) as { ticket?: string };
+        if (!json.ticket) {
+          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+          return null;
+        }
+        meowTicket = json.ticket;
+        meowTicketExpiresAt = Date.now() + MEOWTV_TICKET_TTL_MS;
+        meowTicketFailedUntil = 0;
+        return meowTicket;
+      } catch (error) {
+        log('meowtv: ticket fail', error instanceof Error ? error.message : error);
+        meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+        return null;
+      } finally {
+        meowTicketInFlight = null;
+      }
+    })();
+  }
+  return raceSignal(meowTicketInFlight, signal);
+};
+
+const listMeowTv = (req: StreamflixResolveRequest): StreamflixSource[] => {
+  const tmdbId = Number(req.tmdbId);
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
+  const basePath =
+    req.mediaType === 'tv' && req.season != null && req.episode != null
+      ? `${MEOWTV_API}/streams/tv/${tmdbId}/${req.season}/${req.episode}`
+      : `${MEOWTV_API}/streams/movie/${tmdbId}`;
+  return MEOWTV_SERVERS.map((s) => ({
+    id: `meowtv-${s.id}`,
+    name: `${s.name} (MeowTV)`,
+    language: 'language' in s ? s.language : undefined,
+    kind: 'hls',
+    uri: '',
+    headers: {
+      Referer: `${MEOWTV_ORIGIN}/`,
+      Origin: MEOWTV_ORIGIN,
+      'User-Agent': USER_AGENT,
+    },
+    subtitles: [],
+    extractor: 'meowtv' as const,
+    extractUrl: `${basePath}?s=${encodeURIComponent(s.id)}`,
+  }));
+};
+
+const extractMeowTv = async (
+  source: StreamflixSource,
+  signal?: AbortSignal,
+): Promise<StreamflixSource | null> => {
+  if (!source.extractUrl) return null;
+  const ticket = await getMeowTicket(signal);
+  if (!ticket) return null;
+  log('meowtv: GET', source.name);
+  const res = await streamflixFetch(
+    source.extractUrl,
+    {
+      headers: {
+        'User-Agent': DESKTOP_USER_AGENT,
+        Origin: MEOWTV_ORIGIN,
+        Referer: `${MEOWTV_ORIGIN}/`,
+        'X-Stream-Ticket': ticket,
+      },
+    },
+    MEOWTV_TIMEOUT_MS,
+    signal,
+  );
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) meowTicket = '';
+    log('meowtv: http', res.status, source.name);
+    return null;
+  }
+  const encrypted = (await res.json()) as unknown;
+  const decRes = await streamflixFetch(
+    `${ENC_DEC_API}/dec-meowtv`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: encrypted }),
+    },
+    MEOWTV_TIMEOUT_MS,
+    signal,
+  );
+  if (!decRes.ok) {
+    log('meowtv: dec http', decRes.status);
+    return null;
+  }
+  const decJson = (await decRes.json()) as {
+    status?: number;
+    result?: {
+      url?: string;
+      language?: string;
+      subtitles?: { url?: string; label?: string; lang?: string }[];
+    };
+  };
+  const url = decJson.result?.url?.trim();
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  const subtitles = (decJson.result?.subtitles ?? [])
+    .filter((t): t is { url: string; label?: string; lang?: string } => Boolean(t?.url))
+    .map((t) => ({ label: t.label || t.lang || 'Unknown', file: t.url }));
+  log('meowtv: ok', source.name, shortUrl(url));
+  return {
+    ...source,
+    uri: url,
+    language: source.language || decJson.result?.language || undefined,
+    kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
+    subtitles,
+  };
+};
+
+const safeList = async (
+  label: string,
+  fn: () => Promise<StreamflixSource[]>,
+  signal?: AbortSignal,
+): Promise<StreamflixSource[]> => {
+  try {
+    return await fn();
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (!isAbortError(error)) {
+      log(`${label}: error`, error instanceof Error ? error.message : error);
+    }
+    return [];
+  }
+};
+
 const listSources = async (
   req: StreamflixResolveRequest,
   signal?: AbortSignal,
@@ -632,21 +1144,20 @@ const listSources = async (
     req.tmdbId,
     req.mediaType === 'tv' ? `${req.season}x${req.episode}` : 'movie',
   );
-  let vidrock: StreamflixSource[] = [];
-  try {
-    vidrock = await listVidrock(req, signal);
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
-    log('vidrock: error', error instanceof Error ? error.message : error);
-  }
+  const [vidrock, hexa, vidlink] = await Promise.all([
+    safeList('vidrock', () => listVidrock(req, signal), signal),
+    safeList('hexa', () => listHexa(req, signal), signal),
+    safeList('vidlink', () => listVidlinkApi(req, signal), signal),
+  ]);
   if (signal?.aborted) {
     const err = new Error('Aborted');
     err.name = 'AbortError';
     throw err;
   }
+  const meowtv = listMeowTv(req);
   const videasy = listVideasy(req);
   const vidzee = listVidzee(req);
-  const sources = [...vidrock, ...videasy, ...vidzee];
+  const sources = [...vidrock, ...hexa, ...vidlink, ...meowtv, ...videasy, ...vidzee];
   log(
     'list: ok',
     sources.length,
@@ -662,6 +1173,7 @@ const resolveSource = async (
 ): Promise<StreamflixSource | null> => {
   if (source.uri) return source;
   try {
+    if (source.extractor === 'meowtv') return await extractMeowTv(source, signal);
     if (source.extractor === 'videasy') {
       return await extractVideasy(source, signal, fallbackImdbId);
     }

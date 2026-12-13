@@ -188,11 +188,37 @@ const DEAD_UPSTREAM_SERVER_IDS = new Set([
   'cinejoy',
 ]);
 
+/**
+ * Additional WebView embed providers appended alongside the remote built-in
+ * list so fallback coverage includes clean HLS players even before the
+ * upstream remote list catches up.
+ */
+const EXTRA_BUILTIN_WEBVIEW_SERVERS: readonly PlaybackServer[] = [
+  {
+    id: 'vixsrc',
+    name: 'VixSrc',
+    url: 'https://vixsrc.to',
+    builtIn: true,
+    movieUrlPattern: '{url}/movie/{tmdbId}?autoplay=true',
+    tvUrlPattern: '{url}/tv/{tmdbId}/{season}/{episode}?autoplay=true',
+    scraperTimeoutSeconds: 30,
+  },
+  {
+    id: 'vidsrc-cc',
+    name: 'VidSrc CC',
+    url: 'https://vidsrc.cc',
+    builtIn: true,
+    movieUrlPattern: '{url}/v2/embed/movie/{tmdbId}?autoPlay=true',
+    tvUrlPattern: '{url}/v2/embed/tv/{tmdbId}/{season}/{episode}?autoPlay=true',
+    scraperTimeoutSeconds: 30,
+  },
+];
+
 const withLocalResolvers = (
   list: PlaybackServer[],
   flixQuestServers: PlaybackServer[],
 ): PlaybackServer[] => {
-  const webview = list.filter(
+  const remoteWebview = list.filter(
     (s) =>
       s.id !== STREAMFLIX_SERVER.id &&
       !isLegacyMoviebox(s) &&
@@ -200,6 +226,11 @@ const withLocalResolvers = (
       s.resolver !== 'streamflix' &&
       !isFlixQuestServer(s),
   );
+  const existingIds = new Set(remoteWebview.map((s) => s.id));
+  const webview = [
+    ...remoteWebview,
+    ...EXTRA_BUILTIN_WEBVIEW_SERVERS.filter((s) => !existingIds.has(s.id)),
+  ];
   const takenNames = new Set([
     STREAMFLIX_SERVER.name,
     ...webview.map((s) => s.name),

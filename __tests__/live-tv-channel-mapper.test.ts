@@ -27,9 +27,19 @@ const entry = (over: Partial<PlaylistEntry> = {}): PlaylistEntry => ({
 });
 
 describe('playlist source list used at runtime', () => {
-  it('reads both intended catalogues plus the built-in Philippine list', () => {
+  it('reads both intended catalogues, FAST playlists, plus the built-in Philippine list', () => {
     const ids = resolveSources().map((s) => s.id);
-    expect(ids).toEqual(expect.arrayContaining(['iptv-org', 'free-tv', 'ph']));
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        'iptv-org',
+        'free-tv',
+        'pluto-tv',
+        'samsung-tv-plus',
+        'plex-tv',
+        'tubi-tv',
+        'ph',
+      ]),
+    );
     expect(ids).toHaveLength(LIVE_TV_PLAYLIST_SOURCES.length + 1);
   });
 

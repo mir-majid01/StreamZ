@@ -22,6 +22,7 @@ import { BACKGROUND, BORDER_COLOR, BRAND_COLOR, TEXT_COLOR } from '@/src/theme/t
 import { mark } from '@/src/utils/startupTiming';
 import { holdVerticalInsets } from '@/src/utils/shellInsets';
 import { isTablet } from '@/src/utils/responsive';
+import { isTVLayout } from '@/src/utils/tv';
 
 export type MainTabParamList = {
   Home: undefined;
@@ -60,6 +61,9 @@ const ShellInsetBoundary = ({ children }: { children: ReactNode }) => {
 };
 
 export const TabNavigator = () => {
+  const { width, height } = useWindowDimensions();
+  const phone = !isTVLayout && !isTablet(width, height);
+
   useEffect(() => {
     mark('main-mounted');
   }, []);
@@ -70,17 +74,24 @@ export const TabNavigator = () => {
       tabBar={(props) => (
         <>
           <PartySessionBar placement="tabs" />
-          <BottomTabBar {...props} />
+          <BottomTabBar
+            {...props}
+            insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}
+          />
         </>
       )}
       screenOptions={{
         headerShown: false,
+        // Keep icons + labels stacked vertically on portrait-locked phones even during the
+        // brief frames returning from landscape LivePlayer/Player before portrait metrics land.
+        tabBarLabelPosition: phone ? 'below-icon' : undefined,
         tabBarActiveTintColor: BRAND_COLOR.primary,
         tabBarInactiveTintColor: TEXT_COLOR.tertiary,
         tabBarStyle: {
           backgroundColor: BACKGROUND.raised,
           borderTopColor: BORDER_COLOR.subtle,
           borderTopWidth: 1,
+          ...(phone ? { paddingHorizontal: 0 } : null),
         },
       }}
     >

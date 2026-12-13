@@ -37,7 +37,11 @@ export const DEFAULT_PREFERRED_AUDIO_LANGUAGES: readonly string[] = ['en', 'hi']
  * so it cannot call the resolver to find out. If `resolveSource` gains a case,
  * add it here.
  */
-export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = ['videasy', 'vidzee'];
+export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
+  'meowtv',
+  'videasy',
+  'vidzee',
+];
 
 // ---------------------------------------------------------------------------
 // Weights.
@@ -134,9 +138,21 @@ const EXTRACTOR_PRIORS: Record<string, { points: number; reason: string }> = {
     points: 50,
     reason: 'every listed entry already carries a decrypted media URL and a language claim',
   },
+  hexa: {
+    points: 48,
+    reason: 'returns direct TMDB-matched HLS playlists across multiple CDN mirrors',
+  },
   flixquest: {
     points: 45,
     reason: 'lists both the media URL and its subtitle tracks, so nothing has to be extracted',
+  },
+  vidlink: {
+    points: 44,
+    reason: 'returns direct stream URLs and subtitle tracks from the TMDB API without a WebView',
+  },
+  meowtv: {
+    points: 42,
+    reason: 'provides language-labelled streams resolved in a single ticketed decrypt call',
   },
   videasy: {
     points: 24,

@@ -132,5 +132,7 @@ describe('holdVerticalInsets', () => {
     expect(nav).toContain('holdVerticalInsets(insets, held.current)');
     expect(nav).toContain('<SafeAreaInsetsContext.Provider value={stable}>');
     expect(nav).toContain('<ShellInsetBoundary>');
+    expect(nav).toContain("tabBarLabelPosition: phone ? 'below-icon' : undefined");
+    expect(nav).toContain('insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}');
   });
 });

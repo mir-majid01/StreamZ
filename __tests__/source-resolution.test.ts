@@ -291,6 +291,85 @@ describe('StreamflixService resilience and negative caching', () => {
     expect(player).toContain('switchToServer(next.id, resumeFromSeconds);');
     expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 3');
   });
+
+  it('resolves Hexa and VidLink direct sources even when Vidrock fails', async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('vidrock.net')) {
+        return { ok: false, status: 502, text: async () => 'bad gateway' };
+      }
+      if (url.includes('cap.hexa.su/15d2cf0395/challenge')) {
+        return { ok: true, status: 200, json: async () => ({ c: 'challenge' }) };
+      }
+      if (url.includes('enc-dec.app/api/enc-hexa')) {
+        return { ok: true, status: 200, json: async () => ({ status: 200, result: { solution: 'ok' } }) };
+      }
+      if (url.includes('cap.hexa.su/15d2cf0395/redeem')) {
+        return { ok: true, status: 200, json: async () => ({ token: 'hexa-tok-1' }) };
+      }
+      if (url.includes('theemoviedb.hexa.su/api/tmdb/movie/550/images')) {
+        return { ok: true, status: 200, text: async () => 'enc-payload' };
+      }
+      if (url.includes('enc-dec.app/api/dec-hexa')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 200,
+            result: { sources: [{ server: 'alpha', url: 'https://cdn.hexa.example/550.m3u8' }] },
+          }),
+        };
+      }
+      if (url.includes('enc-dec.app/api/enc-vidlink')) {
+        return { ok: true, status: 200, json: async () => ({ status: 200, result: 'enc550' }) };
+      }
+      if (url.includes('vidlink.pro/api/b/movie/enc550')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sourceId: 'hd',
+            stream: { playlist: 'https://cdn.vidlink.example/master.m3u8' },
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => 'not found' };
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const sources = await StreamflixService.listSources({
+      tmdbId: 550,
+      mediaType: 'movie',
+      title: 'Fight Club',
+    });
+    expect(sources.some((s) => s.extractor === 'hexa' && s.uri.includes('cdn.hexa.example'))).toBe(true);
+    expect(sources.some((s) => s.extractor === 'vidlink' && s.uri.includes('cdn.vidlink.example'))).toBe(true);
+    expect(sources.some((s) => s.extractor === 'meowtv')).toBe(true);
+  });
+
+  it('negative-caches failing Videasy API calls and probes single direct REST candidates', async () => {
+    const fetchMock = jest.fn(async () => {
+      throw new Error('timed out');
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const candidate = {
+      id: 'videasy-neon',
+      name: 'Neon (Videasy)',
+      kind: 'hls' as const,
+      uri: '',
+      headers: {},
+      subtitles: [],
+      extractor: 'videasy' as const,
+      extractUrl: 'https://api.videasy.net/mb-flix/sources-with-title?tmdbId=550',
+    };
+    await expect(StreamflixService.resolveSource(candidate)).resolves.toBeNull();
+    await expect(StreamflixService.resolveSource(candidate)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
+    expect(player).not.toContain('remainingDirect.length === 1');
+  });
 });
 
 describe('first-contact deadline', () => {

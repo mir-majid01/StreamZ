@@ -116,10 +116,10 @@ const DEV_NAV_RAIL_WIDTH = 256;
  * can leave the native player in `loading` forever without ever firing an
  * error, and nothing else would fail over.
  */
-const PLAYBACK_STARTUP_BUDGET_MS = 12_000;
+const PLAYBACK_STARTUP_BUDGET_MS = 9_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
-const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 14;
+const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 18;
 
 /** How many WebView servers to race concurrently during Smart Play failover. */
 const WEBVIEW_RACE_CONCURRENCY = 3;
@@ -831,12 +831,7 @@ export const PlayerScreen = ({
           const current = order[cursor];
 
           if (current.uri) {
-            const remainingDirect = order.slice(cursor).filter((s) => Boolean(s.uri));
-            if (
-              usingFlixquest ||
-              preferredStreamflixSourceId === current.id ||
-              remainingDirect.length === 1
-            ) {
+            if (usingFlixquest || preferredStreamflixSourceId === current.id) {
               const outcome = await tryCandidate(
                 current,
                 budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),

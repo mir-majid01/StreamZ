@@ -24,6 +24,34 @@ export const LIVE_TV_PLAYLIST_SOURCES: PlaylistSource[] = [
     // project is attributed by name.
     license: 'No license file detected',
   },
+  {
+    id: 'pluto-tv',
+    label: 'Pluto TV FAST',
+    url: 'https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/plutotv_all.m3u',
+    homepage: 'https://github.com/BuddyChewChew/app-m3u-generator',
+    license: 'No license file detected',
+  },
+  {
+    id: 'samsung-tv-plus',
+    label: 'Samsung TV Plus FAST',
+    url: 'https://raw.githubusercontent.com/BuddyChewChew/samsungtvplus/main/output/samsung_tvplus.m3u',
+    homepage: 'https://github.com/BuddyChewChew/samsungtvplus',
+    license: 'No license file detected',
+  },
+  {
+    id: 'plex-tv',
+    label: 'Plex Live TV',
+    url: 'https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/plex_all.m3u',
+    homepage: 'https://github.com/BuddyChewChew/app-m3u-generator',
+    license: 'No license file detected',
+  },
+  {
+    id: 'tubi-tv',
+    label: 'Tubi Live FAST',
+    url: 'https://raw.githubusercontent.com/BuddyChewChew/tubi-scraper/refs/heads/main/tubi_playlist.m3u',
+    homepage: 'https://github.com/BuddyChewChew/tubi-scraper',
+    license: 'No license file detected',
+  },
 ];
 
 /**

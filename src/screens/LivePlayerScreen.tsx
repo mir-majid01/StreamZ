@@ -7,9 +7,9 @@ import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
 import { Icon } from '@/components/ui/icon';
-import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import { Button, ButtonText } from '@/components/ui/button';
+import { PlaybackLoader, PlaybackOrb } from '@/src/components/player/PlaybackLoader';
 import { PlayerControls } from '@/src/components/player/PlayerControls';
 import { LivePlayerChannelDrawer } from '@/src/components/player/LivePlayerChannelDrawer';
 import { useControlsVisibility } from '@/src/components/player/useControlsVisibility';
@@ -575,19 +575,17 @@ export const LivePlayerScreen = ({
       ) : null}
 
       {loading ? (
-        <Center style={StyleSheet.absoluteFill} className="bg-black">
-          <Spinner size="large" color="#E50914" />
-          <Text className="mt-4 text-muted-foreground">
-            Tuning {channel.name}…
-          </Text>
-        </Center>
+        <PlaybackLoader
+          title={`Tuning ${channel.name}…`}
+          subtitle="Connecting to live broadcast…"
+        />
       ) : null}
 
       {retryNotice && !loading && !error ? (
         // Not a blank screen and not a fake progress bar: the count is the truth of how many
         // attempts the app is spending on its own.
-        <Center pointerEvents="none" style={StyleSheet.absoluteFill} className="bg-black/70">
-          <Spinner size="large" color="#E50914" />
+        <Center pointerEvents="none" style={StyleSheet.absoluteFill} className="bg-black/75 px-8">
+          <PlaybackOrb />
           <Text className="mt-4 text-center text-muted-foreground">{retryNotice}</Text>
           {playerDetail ? (
             <Text

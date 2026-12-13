@@ -20,26 +20,6 @@
         "scraper_timeout_seconds": 45
     },
     {
-        "id": "vidsrc",
-        "name": "VidSrc",
-        "url": "https://vidsrc.sbs",
-        "movie_url_pattern": "{url}/embed/movie/{tmdbId}?autoplay=true",
-        "tv_url_pattern": "{url}/embed/tv/{tmdbId}/{season}/{episode}?autoplay=true",
-        "movie_alias": null,
-        "tv_alias": null,
-        "scraper_timeout_seconds": 45
-    },
-    {
-        "id": "cinejoy",
-        "name": "CineJoy",
-        "url": "https://cinejoy.to",
-        "movie_url_pattern": "{url}/watch/{type}/{tmdbId}",
-        "tv_url_pattern": "{url}/watch/{type}/{tmdbId}/{season}/{episode}",
-        "movie_alias": "movie",
-        "tv_alias": "tv",
-        "scraper_timeout_seconds": 30
-    },
-    {
         "id": "vidfast",
         "name": "VidFast",
         "url": "https://vidfast.vc",
@@ -60,16 +40,6 @@
         "scraper_timeout_seconds": 30
     },
     {
-        "id": "cineplay",
-        "name": "CinePlay",
-        "url": "https://www.cineplay.to",
-        "movie_url_pattern": "{url}/{type}/{tmdbId}?play=true",
-        "tv_url_pattern": "{url}/{type}/{tmdbId}/{season}/{episode}?play=true",
-        "movie_alias": null,
-        "tv_alias": null,
-        "scraper_timeout_seconds": 30
-    },
-    {
         "id": "screenscape",
         "name": "ScreenScape",
         "url": "https://screenscape.me",
@@ -80,11 +50,21 @@
         "scraper_timeout_seconds": 45
     },
     {
-        "id": "videasy",
-        "name": "Videasy",
-        "url": "https://player.videasy.to",
-        "movie_url_pattern": "{url}/{type}/{tmdbId}",
-        "tv_url_pattern": "{url}/{type}/{tmdbId}/{season}/{episode}",
+        "id": "vixsrc",
+        "name": "VixSrc",
+        "url": "https://vixsrc.to",
+        "movie_url_pattern": "{url}/movie/{tmdbId}?autoplay=true",
+        "tv_url_pattern": "{url}/tv/{tmdbId}/{season}/{episode}?autoplay=true",
+        "movie_alias": null,
+        "tv_alias": null,
+        "scraper_timeout_seconds": 30
+    },
+    {
+        "id": "vidsrc-cc",
+        "name": "VidSrc CC",
+        "url": "https://vidsrc.cc",
+        "movie_url_pattern": "{url}/v2/embed/movie/{tmdbId}?autoPlay=true",
+        "tv_url_pattern": "{url}/v2/embed/tv/{tmdbId}/{season}/{episode}?autoPlay=true",
         "movie_alias": null,
         "tv_alias": null,
         "scraper_timeout_seconds": 30

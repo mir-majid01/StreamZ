@@ -1,18 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BackHandler, useWindowDimensions } from 'react-native';
+import { BackHandler, StyleSheet, View, useWindowDimensions } from 'react-native';
+import Svg, {
+  Circle,
+  Defs,
+  LinearGradient as SvgLinearGradient,
+  RadialGradient,
+  Rect,
+  Stop,
+} from 'react-native-svg';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Box } from '@/components/ui/box';
-import { VStack } from '@/components/ui/vstack';
 import { UpdateModal } from '@/src/components/UpdateModal';
 import {
-  StreamZLoader,
   StreamZText,
   StreamZAmbient,
   usePrefersReducedMotion,
 } from '@/src/components/streamz';
 import {
   StreamZSplashWordmark,
-  splashLogoSize,
 } from '@/src/components/splash/StreamZSplashWordmark';
+import { AUTH, BRAND_COLOR, MARK_RAMP } from '@/src/theme/tokens';
 import { UPDATE_CONFIG } from '@/src/config/env';
 import { useServers } from '@/src/hooks/useServers';
 import { useHomeData } from '@/src/hooks/useHomeData';
@@ -64,9 +78,159 @@ const checkPolicySafe = async (): Promise<UpdateDecision | null> => {
 const infoFromPolicy = (policy: ReleasePolicy, verdict: UpdateVerdict): UpdateInfo =>
   policyUpdateInfo(policy, verdict, installedReleaseVersion());
 
+const PROGRESS_TRACK_WIDTH = 160;
+const PROGRESS_BEAM_WIDTH = 76;
+
+/**
+ * Slow counter-drifting architectural halo rings + soft studio spotlight
+ * framing the splash emblem. Never mounted under reduce-motion.
+ */
+const SplashStudioRings = () => {
+  const { width, height } = useWindowDimensions();
+  const outerSize = Math.round(Math.min(width, height) * 0.96);
+  const innerSize = Math.round(outerSize * 0.72);
+  const cw = useSharedValue(0);
+  const ccw = useSharedValue(0);
+
+  useEffect(() => {
+    cw.value = withRepeat(
+      withTiming(360, { duration: 16000, easing: Easing.linear }),
+      -1,
+      false,
+    );
+    ccw.value = withRepeat(
+      withTiming(-360, { duration: 24000, easing: Easing.linear }),
+      -1,
+      false,
+    );
+  }, [cw, ccw]);
+
+  const outerStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${cw.value}deg` }],
+  }));
+  const innerStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${ccw.value}deg` }],
+  }));
+
+  const rOuter = outerSize / 2 - 2;
+  const cOuter = 2 * Math.PI * rOuter;
+  const rInner = innerSize / 2 - 2;
+  const cInner = 2 * Math.PI * rInner;
+
+  return (
+    <View style={styles.ringsLayer} pointerEvents="none">
+      <Svg width={outerSize} height={outerSize} style={styles.centeredSvg} accessible={false}>
+        <Defs>
+          <RadialGradient id="studioSpot" cx="0.5" cy="0.5" r="0.5">
+            <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0.14} />
+            <Stop offset="0.55" stopColor={MARK_RAMP.deep} stopOpacity={0.05} />
+            <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+          </RadialGradient>
+        </Defs>
+        <Circle cx={outerSize / 2} cy={outerSize / 2} r={outerSize / 2} fill="url(#studioSpot)" />
+      </Svg>
+
+      <Animated.View style={[styles.centeredSvg, outerStyle]}>
+        <Svg width={outerSize} height={outerSize} accessible={false}>
+          <Circle
+            cx={outerSize / 2}
+            cy={outerSize / 2}
+            r={rOuter}
+            stroke="rgba(255,255,255,0.045)"
+            strokeWidth={1}
+            fill="none"
+          />
+          <Circle
+            cx={outerSize / 2}
+            cy={outerSize / 2}
+            r={rOuter}
+            stroke="rgba(229,9,20,0.22)"
+            strokeWidth={1.25}
+            strokeLinecap="round"
+            strokeDasharray={`${cOuter * 0.16} ${cOuter * 0.84}`}
+            fill="none"
+          />
+        </Svg>
+      </Animated.View>
+
+      <Animated.View style={[styles.centeredSvg, innerStyle]}>
+        <Svg width={innerSize} height={innerSize} accessible={false}>
+          <Circle
+            cx={innerSize / 2}
+            cy={innerSize / 2}
+            r={rInner}
+            stroke="rgba(255,255,255,0.04)"
+            strokeWidth={1}
+            strokeDasharray="3 9"
+            fill="none"
+          />
+          <Circle
+            cx={innerSize / 2}
+            cy={innerSize / 2}
+            r={rInner}
+            stroke="rgba(255,59,82,0.18)"
+            strokeWidth={1.25}
+            strokeLinecap="round"
+            strokeDasharray={`${cInner * 0.12} ${cInner * 0.88}`}
+            fill="none"
+          />
+        </Svg>
+      </Animated.View>
+    </View>
+  );
+};
+
+/** Smooth sweeping crimson light beam inside a subtle capsule track. */
+const SplashProgressTrack = ({ reduced }: { reduced: boolean }) => {
+  const sweep = useSharedValue(0);
+
+  useEffect(() => {
+    if (reduced) {
+      sweep.value = 0.5;
+      return;
+    }
+    sweep.value = withRepeat(
+      withTiming(1, { duration: 1450, easing: Easing.inOut(Easing.sin) }),
+      -1,
+      true,
+    );
+  }, [reduced, sweep]);
+
+  const beamStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: -PROGRESS_BEAM_WIDTH + sweep.value * (PROGRESS_TRACK_WIDTH + PROGRESS_BEAM_WIDTH) },
+    ],
+  }));
+
+  return (
+    <View style={styles.trackShell}>
+      <Animated.View style={[styles.trackBeam, beamStyle]}>
+        <Svg width={PROGRESS_BEAM_WIDTH} height={4} accessible={false}>
+          <Defs>
+            <SvgLinearGradient id="splashTrackPulse" x1="0" y1="0.5" x2="1" y2="0.5">
+              <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+              <Stop offset="0.35" stopColor={BRAND_COLOR.primary} stopOpacity={0.95} />
+              <Stop offset="0.5" stopColor="#FFD2D8" stopOpacity={1} />
+              <Stop offset="0.65" stopColor={MARK_RAMP.bright} stopOpacity={0.95} />
+              <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+            </SvgLinearGradient>
+          </Defs>
+          <Rect
+            x={0}
+            y={0}
+            width={PROGRESS_BEAM_WIDTH}
+            height={4}
+            rx={2}
+            fill="url(#splashTrackPulse)"
+          />
+        </Svg>
+      </Animated.View>
+    </View>
+  );
+};
+
 export const SplashScreen = ({ navigation }: RootStackScreenProps<'Splash'>) => {
-  const { width: windowWidth } = useWindowDimensions();
-  const { width: logoWidth, height: logoHeight } = splashLogoSize(windowWidth);
+  const insets = useSafeAreaInsets();
   const reduced = usePrefersReducedMotion();
   const timeline = useMemo(() => identTimeline(reduced), [reduced]);
   useEffect(() => {
@@ -250,43 +414,50 @@ export const SplashScreen = ({ navigation }: RootStackScreenProps<'Splash'>) => 
 
   return (
     <Box className="flex-1 bg-background">
-      {/* The ambient bloom is a twelve-second infinite drift. Under reduce-motion it
+      {/* The ambient bloom and studio rings are continuous drift. Under reduce-motion it
           is not "a slower drift", it is motion that was asked not to happen, so it is
           not mounted at all — the ident and the copy are what carry the screen. */}
       {reduced ? null : (
         <Box className="absolute inset-0" pointerEvents="none">
-          <StreamZAmbient />
+          <StreamZAmbient intensity={1.2} />
+          <SplashStudioRings />
         </Box>
       )}
-      <Box
-        className="absolute inset-0 items-center justify-center overflow-visible"
-        pointerEvents="none"
-      >
+
+      <View style={styles.centerStage} pointerEvents="none">
+        {/* Counter-balances the lower status slot so the emblem stays centered. */}
+        <View style={styles.balanceSlot} />
+
         <StreamZSplashWordmark
           reduced={reduced}
           onSettled={onIdentSettled}
           onDrawEnd={onIdentDrawEnd}
         />
-      </Box>
 
-      <VStack
-        space="xl"
-        className="flex-1 items-center justify-center"
+        <View style={[styles.hudSlot, { opacity: showCopy ? 1 : 0 }]}>
+          {reduced ? <View style={styles.reducedRule} /> : <SplashProgressTrack reduced={reduced} />}
+          <View style={styles.statusBox}>
+            <StreamZText variant="secondary" style={styles.statusText}>
+              {statusMessage}
+            </StreamZText>
+          </View>
+        </View>
+      </View>
+
+      <View
+        style={[
+          styles.footerWrap,
+          { bottom: Math.max(insets.bottom, 16) + 12, opacity: showCopy ? 1 : 0 },
+        ]}
         pointerEvents="none"
       >
-        <Box style={{ width: logoWidth, height: logoHeight + 20 }} />
-        {/* The loader is three dots breathing on an infinite repeat, which is motion rather
-            than feedback. It is not mounted under reduce-motion, but its 8dp slot is, so the
-            status line sits in exactly the same place either way. */}
-        <Box className="mt-20" style={{ opacity: showCopy ? 1 : 0 }}>
-          {reduced ? <Box style={{ height: 8 }} /> : <StreamZLoader />}
-        </Box>
-        <Box className="min-h-10 px-8" style={{ opacity: showCopy ? 1 : 0 }}>
-          <StreamZText variant="secondary" className="text-center text-muted-foreground">
-            {statusMessage}
-          </StreamZText>
-        </Box>
-      </VStack>
+        <View style={styles.footerHairline} />
+        <StreamZText variant="metadata" style={styles.footerLabel}>
+          CINEMA  ·  LIVE TV
+        </StreamZText>
+        <View style={styles.footerHairline} />
+      </View>
+
       <UpdateModal
         visible={updaterOpen}
         onClose={handleCloseUpdater}
@@ -297,3 +468,82 @@ export const SplashScreen = ({ navigation }: RootStackScreenProps<'Splash'>) => 
     </Box>
   );
 };
+
+const styles = StyleSheet.create({
+  ringsLayer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  centeredSvg: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  centerStage: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+  },
+  balanceSlot: {
+    height: 76,
+  },
+  hudSlot: {
+    marginTop: 22,
+    height: 54,
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+  },
+  trackShell: {
+    width: PROGRESS_TRACK_WIDTH,
+    height: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
+    overflow: 'hidden',
+  },
+  trackBeam: {
+    width: PROGRESS_BEAM_WIDTH,
+    height: 4,
+  },
+  reducedRule: {
+    width: PROGRESS_TRACK_WIDTH,
+    height: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(229,9,20,0.45)',
+  },
+  statusBox: {
+    marginTop: 14,
+    paddingHorizontal: 16,
+  },
+  statusText: {
+    textAlign: 'center',
+    color: AUTH.muted,
+    letterSpacing: 0.4,
+  },
+  footerWrap: {
+    position: 'absolute',
+    left: 32,
+    right: 32,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
+  footerHairline: {
+    width: 24,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  footerLabel: {
+    color: AUTH.dim,
+    fontSize: 10,
+    letterSpacing: 2.2,
+  },
+});

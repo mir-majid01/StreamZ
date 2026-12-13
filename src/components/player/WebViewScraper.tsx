@@ -88,6 +88,10 @@ const log = (...args: unknown[]) => console.log(TAG, ...args);
 /** Native-side URL check — mirrors the injected `VIDEO_RE` / `VIDEO_HINT_RE`. */
 const NATIVE_VIDEO_RE = /\.(m3u8|mpd|mp4|webm|mkv)($|\?)|m3u8|mpegurl/i;
 
+/** Known ad/tracker hosts blocked at navigation time in hidden scraping mode. */
+const NATIVE_AD_HOST_RE =
+  /googletagmanager|doubleclick|adsystem|google-analytics|clarity\.ms|mc\.yandex|googlesyndication|adserver|exoclick|popads|juicyads|trafficjunky|hilltopads|popcash|propellerads/i;
+
 // Injected into the page (and every frame): hooks XMLHttpRequest, fetch(),
 // <video>.src, and resource timings to catch video (m3u8/mpd/mp4/webm/mkv)
 // and posts the resolved URL back to React Native. Some players (VidLink,
@@ -433,7 +437,7 @@ const buildInjectedJavaScript = (
   // video.play() (WebView has mediaPlaybackRequiresUserAction=false), and
   // recurse into same-origin frames. Retries until a stream is found or
   // timeoutMs elapses.
-  var CENTER_CLICK_INTERVAL_MS = 1000;
+  var CENTER_CLICK_INTERVAL_MS = 500;
   var CENTER_CLICK_TIMEOUT_MS = ${timeoutMs};
   var centerClickIntervalId = null;
   var centerClickStartedAt = 0;
@@ -685,7 +689,7 @@ const buildInjectedJavaScript = (
   // VidSrc-style wrapper (video playing in a cross-origin iframe) never
   // reports the stream. Navigate the WebView to that iframe's src so the
   // next load runs the scraper inside the real player document.
-  var PLAYER_IFRAME_RE = /\\/embed|\\/player|\\/watch|\\/tv\\/|\\/movie\\/|nxsha|videasy|vidfast|vidsrc|cinesrc|screenscape|vidlink/i;
+  var PLAYER_IFRAME_RE = /\\/embed|\\/player|\\/watch|\\/tv\\/|\\/movie\\/|nxsha|videasy|vidfast|vidsrc|vixsrc|vidcore|vidup|cinesrc|screenscape|vidlink/i;
   function promotePlayerIframe() {
     if (isStreamFound()) return false;
     var count = window.__flickPromoteCount || 0;
@@ -1080,6 +1084,7 @@ export const WebViewScraper = ({
         onNavigationStateChange={handleNavigationStateChange}
         onShouldStartLoadWithRequest={(req) => {
           log('navigation:', req.url);
+          if (!debug && NATIVE_AD_HOST_RE.test(req.url)) return false;
           // Native media loads (esp. iOS HLS) sometimes show up here
           // instead of going through the page's fetch/XHR hooks.
           extractFromUrl(req.url);
@@ -1087,7 +1092,7 @@ export const WebViewScraper = ({
         }}
         javaScriptEnabled
         domStorageEnabled
-        startInLoadingState
+        startInLoadingState={visible}
         allowsInlineMediaPlayback
         mediaPlaybackRequiresUserAction={false}
         // Cookies must persist so the Cloudflare `cf_clearance` cookie set after

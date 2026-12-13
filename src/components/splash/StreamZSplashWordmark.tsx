@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
-import { StyleSheet, useWindowDimensions } from 'react-native';
+import { StyleSheet, View, useWindowDimensions } from 'react-native';
+import Svg, {
+  Circle,
+  Defs,
+  LinearGradient,
+  RadialGradient,
+  Rect,
+  Stop,
+} from 'react-native-svg';
 import Animated, {
   Easing,
   runOnJS,
@@ -9,14 +17,16 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import { Box } from '@/components/ui/box';
-import { StreamZLogo } from '@/src/components/streamz';
+import {
+  AnimatedStreamZZMark,
+  StreamZLogo,
+} from '@/src/components/streamz';
+import { BRAND_COLOR, MARK_RAMP, SURFACE } from '@/src/theme/tokens';
 import { identTimeline } from '@/src/utils/startupSequence';
 
 /**
- * The StreamZ splash ident (PRD §14): after a beat of black and ambient glow,
- * the full logo fades and scales into position and settles. One lockup, one
- * motion — the letter-by-letter reveal it replaces fought the new identity
- * instead of presenting it.
+ * The StreamZ splash ident: animated signature crest + full lockup fading and
+ * scaling smoothly into position over a specular horizon beam.
  *
  * The schedule is decided in `startupSequence.ts` and only consumed here, because the screen
  * has to be able to hold the app open for exactly as long as this component says it will take,
@@ -27,12 +37,12 @@ import { identTimeline } from '@/src/utils/startupSequence';
  * this same number, so the artwork can never be the reason the app was late.
  */
 
-const LOGO_WIDTH_RATIO = 0.66;
-const LOGO_MAX_WIDTH = 320;
+const LOGO_WIDTH_RATIO = 0.72;
+const LOGO_MAX_WIDTH = 340;
 
 export const splashLogoSize = (windowWidth: number) => {
   const width = Math.min(windowWidth * LOGO_WIDTH_RATIO, LOGO_MAX_WIDTH);
-  return { width, height: width * 0.3 };
+  return { width, height: width * 0.56 };
 };
 
 export const StreamZSplashWordmark = ({
@@ -48,7 +58,9 @@ export const StreamZSplashWordmark = ({
 }) => {
   const { width: windowWidth } = useWindowDimensions();
   const { width, height } = splashLogoSize(windowWidth);
-  const logoSize = height * 0.42;
+  const logoSize = Math.round(Math.min(width * 0.145, 44));
+  const crestSize = Math.round(logoSize * 1.85);
+  const beamWidth = Math.round(width * 0.68);
   const timeline = useMemo(() => identTimeline(reduced), [reduced]);
 
   const enter = useSharedValue(reduced ? 1 : 0);
@@ -116,32 +128,121 @@ export const StreamZSplashWordmark = ({
 
   const logoStyle = useAnimatedStyle(() => ({
     opacity: enter.value,
-    transform: [{ scale: 0.94 + enter.value * 0.06 }],
+    transform: [
+      { translateY: (1 - enter.value) * 8 },
+      { scale: 0.94 + enter.value * 0.06 },
+    ],
+  }));
+
+  const crestHaloStyle = useAnimatedStyle(() => ({
+    opacity: 0.25 + enter.value * 0.75,
+    transform: [{ scale: 0.86 + enter.value * 0.14 }],
   }));
 
   const ruleStyle = useAnimatedStyle(() => ({
     transform: [{ scaleX: rule.value }],
-    opacity: 0.25 + rule.value * 0.5,
+    opacity: 0.15 + rule.value * 0.85,
   }));
 
   return (
-    <Box style={{ width, height }} className="justify-center" accessible accessibilityLabel="StreamZ">
-      <Animated.View style={logoStyle}>
+    <Box style={{ width, height }} className="items-center justify-center" accessible accessibilityLabel="StreamZ">
+      <View style={styles.crestArea}>
+        <Animated.View style={[styles.crestGlowWrap, crestHaloStyle]} pointerEvents="none">
+          <Svg width={crestSize + 56} height={crestSize + 56} accessible={false}>
+            <Defs>
+              <RadialGradient id="splashCrestGlow" cx="0.5" cy="0.5" r="0.5">
+                <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.34} />
+                <Stop offset="0.55" stopColor={BRAND_COLOR.primary} stopOpacity={0.12} />
+                <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+              </RadialGradient>
+            </Defs>
+            <Circle
+              cx={(crestSize + 56) / 2}
+              cy={(crestSize + 56) / 2}
+              r={(crestSize + 56) / 2}
+              fill="url(#splashCrestGlow)"
+            />
+          </Svg>
+        </Animated.View>
+
+        <View
+          style={[
+            styles.crestBadge,
+            {
+              width: crestSize,
+              height: crestSize,
+              borderRadius: Math.round(crestSize * 0.3),
+            },
+          ]}
+        >
+          <AnimatedStreamZZMark
+            size={Math.round(crestSize * 0.54)}
+            delay={reduced ? 0 : 80}
+            reduced={reduced}
+          />
+        </View>
+      </View>
+
+      <Animated.View style={[styles.wordmarkRow, logoStyle]}>
         <Box className="w-full items-center">
           <StreamZLogo size={logoSize} />
         </Box>
       </Animated.View>
-      <Animated.View style={[styles.rule, { width: width * 0.6 }, ruleStyle]} pointerEvents="none" />
+
+      <Animated.View style={[styles.beamWrap, { width: beamWidth }, ruleStyle]} pointerEvents="none">
+        <Svg width={beamWidth} height={10} accessible={false}>
+          <Defs>
+            <LinearGradient id="splashBeam" x1="0" y1="0.5" x2="1" y2="0.5">
+              <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+              <Stop offset="0.22" stopColor={MARK_RAMP.deep} stopOpacity={0.65} />
+              <Stop offset="0.5" stopColor="#FFDDE2" stopOpacity={0.95} />
+              <Stop offset="0.78" stopColor={MARK_RAMP.bright} stopOpacity={0.65} />
+              <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+            </LinearGradient>
+            <RadialGradient id="splashBeamBloom" cx="0.5" cy="0.5" r="0.5">
+              <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.36} />
+              <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+            </RadialGradient>
+          </Defs>
+          <Rect x={0} y={2} width={beamWidth} height={8} fill="url(#splashBeamBloom)" />
+          <Rect x={beamWidth * 0.08} y={3} width={beamWidth * 0.84} height={2} rx={1} fill="url(#splashBeam)" />
+        </Svg>
+      </Animated.View>
     </Box>
   );
 };
 
 const styles = StyleSheet.create({
-  rule: {
-    height: 2,
-    borderRadius: 2,
-    marginTop: 14,
-    alignSelf: 'center',
-    backgroundColor: '#E50914',
+  crestArea: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 18,
+  },
+  crestGlowWrap: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  crestBadge: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: SURFACE.low,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    shadowColor: BRAND_COLOR.primary,
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.35,
+    shadowRadius: 18,
+    elevation: 10,
+  },
+  wordmarkRow: {
+    width: '100%',
+    alignItems: 'center',
+  },
+  beamWrap: {
+    marginTop: 12,
+    height: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

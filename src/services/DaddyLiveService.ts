@@ -520,10 +520,13 @@ const mergePlaylistIntoCatalog = (
   };
 };
 
+const FULL_CATALOG_MEMORY_TTL_MS = 15 * 60 * 1000;
 let lastCatalog: LiveChannel[] | null = null;
+let lastFullCatalog: LiveCatalog | null = null;
 
 const rememberCatalog = (catalog: LiveCatalog): void => {
   lastCatalog = catalog.channels;
+  lastFullCatalog = catalog;
 };
 
 /**
@@ -551,6 +554,14 @@ const readCachedCatalog = async (): Promise<LiveCatalog | null> => {
 const getCatalog = async (opts?: {
   refresh?: boolean;
 }): Promise<LiveCatalog> => {
+  if (
+    !opts?.refresh &&
+    lastFullCatalog &&
+    Date.now() - lastFullCatalog.fetchedAt < FULL_CATALOG_MEMORY_TTL_MS
+  ) {
+    return lastFullCatalog;
+  }
+
   let flixCatalog: LiveCatalog | null = null;
   let flixError: unknown = null;
   let playlistChannels: LiveChannel[] = [];
