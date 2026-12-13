@@ -955,6 +955,795 @@ describe('watch sessions', () => {
   });
 });
 
+describe('VIP 18+ keys, user binding and catalog config', () => {
+  const VIP_HASH = 'e'.repeat(64);
+  const VIP_HASH_2 = 'c'.repeat(64);
+
+  const vipKeyDoc = (over: Record<string, unknown> = {}) => ({
+    keyHash: VIP_HASH,
+    status: 'UNUSED',
+    durationDays: 30,
+    durationMs: 30 * DAY,
+    createdAt: Date.now() - DAY,
+    createdBy: 'admin@example.com',
+    batchLabel: 'vip-batch-1',
+    ...over,
+  });
+
+  const activeUser = (over: Record<string, unknown> = {}) => ({
+    uid: ALICE,
+    email: ALICE_EMAIL,
+    status: 'active',
+    subscriptionId: HASH_A,
+    installationId: 'inst-alice1',
+    activatedAt: Date.now() - DAY,
+    expiresAt: Date.now() + 29 * DAY,
+    lastLoginAt: Date.now(),
+    lastActiveAt: Date.now(),
+    appVersion: '2.1.5',
+    installationRotations: 0,
+    createdAt: Date.now() - DAY,
+    ...over,
+  });
+
+  const catalogDoc = (over: Record<string, unknown> = {}) => ({
+    enabled: true,
+    playlistUrl: 'https://example.com/vip/catalog.m3u8',
+    title: 'VIP 18+ Catalog',
+    updatedAt: Date.now(),
+    updatedBy: 'admin@example.com',
+    ...over,
+  });
+
+  describe('vipKeys minting, reading and admin lifecycle', () => {
+    it('lets only admins create and delete vipKeys with valid hash and UNUSED state', async () => {
+      await assertSucceeds(setDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), vipKeyDoc()));
+      await assertSucceeds(
+        setDoc(doc(staff('admin'), 'vipKeys', VIP_HASH_2), {
+          keyHash: VIP_HASH_2,
+          status: 'UNUSED',
+          durationDays: 7,
+          createdAt: Date.now() + 60_000,
+          createdBy: 'admin@example.com',
+          uid: null,
+          installationId: null,
+          activatedAt: null,
+          expiresAt: null,
+        }),
+      );
+
+      for (const db of [alice(), bob(), staff('manager'), staff('support'), anon()]) {
+        await assertFails(
+          setDoc(doc(db, 'vipKeys', HASH_B), vipKeyDoc({ keyHash: HASH_B })),
+        );
+      }
+
+      await assertFails(deleteDoc(doc(staff('manager'), 'vipKeys', VIP_HASH)));
+      await assertFails(deleteDoc(doc(staff('support'), 'vipKeys', VIP_HASH)));
+      await assertFails(deleteDoc(doc(alice(), 'vipKeys', VIP_HASH)));
+      await assertSucceeds(deleteDoc(doc(staff('admin'), 'vipKeys', VIP_HASH)));
+    });
+
+    it('refuses malformed or pre-bound vipKeys created even by an admin', async () => {
+      await assertFails(
+        setDoc(doc(staff('admin'), 'vipKeys', 'not-a-hash'), vipKeyDoc({ keyHash: 'not-a-hash' })),
+      );
+      await assertFails(
+        setDoc(doc(staff('admin'), 'vipKeys', VIP_HASH_2), vipKeyDoc({ keyHash: VIP_HASH })),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ status: 'ACTIVE', uid: ALICE }),
+        ),
+      );
+      await assertFails(
+        setDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), vipKeyDoc({ durationDays: 0 })),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ durationDays: 30, durationMs: 90 * 60_000 }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ createdAt: Date.now() + 3_600_000 }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ batchLabel: 'x'.repeat(129) }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ extraField: 'malicious' }),
+        ),
+      );
+    });
+
+    it('lets signed-in users get by hash while restricting list to staff', async () => {
+      await seed('vipKeys', VIP_HASH, vipKeyDoc());
+      await assertSucceeds(getDoc(doc(alice(), 'vipKeys', VIP_HASH)));
+      await assertSucceeds(getDoc(doc(bob(), 'vipKeys', 'f'.repeat(64))));
+      await assertFails(getDoc(doc(anon(), 'vipKeys', VIP_HASH)));
+
+      await assertFails(getDocs(collection(alice(), 'vipKeys')));
+      await assertFails(getDocs(collection(anon(), 'vipKeys')));
+      await assertSucceeds(getDocs(collection(staff('support'), 'vipKeys')));
+      await assertSucceeds(getDocs(collection(staff('manager'), 'vipKeys')));
+      await assertSucceeds(getDocs(collection(staff('admin'), 'vipKeys')));
+    });
+
+    it('lets admins revoke, expire, extend or set lifetime on vipKeys while blocking non-admins', async () => {
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: Date.now() - DAY,
+          expiresAt: Date.now() + 29 * DAY,
+        }),
+      );
+
+      await assertFails(updateDoc(doc(staff('manager'), 'vipKeys', VIP_HASH), { status: 'REVOKED' }));
+      await assertFails(updateDoc(doc(staff('support'), 'vipKeys', VIP_HASH), { status: 'REVOKED' }));
+      await assertFails(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { durationDays: 365 }));
+      await assertFails(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { keyHash: HASH_B }));
+      await assertFails(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { status: 'BOGUS' }));
+
+      await assertSucceeds(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { expiresAt: null }));
+      await assertSucceeds(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { status: 'EXPIRED' }));
+      await assertSucceeds(updateDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), { status: 'REVOKED' }));
+    });
+  });
+
+  describe('vipKeys activation and validation refresh', () => {
+    const activateVip = async (
+      db: ReturnType<typeof alice>,
+      uid: string,
+      keyId: string,
+      installationId: string,
+      now = Date.now(),
+    ) =>
+      runTransaction(db, async (tx: Transaction) => {
+        const keySnap = await tx.get(doc(db, 'vipKeys', keyId));
+        const keyData = keySnap.data()!;
+        const durationMs =
+          typeof keyData.durationMs === 'number'
+            ? keyData.durationMs
+            : (keyData.durationDays as number) * DAY;
+        tx.set(
+          doc(db, 'vipKeys', keyId),
+          {
+            status: 'ACTIVE',
+            uid,
+            installationId,
+            activatedAt: now,
+            expiresAt: now + durationMs,
+            lastValidatedAt: now,
+          },
+          { merge: true },
+        );
+      });
+
+    it('lets a non-suspended signed-in user activate an UNUSED VIP key and keeps admin fields intact', async () => {
+      await seed('users', ALICE, activeUser());
+      await seed('vipKeys', VIP_HASH, vipKeyDoc());
+
+      const now = Date.now();
+      await activateVip(alice(), ALICE, VIP_HASH, 'inst-alice1', now);
+
+      const saved = await readAsAdmin(`vipKeys/${VIP_HASH}`);
+      expect(saved.status).toBe('ACTIVE');
+      expect(saved.uid).toBe(ALICE);
+      expect(saved.installationId).toBe('inst-alice1');
+      expect(saved.expiresAt).toBe(now + 30 * DAY);
+      expect(saved.batchLabel).toBe('vip-batch-1');
+      expect(saved.createdBy).toBe('admin@example.com');
+    });
+
+    it('falls back to durationDays * 86400000 when durationMs is absent or null, and honours sub-day durationMs', async () => {
+      await seed('users', ALICE, activeUser());
+      await seed('vipKeys', VIP_HASH, {
+        keyHash: VIP_HASH,
+        status: 'UNUSED',
+        durationDays: 10,
+        createdAt: Date.now() - DAY,
+        createdBy: 'admin@example.com',
+      });
+      const now = Date.now();
+      await activateVip(alice(), ALICE, VIP_HASH, 'inst-alice1', now);
+      const legacy = await readAsAdmin(`vipKeys/${VIP_HASH}`);
+      expect(legacy.expiresAt).toBe(now + 10 * DAY);
+
+      const fourMin = 4 * 60_000;
+      await seed('vipKeys', VIP_HASH_2, vipKeyDoc({
+        keyHash: VIP_HASH_2,
+        durationDays: 1,
+        durationMs: fourMin,
+      }));
+      await activateVip(alice(), ALICE, VIP_HASH_2, 'inst-alice1', now);
+      const subDay = await readAsAdmin(`vipKeys/${VIP_HASH_2}`);
+      expect(subDay.expiresAt).toBe(now + fourMin);
+
+      const nullMsHash = 'd'.repeat(64);
+      await seed('vipKeys', nullMsHash, vipKeyDoc({
+        keyHash: nullMsHash,
+        durationDays: 5,
+        durationMs: null,
+      }));
+      await activateVip(alice(), ALICE, nullMsHash, 'inst-alice1', now);
+      const nullMs = await readAsAdmin(`vipKeys/${nullMsHash}`);
+      expect(nullMs.expiresAt).toBe(now + 5 * DAY);
+    });
+
+    it('refuses suspended or disabled users from activating or refreshing a VIP key', async () => {
+      await seed('vipKeys', VIP_HASH, vipKeyDoc());
+      await seed('users', ALICE, activeUser({ status: 'suspended' }));
+      await expect(activateVip(alice(), ALICE, VIP_HASH, 'inst-alice1')).rejects.toThrow();
+
+      await seed('users', ALICE, activeUser({ status: 'disabled' }));
+      await expect(activateVip(alice(), ALICE, VIP_HASH, 'inst-alice1')).rejects.toThrow();
+
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: Date.now() - DAY,
+          expiresAt: Date.now() + 29 * DAY,
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { lastValidatedAt: Date.now() }),
+      );
+    });
+
+    it('blocks self-revoking, extending, clock spoofing, tampering with admin fields, or binding to another uid', async () => {
+      await seed('users', ALICE, activeUser());
+      await seed('vipKeys', VIP_HASH, vipKeyDoc());
+      const now = Date.now();
+
+      // Wrong uid
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: BOB,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+          },
+          { merge: true },
+        ),
+      );
+
+      // Extended expiresAt beyond durationMs
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 31 * DAY,
+          },
+          { merge: true },
+        ),
+      );
+
+      // Back-dated activatedAt
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now - 10 * DAY,
+            expiresAt: now - 10 * DAY + 30 * DAY,
+          },
+          { merge: true },
+        ),
+      );
+
+      // Mutating admin-owned batchLabel during activation
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+            batchLabel: 'tampered',
+          },
+          { merge: true },
+        ),
+      );
+
+      // Short or oversized installationId
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'short',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+          },
+          { merge: true },
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'i'.repeat(129),
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+          },
+          { merge: true },
+        ),
+      );
+    });
+
+    it('allows idempotent lastValidatedAt refresh for owning (uid, installationId) and blocks abuse', async () => {
+      await seed('users', ALICE, activeUser());
+      const now = Date.now();
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + 29 * DAY,
+          lastValidatedAt: now - 60_000,
+        }),
+      );
+
+      await assertSucceeds(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { lastValidatedAt: now }),
+      );
+      // Idempotent merge write with identical uid + installationId + same timestamp
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          { uid: ALICE, installationId: 'inst-alice1', lastValidatedAt: now },
+          { merge: true },
+        ),
+      );
+
+      // Bob cannot refresh Alice's key
+      await assertFails(
+        updateDoc(doc(bob(), 'vipKeys', VIP_HASH), { lastValidatedAt: now }),
+      );
+      // Owning uid cannot rebind installationId or uid
+      await assertFails(
+        setDoc(
+          doc(alice(), 'vipKeys', VIP_HASH),
+          { uid: ALICE, installationId: 'inst-alice2', lastValidatedAt: now },
+          { merge: true },
+        ),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { uid: BOB, lastValidatedAt: now }),
+      );
+      // Cannot self-revoke, reset, or extend
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { status: 'REVOKED', lastValidatedAt: now }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { status: 'UNUSED', lastValidatedAt: now }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), {
+          expiresAt: now + 365 * DAY,
+          lastValidatedAt: now,
+        }),
+      );
+      // Out-of-window lastValidatedAt refused
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { lastValidatedAt: now + 3_600_000 }),
+      );
+
+      // Revoked key cannot be refreshed
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'REVOKED',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + 29 * DAY,
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { lastValidatedAt: now }),
+      );
+    });
+  });
+
+  describe('users/{uid} VIP binding update branch', () => {
+    it('commits atomic VIP key activation + user VIP binding transaction while preserving subscription state', async () => {
+      await seed('users', ALICE, activeUser());
+      await seed('vipKeys', VIP_HASH, vipKeyDoc());
+      await seed('vipConfig', 'catalog', catalogDoc());
+
+      const now = Date.now();
+      const expectedExpiry = now + 30 * DAY;
+      const db = alice();
+
+      await assertSucceeds(
+        runTransaction(db, async (tx: Transaction) => {
+          const keySnap = await tx.get(doc(db, 'vipKeys', VIP_HASH));
+          const userSnap = await tx.get(doc(db, 'users', ALICE));
+          expect(userSnap.exists()).toBe(true);
+          const durationMs = keySnap.data()!.durationMs as number;
+          tx.set(
+            doc(db, 'vipKeys', VIP_HASH),
+            {
+              status: 'ACTIVE',
+              uid: ALICE,
+              installationId: 'inst-alice1',
+              activatedAt: now,
+              expiresAt: now + durationMs,
+              lastValidatedAt: now,
+            },
+            { merge: true },
+          );
+          tx.update(doc(db, 'users', ALICE), {
+            vipKeyId: VIP_HASH,
+            vipExpiresAt: now + durationMs,
+          });
+        }),
+      );
+
+      const userAfter = await readAsAdmin(`users/${ALICE}`);
+      expect(userAfter.vipKeyId).toBe(VIP_HASH);
+      expect(userAfter.vipExpiresAt).toBe(expectedExpiry);
+      expect(userAfter.subscriptionId).toBe(HASH_A);
+      // Telemetry heartbeat continues to work alongside VIP fields
+      await assertSucceeds(updateDoc(doc(db, 'users', ALICE), { lastActiveAt: now + 5000 }));
+      // Newly bound VIP holder can immediately read vipConfig/catalog while Bob cannot
+      await assertSucceeds(getDoc(doc(db, 'vipConfig', 'catalog')));
+      await assertFails(getDoc(doc(bob(), 'vipConfig', 'catalog')));
+    });
+
+    it('enforces active status, valid hash, key ownership/ACTIVE status, matching vipExpiresAt, and field isolation', async () => {
+      const now = Date.now();
+      await seed('users', ALICE, activeUser());
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + 29 * DAY,
+        }),
+      );
+      await seed(
+        'vipKeys',
+        VIP_HASH_2,
+        vipKeyDoc({
+          keyHash: VIP_HASH_2,
+          status: 'ACTIVE',
+          uid: BOB,
+          installationId: 'inst-bob001',
+          activatedAt: now - DAY,
+          expiresAt: now + 29 * DAY,
+        }),
+      );
+
+      // Cannot bind Bob's key
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH_2,
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+      // Cannot bind non-existent key or non-hash string
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: 'f'.repeat(64),
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: 'not-a-hash',
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+      // Cannot inflate vipExpiresAt
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 999 * DAY,
+        }),
+      );
+      // Cannot omit vipExpiresAt
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), { vipKeyId: VIP_HASH }),
+      );
+      // Cannot piggyback role, status, or regular subscription fields
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 29 * DAY,
+          role: 'admin',
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 29 * DAY,
+          expiresAt: now + 999 * DAY,
+        }),
+      );
+      // Bob cannot update Alice's doc
+      await assertFails(
+        updateDoc(doc(bob(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+      // Suspended user cannot bind VIP key
+      await seed('users', ALICE, activeUser({ status: 'suspended' }));
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+
+      // Restore active user and verify valid standalone bind succeeds (including null lifetime)
+      await seed('users', ALICE, activeUser());
+      await assertSucceeds(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: now + 29 * DAY,
+        }),
+      );
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: null,
+        }),
+      );
+      await assertSucceeds(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: null,
+        }),
+      );
+    });
+
+    it('refuses binding an UNUSED or REVOKED VIP key onto users/{uid}', async () => {
+      await seed('users', ALICE, activeUser());
+      await seed('vipKeys', VIP_HASH, vipKeyDoc({ status: 'UNUSED' }));
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: Date.now() + 30 * DAY,
+        }),
+      );
+
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'REVOKED',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: Date.now() - DAY,
+          expiresAt: Date.now() + 29 * DAY,
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'users', ALICE), {
+          vipKeyId: VIP_HASH,
+          vipExpiresAt: Date.now() + 29 * DAY,
+        }),
+      );
+    });
+  });
+
+  describe('vipConfig/{docId}', () => {
+    beforeEach(async () => {
+      await seed('vipConfig', 'catalog', catalogDoc());
+    });
+
+    it('lets staff read and lets only active, non-expired VIP holders read', async () => {
+      const now = Date.now();
+      for (const role of ['admin', 'manager', 'support']) {
+        await assertSucceeds(getDoc(doc(staff(role), 'vipConfig', 'catalog')));
+      }
+
+      // Unauthenticated and non-VIP active subscribers cannot read
+      await assertFails(getDoc(doc(anon(), 'vipConfig', 'catalog')));
+      await assertFails(getDoc(doc(bob(), 'vipConfig', 'catalog')));
+      await seed('users', ALICE, activeUser());
+      await assertFails(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+
+      // Active VIP holder with future expiry can read
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + 29 * DAY,
+        }),
+      );
+      await seed('users', ALICE, activeUser({ vipKeyId: VIP_HASH, vipExpiresAt: now + 29 * DAY }));
+      await assertSucceeds(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+
+      // Lifetime VIP key (expiresAt: null) can also read
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: null,
+        }),
+      );
+      await assertSucceeds(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+    });
+
+    it('denies vipConfig read when key is revoked, expired, owned by another user, or user is suspended', async () => {
+      const now = Date.now();
+      await seed('users', ALICE, activeUser({ vipKeyId: VIP_HASH, vipExpiresAt: now + DAY }));
+
+      // Expired by timestamp while status still ACTIVE
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - 2 * DAY,
+          expiresAt: now - 1000,
+        }),
+      );
+      await assertFails(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+
+      // Revoked
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'REVOKED',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + DAY,
+        }),
+      );
+      await assertFails(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+
+      // Owned by Bob
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: BOB,
+          installationId: 'inst-bob001',
+          activatedAt: now - DAY,
+          expiresAt: now + DAY,
+        }),
+      );
+      await assertFails(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+
+      // Suspended user with otherwise valid VIP key
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + DAY,
+        }),
+      );
+      await seed(
+        'users',
+        ALICE,
+        activeUser({ status: 'suspended', vipKeyId: VIP_HASH, vipExpiresAt: now + DAY }),
+      );
+      await assertFails(getDoc(doc(alice(), 'vipConfig', 'catalog')));
+    });
+
+    it('reserves vipConfig writes strictly to admins and enforces schema validation', async () => {
+      const now = Date.now();
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now - DAY,
+          expiresAt: now + DAY,
+        }),
+      );
+      await seed('users', ALICE, activeUser({ vipKeyId: VIP_HASH, vipExpiresAt: now + DAY }));
+
+      // Active VIP holder, manager, support, anon cannot write
+      for (const db of [alice(), staff('manager'), staff('support'), anon()]) {
+        await assertFails(setDoc(doc(db, 'vipConfig', 'catalog'), catalogDoc()));
+        await assertFails(updateDoc(doc(db, 'vipConfig', 'catalog'), { enabled: false }));
+        await assertFails(deleteDoc(doc(db, 'vipConfig', 'catalog')));
+      }
+
+      // Admin writes valid configs (enabled + disabled empty URL) and deletes
+      await assertSucceeds(setDoc(doc(staff('admin'), 'vipConfig', 'catalog'), catalogDoc()));
+      await assertSucceeds(
+        updateDoc(doc(staff('admin'), 'vipConfig', 'catalog'), {
+          enabled: false,
+          playlistUrl: '',
+          updatedAt: now + 1000,
+        }),
+      );
+
+      // Invalid shapes refused even for admin
+      await assertFails(
+        setDoc(doc(staff('admin'), 'vipConfig', 'catalog'), catalogDoc({ enabled: 'yes' })),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ playlistUrl: 'javascript:alert(1)' }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ title: 'x'.repeat(201) }),
+        ),
+      );
+      await assertFails(
+        setDoc(doc(staff('admin'), 'vipConfig', 'catalog'), catalogDoc({ extra: true })),
+      );
+
+      await assertSucceeds(deleteDoc(doc(staff('admin'), 'vipConfig', 'catalog')));
+    });
+  });
+});
+
 describe('collections outside the schema', () => {
   it('are unreachable from every client', async () => {
     await seed('serviceAccounts', 'sa-1', { note: 'should be unreachable' });

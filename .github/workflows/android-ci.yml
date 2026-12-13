@@ -117,6 +117,7 @@ jobs:
           EXPO_PUBLIC_WYZIE_BASE_URL: ${{ secrets.EXPO_PUBLIC_WYZIE_BASE_URL }}
           EXPO_PUBLIC_WYZIE_API_KEY: ${{ secrets.EXPO_PUBLIC_WYZIE_API_KEY }}
           EXPO_PUBLIC_WATCH_PARTY_URL: ${{ secrets.EXPO_PUBLIC_WATCH_PARTY_URL }}
+          EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL: ${{ secrets.EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL }}
         run: |
           umask 077
           {
@@ -124,6 +125,9 @@ jobs:
             printf 'ANDROID_VERSION_CODE=%s\n' "$ANDROID_VERSION_CODE"
             printf 'EXPO_PUBLIC_UPDATE_REPO_OWNER=mir-majid01\n'
             printf 'EXPO_PUBLIC_UPDATE_REPO_NAME=StreamZ\n'
+            if [ -n "$EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL" ]; then
+              printf 'EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL=%s\n' "$EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL"
+            fi
             printf 'STREAMZ_SEAL_TMDB_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_BASE_URL:-https://api.themoviedb.org/3}"
             printf 'STREAMZ_SEAL_TMDB_IMAGE_BASE_URL=%s\n' "${EXPO_PUBLIC_TMDB_IMAGE_BASE_URL:-https://image.tmdb.org/t/p/w500}"
             printf 'STREAMZ_SEAL_WYZIE_BASE_URL=%s\n' "${EXPO_PUBLIC_WYZIE_BASE_URL:-https://sub.wyzie.io}"

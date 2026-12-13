@@ -1,128 +1,146 @@
-import { useRef, useState } from 'react';
-import {
-  type GestureResponderEvent,
-  type LayoutChangeEvent,
-  PanResponder,
-  View,
-} from 'react-native';
+import { useMemo, useRef, useState } from 'react';
+import { type LayoutChangeEvent, View } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import type { Sun } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Icon } from '@/components/ui/icon';
+import { Text } from '@/components/ui/text';
 import { VStack } from '@/components/ui/vstack';
 
 interface VerticalSliderProps {
   /** Current value in 0..1. */
   value: number;
   onChange: (value: number) => void;
+  onAdjustChange?: (adjusting: boolean) => void;
   icon: typeof Sun;
 }
 
+const TRACK_HEIGHT_FALLBACK = 140;
+const THUMB_SIZE = 14;
+
 /**
- * Thin vertical scrubber for in-player brightness/volume. Uses absolute
- * pageY + measured track geometry (same approach as `ProgressBar`) so
- * drags land accurately even when the finger is over the filled segment.
+ * RNGH-driven vertical scrubber for brightness/volume. Computes local `y` directly
+ * inside the track container with zero async bridge geometry lookup, keeping the
+ * thumb responsive without fighting backdrop gestures.
  */
 export const VerticalSlider = ({
   value,
   onChange,
+  onAdjustChange,
   icon,
 }: VerticalSliderProps) => {
-  const [height, setHeight] = useState(0);
+  const [height, setHeight] = useState(TRACK_HEIGHT_FALLBACK);
   const [dragging, setDragging] = useState(false);
   const [dragValue, setDragValue] = useState(0);
 
-  const trackRef = useRef<View>(null);
-  const metricsRef = useRef({ top: 0, height: 0 });
+  const trackHeightRef = useRef(TRACK_HEIGHT_FALLBACK);
+  const draggingRef = useRef(false);
   const onChangeRef = useRef(onChange);
+  const onAdjustChangeRef = useRef(onAdjustChange);
   onChangeRef.current = onChange;
+  onAdjustChangeRef.current = onAdjustChange;
 
   const clamp = (v: number) => Math.min(1, Math.max(0, v));
 
-  const valueFromPageY = (pageY: number) => {
-    const { top, height: h } = metricsRef.current;
+  const valueFromLocalY = (y: number) => {
+    const h = trackHeightRef.current;
     if (h <= 0) return 0;
-    // Top of the track = 1 (max), bottom = 0 (min).
-    return clamp(1 - (pageY - top) / h);
+    return clamp(1 - y / h);
   };
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: (evt: GestureResponderEvent) => {
-        trackRef.current?.measureInWindow((_x, y, _w, h) => {
-          if (h > 0) {
-            metricsRef.current = { top: y, height: h };
-            setHeight(h);
-          }
-          const v = valueFromPageY(evt.nativeEvent.pageY);
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .minDistance(0)
+        .hitSlop({ left: 16, right: 16, top: 8, bottom: 8 })
+        .runOnJS(true)
+        .onBegin((e) => {
+          draggingRef.current = true;
           setDragging(true);
+          onAdjustChangeRef.current?.(true);
+          const v = valueFromLocalY(e.y);
           setDragValue(v);
           onChangeRef.current(v);
-        });
-      },
-      onPanResponderMove: (evt: GestureResponderEvent) => {
-        const v = valueFromPageY(evt.nativeEvent.pageY);
-        setDragValue(v);
-        onChangeRef.current(v);
-      },
-      onPanResponderRelease: (evt: GestureResponderEvent) => {
-        const v = valueFromPageY(evt.nativeEvent.pageY);
-        setDragging(false);
-        onChangeRef.current(v);
-      },
-      onPanResponderTerminate: (evt: GestureResponderEvent) => {
-        const v = valueFromPageY(evt.nativeEvent.pageY);
-        setDragging(false);
-        onChangeRef.current(v);
-      },
-    }),
-  ).current;
+        })
+        .onUpdate((e) => {
+          const v = valueFromLocalY(e.y);
+          setDragValue(v);
+          onChangeRef.current(v);
+        })
+        .onFinalize((e) => {
+          if (draggingRef.current) {
+            const v = valueFromLocalY(e.y);
+            onChangeRef.current(v);
+          }
+          draggingRef.current = false;
+          setDragging(false);
+          onAdjustChangeRef.current?.(false);
+        }),
+    [],
+  );
 
   const onLayout = (e: LayoutChangeEvent) => {
     const h = e.nativeEvent.layout.height;
     if (h > 0) {
-      metricsRef.current = { ...metricsRef.current, height: h };
+      trackHeightRef.current = h;
       setHeight(h);
     }
-    trackRef.current?.measureInWindow((_x, y, _w, measuredH) => {
-      if (measuredH > 0) {
-        metricsRef.current = { top: y, height: measuredH };
-        setHeight(measuredH);
-      }
-    });
   };
 
   const display = dragging ? dragValue : clamp(value);
   const fillHeight = display * height;
+  const thumbBottom = Math.min(
+    Math.max(0, height - THUMB_SIZE),
+    Math.max(0, fillHeight - THUMB_SIZE / 2),
+  );
 
   return (
     <VStack space="sm" className="items-center">
-      <Icon as={icon} size="md" className="text-foreground" />
-      <View
-        ref={trackRef}
-        {...panResponder.panHandlers}
-        onLayout={onLayout}
-        hitSlop={{ left: 16, right: 16 }}
-        style={{ height: 140, width: 28, justifyContent: 'center' }}
-        collapsable={false}
-      >
-        <Box className="h-full w-1 self-center rounded-full bg-muted-foreground/40">
+      {dragging ? (
+        <Box
+          pointerEvents="none"
+          style={{
+            backgroundColor: 'rgba(10, 10, 12, 0.86)',
+            borderColor: 'rgba(255, 255, 255, 0.16)',
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 8,
+            paddingVertical: 2,
+          }}
+        >
+          <Text size="2xs" bold className="text-white">
+            {Math.round(display * 100)}%
+          </Text>
+        </Box>
+      ) : (
+        <Icon as={icon} size="md" className="text-foreground" />
+      )}
+      <GestureDetector gesture={panGesture}>
+        <View
+          onLayout={onLayout}
+          style={{ height: 140, width: 32, justifyContent: 'center', alignItems: 'center' }}
+          collapsable={false}
+        >
+          <Box className="h-full w-1.5 rounded-full bg-muted-foreground/40">
+            <Box
+              className="absolute bottom-0 w-1.5 rounded-full bg-primary"
+              style={{ height: fillHeight }}
+              pointerEvents="none"
+            />
+          </Box>
           <Box
-            className="absolute bottom-0 w-1 rounded-full bg-primary"
-            style={{ height: fillHeight }}
-            pointerEvents="none"
-          />
-          <Box
-            className="absolute h-3.5 w-3.5 self-center rounded-full bg-primary"
+            className="absolute rounded-full bg-primary"
             style={{
-              bottom: Math.max(0, fillHeight - 7),
-              left: -5,
+              width: dragging ? THUMB_SIZE + 2 : THUMB_SIZE,
+              height: dragging ? THUMB_SIZE + 2 : THUMB_SIZE,
+              bottom: thumbBottom,
+              borderWidth: dragging ? 2 : 0,
+              borderColor: '#FFFFFF',
             }}
             pointerEvents="none"
           />
-        </Box>
-      </View>
+        </View>
+      </GestureDetector>
     </VStack>
   );
 };

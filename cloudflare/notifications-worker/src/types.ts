@@ -1,0 +1,54 @@
+export interface Env {
+  FIREBASE_PROJECT_ID: string;
+  FIREBASE_CLIENT_EMAIL: string;
+  FIREBASE_PRIVATE_KEY: string;
+  WORKER_ADMIN_SECRET?: string;
+  KEYS_STOCK_THRESHOLD?: string;
+  KEYS_STOCK_COOLDOWN_HOURS?: string;
+  ABUSE_ROTATION_THRESHOLD?: string;
+  ENABLE_RELEASE_BROADCAST?: string;
+}
+
+export type NotificationTopic =
+  | 'keys-stock'
+  | 'expirations'
+  | 'abuse-signals'
+  | 'streamz-users';
+
+export interface NotificationStateDoc {
+  lastKeysStockAlertAt?: number;
+  lastKeysStockCount?: number;
+  lastExpirationsDay?: string;
+  lastAbuseCheckAt?: number;
+  lastAbuseAlertAt?: number;
+  lastAnnouncedVersion?: string;
+  lastCronRunAt?: number;
+}
+
+export interface BroadcastRequest {
+  target: NotificationTopic | 'all-admin';
+  title: string;
+  body: string;
+  channelId?: string;
+  data?: Record<string, string>;
+  dryRun?: boolean;
+}
+
+export interface CheckRunResult {
+  checkedAt: number;
+  dryRun: boolean;
+  metrics: {
+    unusedKeys: number;
+    expiringToday: number;
+    abuseRefusals: number;
+    suspiciousRotationUids: number;
+    latestReleaseVersion: string | null;
+  };
+  sent: Array<{
+    topic: NotificationTopic;
+    title: string;
+    body: string;
+    messageId?: string;
+    skippedReason?: string;
+  }>;
+}

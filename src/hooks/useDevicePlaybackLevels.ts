@@ -33,6 +33,11 @@ export const useDevicePlaybackLevels = () => {
   const initialBrightnessRef = useRef<number | null>(null);
   const brightnessSupportedRef = useRef(true);
   const settingVolumeRef = useRef(false);
+  const volumeUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const volumeInFlightRef = useRef(false);
+  const pendingVolumeRef = useRef<number | null>(null);
+  const brightnessInFlightRef = useRef(false);
+  const pendingBrightnessRef = useRef<number | null>(null);
   const userOverrodeRef = useRef(false);
 
   useEffect(() => {
@@ -111,31 +116,90 @@ export const useDevicePlaybackLevels = () => {
     };
   }, []);
 
-  const setVolume = useCallback(
-    (value: number) => {
-      const next = Math.min(1, Math.max(0, value));
-      setVolumeState(next);
-      if (!useSystemVolume) return;
+  const flushVolumeNative = useCallback(
+    async (next: number) => {
+      volumeInFlightRef.current = true;
       settingVolumeRef.current = true;
-      void VolumeManager.setVolume(next, { showUI: false })
-        .catch(() => {
-          setUseSystemVolume(false);
-        })
-        .finally(() => {
-          settingVolumeRef.current = false;
-        });
+      if (volumeUnlockTimerRef.current) {
+        clearTimeout(volumeUnlockTimerRef.current);
+        volumeUnlockTimerRef.current = null;
+      }
+      try {
+        await VolumeManager.setVolume(next, { showUI: false });
+      } catch {
+        setUseSystemVolume(false);
+      } finally {
+        const queued = pendingVolumeRef.current;
+        pendingVolumeRef.current = null;
+        if (queued !== null) {
+          void flushVolumeNative(queued);
+        } else {
+          volumeInFlightRef.current = false;
+          // Hold off AudioManager listener echoes slightly longer than a single frame
+          // so coarse hardware volume steps never snap the thumb backwards mid-drag.
+          volumeUnlockTimerRef.current = setTimeout(() => {
+            settingVolumeRef.current = false;
+            volumeUnlockTimerRef.current = null;
+          }, 260);
+        }
+      }
     },
-    [useSystemVolume],
+    [],
   );
 
-  const onBrightnessChange = useCallback((value: number) => {
-    const next = clamp01(value);
-    userOverrodeRef.current = true;
-    setBrightness(next);
-    void Brightness.setBrightnessAsync(next).catch(() => {
+  const setVolume = useCallback(
+    (value: number) => {
+      const next = clamp01(value);
+      setVolumeState(next);
+      if (!useSystemVolume) return;
+      if (volumeInFlightRef.current) {
+        pendingVolumeRef.current = next;
+        return;
+      }
+      void flushVolumeNative(next);
+    },
+    [useSystemVolume, flushVolumeNative],
+  );
+
+  const flushBrightnessNative = useCallback(async (next: number) => {
+    brightnessInFlightRef.current = true;
+    try {
+      await Brightness.setBrightnessAsync(next);
+    } catch {
       brightnessSupportedRef.current = false;
       setBrightness(undefined);
-    });
+    } finally {
+      const queued = pendingBrightnessRef.current;
+      pendingBrightnessRef.current = null;
+      if (queued !== null && brightnessSupportedRef.current) {
+        void flushBrightnessNative(queued);
+      } else {
+        brightnessInFlightRef.current = false;
+      }
+    }
+  }, []);
+
+  const onBrightnessChange = useCallback(
+    (value: number) => {
+      const next = clamp01(value);
+      userOverrodeRef.current = true;
+      setBrightness(next);
+      if (!brightnessSupportedRef.current) return;
+      if (brightnessInFlightRef.current) {
+        pendingBrightnessRef.current = next;
+        return;
+      }
+      void flushBrightnessNative(next);
+    },
+    [flushBrightnessNative],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (volumeUnlockTimerRef.current) {
+        clearTimeout(volumeUnlockTimerRef.current);
+      }
+    };
   }, []);
 
   return {

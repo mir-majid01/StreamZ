@@ -147,14 +147,15 @@ export const PlayerScreen = ({
   const {
     item: routeItem,
     title: initialTitle,
-    // `videoUrl` is kept on the route params for future pre-resolved-stream
-    // callers, but the Player no longer uses it as a silent fallback when
-    // scraping fails — we render an explicit empty state instead.
+    videoUrl: directVideoUrl,
+    customHeaders: directCustomHeaders,
+    directPlayback = false,
     subtitle: initialSubtitle,
     season: initialSeason,
     episode: initialEpisode,
     resumeFrom,
     localSourceId,
+    privateVault = false,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
 
@@ -401,6 +402,15 @@ export const PlayerScreen = ({
   // background download for this same episode finished mid-playback, we
   // don't want to restart or spam a toast — we just leave the stream alone.
   useEffect(() => {
+    if (!directPlayback || !directVideoUrl || resolvedRef.current) return;
+    finish({
+      uri: directVideoUrl,
+      ...(directCustomHeaders ? { headers: directCustomHeaders } : {}),
+    });
+  }, [directPlayback, directVideoUrl, directCustomHeaders, finish]);
+
+  useEffect(() => {
+    if (directPlayback && directVideoUrl) return;
     if (waitingForHost) return;
     if (!playingDownloaded || !localJob?.id) {
       void stopLocalPlayback();
@@ -1722,9 +1732,9 @@ export const PlayerScreen = ({
         onSelectEpisode={
           type === 'tv' && role !== 'guest' ? handleSelectEpisode : undefined
         }
-        onSelectServer={playingDownloaded ? undefined : handleSelectServer}
+        onSelectServer={playingDownloaded || directPlayback ? undefined : handleSelectServer}
         streamflixSources={
-          playingDownloaded
+          playingDownloaded || directPlayback
             ? []
             : usingRestResolver
               ? streamflixSources
@@ -1732,13 +1742,14 @@ export const PlayerScreen = ({
         }
         activeStreamflixSourceId={activeStreamflixSourceId}
         onSelectStreamflixSource={
-          playingDownloaded ? undefined : handleSelectStreamflixSource
+          playingDownloaded || directPlayback ? undefined : handleSelectStreamflixSource
         }
         verifiedDubIds={verifiedDubIds}
         dubsLoading={dubsLoading}
         extractorSubtitles={extractorSubtitles}
-        onPlaybackFailed={playingDownloaded ? undefined : handlePlaybackFailed}
+        onPlaybackFailed={playingDownloaded || directPlayback ? undefined : handlePlaybackFailed}
         onPlaybackConfirmed={handlePlaybackConfirmed}
+        privateVault={privateVault}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}
         onPlayRecommendation={handlePlayRecommendation}

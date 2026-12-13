@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "streamz-notifications-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-12-01",
+  "workers_dev": true,
+  "vars": {
+    "FIREBASE_PROJECT_ID": "streamz-c98b9",
+    "KEYS_STOCK_THRESHOLD": "10",
+    "KEYS_STOCK_COOLDOWN_HOURS": "12",
+    "ABUSE_ROTATION_THRESHOLD": "2",
+    "ENABLE_RELEASE_BROADCAST": "true"
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  }
+}

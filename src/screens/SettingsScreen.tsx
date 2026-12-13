@@ -66,6 +66,8 @@ import { getAspectLabel, useVideoAspect } from '@/src/hooks/useVideoAspect';
 import { getLanguageLabel } from '@/src/constants/languages';
 import { getRegionName, useCatalogRegion } from '@/src/hooks/useCatalogRegion';
 import { UpdateModal } from '@/src/components/UpdateModal';
+import { VipUnlockModal } from '@/src/components/VipUnlockModal';
+import { validateVipAccess } from '@/src/firebase/vip/api';
 import { updateService, type UpdateInfo } from '@/src/services/UpdateService';
 import { evaluateReleasePolicy } from '@/src/firebase/release/policy';
 import {
@@ -141,6 +143,34 @@ export const SettingsScreen = () => {
   const [updatePolicy, setUpdatePolicy] = useState<ReleasePolicy | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const checkingUpdateRef = useRef(false);
+  const [vipModalOpen, setVipModalOpen] = useState(false);
+  const [vipModalNotice, setVipModalNotice] = useState<string | null>(null);
+  const checkingVipRef = useRef(false);
+
+  const handleOpenVipVault = useCallback(async () => {
+    if (checkingVipRef.current) return;
+    checkingVipRef.current = true;
+    try {
+      const verdict = await validateVipAccess();
+      if (verdict.active) {
+        navigation.navigate('AdultVault');
+        return;
+      }
+      setVipModalNotice(
+        verdict.status === 'expired'
+          ? 'Your previous VIP key expired. Enter a new VIP key to continue.'
+          : verdict.status === 'revoked'
+            ? 'Your previous VIP key was revoked. Enter an active VIP key.'
+            : null,
+      );
+      setVipModalOpen(true);
+    } catch {
+      setVipModalNotice(null);
+      setVipModalOpen(true);
+    } finally {
+      checkingVipRef.current = false;
+    }
+  }, [navigation]);
   const runUpdateCheck = useCallback(async () => {
     if (checkingUpdateRef.current) return;
     checkingUpdateRef.current = true;
@@ -503,16 +533,30 @@ export const SettingsScreen = () => {
         </Group>
 
         <RiseIn delay={nextDelay()} reduced={reduced} distance={14} duration={600}>
-          <View style={styles.footer}>
+          <Pressable
+            delayLongPress={850}
+            onLongPress={() => void handleOpenVipVault()}
+            style={styles.footer}
+          >
             <View style={styles.footerMark}>
               <StreamZZMark size={26} />
             </View>
             <StreamZText style={styles.version}>
               StreamZ v{updateService.getCurrentVersion()}
             </StreamZText>
-          </View>
+          </Pressable>
         </RiseIn>
       </ScrollView>
+
+      <VipUnlockModal
+        visible={vipModalOpen}
+        initialMessage={vipModalNotice}
+        onClose={() => setVipModalOpen(false)}
+        onUnlocked={() => {
+          setVipModalOpen(false);
+          navigation.navigate('AdultVault');
+        }}
+      />
 
       {UPDATE_CONFIG.enabled ? (
         <UpdateModal

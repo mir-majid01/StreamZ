@@ -13,6 +13,7 @@ import { BlockedScreen } from '@/src/screens/BlockedScreen';
 import { SearchScreen } from '@/src/screens/SearchScreen';
 import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
 import { DetailScreen } from '@/src/screens/DetailScreen';
+import { AdultVaultScreen } from '@/src/screens/AdultVaultScreen';
 import { PlayerScreen } from '@/src/screens/PlayerScreen';
 import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
@@ -33,6 +34,7 @@ import { TVNavigator } from './TVNavigator';
 import { JoinPartyScreen } from '@/src/screens/JoinPartyScreen';
 import { PartyLinkHandler } from '@/src/components/party/PartyLinkHandler';
 import { PartySessionBar } from '@/src/components/party/PartySessionBar';
+import { PushNotificationHandler } from '@/src/components/PushNotificationHandler';
 import { isTVLayout } from '@/src/utils/tv';
 import { isTablet } from '@/src/utils/responsive';
 import { BACKGROUND, BORDER_COLOR, BRAND_COLOR, TEXT_COLOR } from '@/src/theme/tokens';
@@ -130,6 +132,7 @@ export const AppNavigator = () => {
       onStateChange={syncRoute}
     >
       <PartyLinkHandler />
+      <PushNotificationHandler routeName={routeName} />
       <GateSync currentRouteName={routeName} />
       <PartySessionBar routeName={routeName} />
       <Stack.Navigator
@@ -180,6 +183,7 @@ export const AppNavigator = () => {
         <Stack.Screen name="FinishedMovies" component={FinishedMoviesScreen} />
         <Stack.Screen name="WatchHistory" component={HistoryScreen} />
         <Stack.Screen name="MyList" component={MyListScreen} />
+        <Stack.Screen name="AdultVault" component={AdultVaultScreen} />
         <Stack.Screen name="JoinParty" component={JoinPartyScreen} />
         <Stack.Screen
           name="Player"

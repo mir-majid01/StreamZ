@@ -7,6 +7,7 @@ import {
   saveLastUpdateCheck,
   shouldCheckForUpdates,
 } from '@/src/utils/updateCheckStorage';
+import { onForcedUpdateCheck } from '@/src/utils/updateCheckBus';
 
 interface UpdateCheckerProps {
   /** Also re-check when the app returns to the foreground. Default: false. */
@@ -45,14 +46,20 @@ export const UpdateChecker = ({
 
   // Foreground listener (opt-in). Boot-time checks live on Splash.
   useEffect(() => {
-    if (!checkOnForeground) return;
+    const unsubBus = onForcedUpdateCheck(() => {
+      void runCheck(true);
+    });
+    if (!checkOnForeground) return unsubBus;
     const sub = AppState.addEventListener(
       'change',
       (state: AppStateStatus) => {
         if (state === 'active') void runCheck();
       },
     );
-    return () => sub.remove();
+    return () => {
+      unsubBus();
+      sub.remove();
+    };
   }, [checkOnForeground, runCheck]);
 
   if (!visible) return null;

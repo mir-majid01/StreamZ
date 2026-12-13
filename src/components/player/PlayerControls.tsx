@@ -45,8 +45,10 @@ interface PlayerControlsProps {
   onBack: () => void;
   onTogglePlay: () => void;
   onSeekBy: (seconds: number) => void;
+  onScrubStart?: () => void;
   onScrub: (value: number) => void;
   onScrubEnd: (value: number) => void;
+  onAdjustingChange?: (adjusting: boolean) => void;
   /** When provided, shows an Episodes button (TV only). */
   onOpenEpisodes?: () => void;
   /** Live TV: hide seek, scrub, and duration (no DVR). */
@@ -116,8 +118,10 @@ export const PlayerControls = ({
   onBack,
   onTogglePlay,
   onSeekBy,
+  onScrubStart,
   onScrub,
   onScrubEnd,
+  onAdjustingChange,
   onOpenEpisodes,
   isLive,
   onOpenSettings,
@@ -277,6 +281,7 @@ export const PlayerControls = ({
           <VerticalSlider
             value={brightness}
             onChange={onBrightnessChange}
+            onAdjustChange={onAdjustingChange}
             icon={Sun}
           />
         </Box>
@@ -286,6 +291,7 @@ export const PlayerControls = ({
         <VerticalSlider
           value={volume}
           onChange={onVolumeChange}
+          onAdjustChange={onAdjustingChange}
           icon={Volume2}
         />
       </Box>
@@ -300,6 +306,7 @@ export const PlayerControls = ({
         <ProgressBar
           progress={progress}
           buffered={buffered}
+          onScrubStart={onScrubStart}
           onScrub={onScrub}
           onScrubEnd={onScrubEnd}
         />

@@ -1,0 +1,276 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { doc, getDoc, getFirestore, runTransaction } from '@react-native-firebase/firestore';
+import { DAY_MS } from '@/src/firebase/models';
+import { currentUserUid, ensureFirebase } from '@/src/firebase/init';
+import { getInstallationId } from '@/src/firebase/installation/installationId';
+import { sha256Hex } from '@/src/firebase/subscriptions/digests';
+import {
+  isRulesRefusalError,
+  isTransportFailureText,
+} from '@/src/firebase/subscriptions/keyOutcome';
+import { resolveTrustedNowMs, trustedNowSyncMs, fetchNetworkTimeMs } from '@/src/firebase/subscriptions/trustedClock';
+import { getMonotonicUptimeMs } from '@/src/utils/apkIntegrity';
+import { vipKeyDocId } from './vipKeyFormat';
+
+const VIP_CACHE_KEY = 'streamz.vipSession.v1';
+const VIP_OFFLINE_GRACE_MS = 24 * 3_600_000;
+
+export type VipActivateCode =
+  | 'ACTIVATED'
+  | 'ALREADY_OWNED'
+  | 'NOT_FOUND'
+  | 'EXPIRED'
+  | 'REVOKED'
+  | 'ALREADY_BOUND'
+  | 'UNAUTHENTICATED'
+  | 'ACTIVATION_REFUSED';
+
+export interface VipActivateResult {
+  code: VipActivateCode;
+  expiresAt: number | null;
+}
+
+export interface VipAccessVerdict {
+  active: boolean;
+  status: 'active' | 'none' | 'expired' | 'revoked' | 'offlineCached';
+  expiresAt: number | null;
+}
+
+export interface VipCatalogConfig {
+  enabled: boolean;
+  playlistUrl: string;
+  title: string;
+}
+
+interface CachedVipRecord {
+  uid: string;
+  installationId: string;
+  vipKeyId: string;
+  expiresAt: number | null;
+  validatedAt: number;
+}
+
+const asRecord = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+
+const num = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+
+const maybeNum = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+async function saveCachedVip(record: CachedVipRecord): Promise<void> {
+  await AsyncStorage.setItem(VIP_CACHE_KEY, JSON.stringify(record)).catch(() => undefined);
+}
+
+export async function clearCachedVipSession(): Promise<void> {
+  await AsyncStorage.removeItem(VIP_CACHE_KEY).catch(() => undefined);
+}
+
+async function loadCachedVip(uid: string, installationId: string): Promise<CachedVipRecord | null> {
+  try {
+    const raw = await AsyncStorage.getItem(VIP_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedVipRecord>;
+    if (
+      parsed.uid !== uid ||
+      parsed.installationId !== installationId ||
+      typeof parsed.vipKeyId !== 'string' ||
+      typeof parsed.validatedAt !== 'number'
+    ) {
+      return null;
+    }
+    return parsed as CachedVipRecord;
+  } catch {
+    return null;
+  }
+}
+
+export async function activateVipKey(rawKey: string): Promise<VipActivateResult> {
+  if (!ensureFirebase()) throw new Error('Firebase unavailable');
+  const uid = currentUserUid();
+  if (!uid) return { code: 'UNAUTHENTICATED', expiresAt: null };
+
+  const keyId = await vipKeyDocId(rawKey, sha256Hex);
+  if (!keyId) return { code: 'NOT_FOUND', expiresAt: null };
+
+  const installationId = await getInstallationId();
+  const netNow = await fetchNetworkTimeMs(1200);
+  const trustedActivationNow = resolveTrustedNowMs(
+    Date.now(),
+    netNow,
+    null,
+    getMonotonicUptimeMs(),
+  );
+  const db = getFirestore();
+
+  try {
+    const result = await runTransaction<VipActivateResult>(db, async (tx) => {
+      const keyRef = doc(db, 'vipKeys', keyId);
+      const userRef = doc(db, 'users', uid);
+      const [keySnap, userSnap] = await Promise.all([tx.get(keyRef), tx.get(userRef)]);
+      if (!keySnap.exists() || !userSnap.exists()) {
+        return { code: 'NOT_FOUND', expiresAt: null };
+      }
+
+      const user = asRecord(userSnap.data());
+      if (String(user.status ?? 'active') !== 'active') {
+        return { code: 'ACTIVATION_REFUSED', expiresAt: null };
+      }
+
+      const key = asRecord(keySnap.data());
+      const now = trustedActivationNow;
+      const status = String(key.status ?? 'UNUSED').toUpperCase();
+      const keyExpiry = maybeNum(key.expiresAt);
+      const durationDays = Math.max(1, Math.floor(num(key.durationDays, 30)));
+      const durationMs = maybeNum(key.durationMs) ?? durationDays * DAY_MS;
+
+      if (status === 'REVOKED') return { code: 'REVOKED', expiresAt: null };
+      if (status === 'EXPIRED' || (keyExpiry !== null && keyExpiry <= now)) {
+        return { code: 'EXPIRED', expiresAt: keyExpiry };
+      }
+      if (status === 'ACTIVE') {
+        if (key.uid === uid && key.installationId === installationId) {
+          return { code: 'ALREADY_OWNED', expiresAt: keyExpiry };
+        }
+        return { code: 'ALREADY_BOUND', expiresAt: null };
+      }
+
+      const expiresAt = now + durationMs;
+      tx.set(
+        keyRef,
+        {
+          status: 'ACTIVE',
+          uid,
+          installationId,
+          activatedAt: now,
+          expiresAt,
+          lastValidatedAt: now,
+        },
+        { merge: true },
+      );
+      tx.update(userRef, {
+        vipKeyId: keyId,
+        vipExpiresAt: expiresAt,
+      });
+      return { code: 'ACTIVATED', expiresAt };
+    });
+
+    if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
+      await saveCachedVip({
+        uid,
+        installationId,
+        vipKeyId: keyId,
+        expiresAt: result.expiresAt,
+        validatedAt: Date.now(),
+      });
+    }
+    return result;
+  } catch (e) {
+    if (isRulesRefusalError(e)) return { code: 'ACTIVATION_REFUSED', expiresAt: null };
+    if (isTransportFailureText(e)) throw new Error('Network unavailable while verifying VIP key.');
+    throw e;
+  }
+}
+
+export async function validateVipAccess(): Promise<VipAccessVerdict> {
+  if (!ensureFirebase()) return { active: false, status: 'none', expiresAt: null };
+  const uid = currentUserUid();
+  if (!uid) return { active: false, status: 'none', expiresAt: null };
+
+  const installationId = await getInstallationId();
+  const db = getFirestore();
+
+  try {
+    const [userSnap, netNow] = await Promise.all([
+      getDoc(doc(db, 'users', uid)),
+      fetchNetworkTimeMs(1200),
+    ]);
+    const nowMs = resolveTrustedNowMs(Date.now(), netNow, null, getMonotonicUptimeMs());
+    if (!userSnap.exists()) {
+      await clearCachedVipSession();
+      return { active: false, status: 'none', expiresAt: null };
+    }
+
+    const user = asRecord(userSnap.data());
+    if (String(user.status ?? 'active') !== 'active') {
+      await clearCachedVipSession();
+      return { active: false, status: 'revoked', expiresAt: null };
+    }
+
+    const vipKeyId = typeof user.vipKeyId === 'string' ? user.vipKeyId : null;
+    if (!vipKeyId) {
+      await clearCachedVipSession();
+      return { active: false, status: 'none', expiresAt: null };
+    }
+
+    const keySnap = await getDoc(doc(db, 'vipKeys', vipKeyId));
+    if (!keySnap.exists()) {
+      await clearCachedVipSession();
+      return { active: false, status: 'revoked', expiresAt: null };
+    }
+
+    const key = asRecord(keySnap.data());
+    const status = String(key.status ?? '').toUpperCase();
+    const keyExpiry = maybeNum(key.expiresAt);
+    const userExpiry = maybeNum(user.vipExpiresAt);
+    const effectiveExpiry =
+      keyExpiry !== null && userExpiry !== null
+        ? Math.min(keyExpiry, userExpiry)
+        : keyExpiry ?? userExpiry;
+
+    if (status === 'REVOKED' || key.uid !== uid) {
+      await clearCachedVipSession();
+      return { active: false, status: 'revoked', expiresAt: null };
+    }
+    if (status === 'EXPIRED' || (effectiveExpiry !== null && effectiveExpiry <= nowMs)) {
+      await clearCachedVipSession();
+      return { active: false, status: 'expired', expiresAt: effectiveExpiry };
+    }
+    if (status !== 'ACTIVE') {
+      await clearCachedVipSession();
+      return { active: false, status: 'none', expiresAt: null };
+    }
+
+    await saveCachedVip({
+      uid,
+      installationId,
+      vipKeyId,
+      expiresAt: effectiveExpiry,
+      validatedAt: nowMs,
+    });
+    return { active: true, status: 'active', expiresAt: effectiveExpiry };
+  } catch (e) {
+    if (!isTransportFailureText(e)) {
+      return { active: false, status: 'none', expiresAt: null };
+    }
+    const cached = await loadCachedVip(uid, installationId);
+    const nowSync = trustedNowSyncMs();
+    if (
+      cached &&
+      nowSync - cached.validatedAt <= VIP_OFFLINE_GRACE_MS &&
+      (cached.expiresAt === null || cached.expiresAt > nowSync)
+    ) {
+      return { active: true, status: 'offlineCached', expiresAt: cached.expiresAt };
+    }
+    return { active: false, status: 'none', expiresAt: null };
+  }
+}
+
+export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
+  if (!ensureFirebase()) {
+    return { enabled: false, playlistUrl: '', title: 'VIP Streams' };
+  }
+  const db = getFirestore();
+  const snap = await getDoc(doc(db, 'vipConfig', 'catalog'));
+  if (!snap.exists()) {
+    return { enabled: false, playlistUrl: '', title: 'VIP Streams' };
+  }
+  const data = asRecord(snap.data());
+  const url = typeof data.playlistUrl === 'string' ? data.playlistUrl.trim() : '';
+  return {
+    enabled: Boolean(data.enabled) && /^https:\/\//i.test(url),
+    playlistUrl: url,
+    title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'VIP Streams',
+  };
+}

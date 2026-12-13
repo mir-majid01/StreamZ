@@ -70,7 +70,7 @@ import {
   WatchNextOverlay,
 } from '@/src/components/player/UpNextOverlay';
 import { useControlsVisibility } from '@/src/components/player/useControlsVisibility';
-import { useTVRemote } from '@/src/components/player/useTVRemote';
+import { formatTime, useTVRemote } from '@/src/components/player/useTVRemote';
 import { isRtlLanguage } from '@/src/constants/languages';
 import {
   audioTracksNotice,
@@ -80,9 +80,14 @@ import {
   resolveActiveAudioIndex,
 } from '@/src/utils/audioTracks';
 import {
+  computeHorizontalDragTarget,
   DOUBLE_TAP_ACCUMULATE_WINDOW_MS,
   DOUBLE_TAP_SEEK_SECONDS,
+  formatSignedSeekOffset,
   HOLD_TO_2X_MIN_DURATION_MS,
+  HORIZONTAL_DRAG_MAX_Y,
+  HORIZONTAL_DRAG_MIN_X,
+  type HorizontalDragPreview,
   nextSeekFeedbackState,
   resolveDoubleTapZone,
   resolveEffectivePlaybackRate,
@@ -183,6 +188,8 @@ interface PlayerCoreProps {
   isLocalDownload?: boolean;
   /** Mobile: play a recommended title after the current video ends. */
   onPlayRecommendation?: (item: MediaItem) => void;
+  /** Private VIP mode: exclude playback from Continue Watching, Watch History, resume, and telemetry. */
+  privateVault?: boolean;
 }
 
 /** Android has no PiP concept below API 26; iOS/tvOS support it wherever the
@@ -247,6 +254,7 @@ export const PlayerCore = ({
   localSubtitles,
   isLocalDownload = false,
   onPlayRecommendation,
+  privateVault = false,
 }: PlayerCoreProps) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isFocused = useIsFocused();
@@ -303,6 +311,11 @@ export const PlayerCore = ({
   const seekFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  const [adjustingControl, setAdjustingControl] = useState(false);
+  const [dragSeekPreview, setDragSeekPreview] = useState<HorizontalDragPreview | null>(null);
+  const dragSeekStartRef = useRef(0);
+  const dragSeekTargetRef = useRef<number | null>(null);
+  const optimisticSeekRef = useRef<{ target: number; expiresAt: number } | null>(null);
   const effectivePlaybackRate = resolveEffectivePlaybackRate(
     playbackRate,
     holding2x,
@@ -860,7 +873,8 @@ export const PlayerCore = ({
     partyOpen ||
     chatOpen ||
     partyIntroOpen ||
-    partyLobbyOpen;
+    partyLobbyOpen ||
+    adjustingControl;
   const { visible, show, toggle } = useControlsVisibility(
     isPlaying,
     controlsHold,
@@ -1231,6 +1245,17 @@ export const PlayerCore = ({
         // Keep scrubber frozen at the resume target while reloading.
         return;
       }
+      const optimistic = optimisticSeekRef.current;
+      if (optimistic) {
+        if (
+          Math.abs(e.currentTime - optimistic.target) < 2 ||
+          Date.now() >= optimistic.expiresAt
+        ) {
+          optimisticSeekRef.current = null;
+        } else {
+          return;
+        }
+      }
       setCurrentTime(e.currentTime);
     },
     [finishSidecarResume],
@@ -1246,6 +1271,7 @@ export const PlayerCore = ({
   // Persist continue-watching, watch-history, and reopen-resume checkpoints. Reads ONLY from refs.
   const saveProgress = useCallback(
     (allowReopenCheckpoint = true) => {
+      if (privateVault) return;
       const pos = currentTimeRef.current;
       const dur = durationRef.current;
       noteWatchSession(pos, dur);
@@ -1267,7 +1293,7 @@ export const PlayerCore = ({
         }
       }
     },
-    [upsert, recordWatch, item, season, episode, subtitle, noteWatchSession],
+    [privateVault, upsert, recordWatch, item, season, episode, subtitle, noteWatchSession],
   );
 
   useEffect(() => {
@@ -1311,33 +1337,41 @@ export const PlayerCore = ({
     show();
   }, [show, partyRole, sendParty]);
 
+  const commitSeekSeconds = useCallback(
+    (rawSeconds: number) => {
+      if (partyRole === 'guest') return;
+      const dur = durationRef.current;
+      const clamped = dur > 0 ? Math.min(dur, Math.max(0, rawSeconds)) : Math.max(0, rawSeconds);
+      optimisticSeekRef.current = { target: clamped, expiresAt: Date.now() + 1800 };
+      currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
+      videoRef.current?.seek(clamped);
+      if (partyRole === 'host') {
+        sendParty({ type: 'seek', positionSeconds: clamped });
+      }
+    },
+    [partyRole, sendParty],
+  );
+
   const seekBy = useCallback(
     (seconds: number, opts?: { showControls?: boolean }) => {
       if (partyRole === 'guest') return;
-      const next = Math.max(0, currentTimeRef.current + seconds);
-      videoRef.current?.seek(next);
-      if (partyRole === 'host') {
-        sendParty({ type: 'seek', positionSeconds: next });
-      }
+      commitSeekSeconds(currentTimeRef.current + seconds);
       if (opts?.showControls !== false) {
         show();
       }
     },
-    [show, partyRole, sendParty],
+    [show, partyRole, commitSeekSeconds],
   );
 
   const seekToFraction = useCallback(
     (value: number) => {
       if (partyRole === 'guest') return;
       if (duration > 0) {
-        const next = value * duration;
-        videoRef.current?.seek(next);
-        if (partyRole === 'host') {
-          sendParty({ type: 'seek', positionSeconds: next });
-        }
+        commitSeekSeconds(value * duration);
       }
     },
-    [duration, partyRole, sendParty],
+    [duration, partyRole, commitSeekSeconds],
   );
 
   useEffect(() => {
@@ -1495,7 +1529,11 @@ export const PlayerCore = ({
 
   const [scrubPreview, setScrubPreview] = useState<number | null>(null);
   const displayTime =
-    scrubPreview != null ? scrubPreview * duration : currentTime;
+    scrubPreview != null
+      ? scrubPreview * duration
+      : dragSeekPreview != null
+        ? dragSeekPreview.targetSeconds
+        : currentTime;
 
   const canHold2x =
     !isTV &&
@@ -1506,6 +1544,16 @@ export const PlayerCore = ({
     !pipActive &&
     !overlayOpen &&
     partyRole !== 'guest';
+
+  const canHorizontalDrag =
+    !isTV &&
+    isFocused &&
+    status === 'ready' &&
+    !locked &&
+    !pipActive &&
+    !overlayOpen &&
+    partyRole !== 'guest' &&
+    duration > 0;
 
   // Ensure hold-to-2x can never remain latched if the screen pauses, locks,
   // enters PiP, or opens a modal drawer mid-press.
@@ -1563,7 +1611,49 @@ export const PlayerCore = ({
     ],
   );
 
+  useEffect(() => {
+    if (!canHorizontalDrag) {
+      dragSeekTargetRef.current = null;
+      setDragSeekPreview(null);
+    }
+  }, [canHorizontalDrag]);
+
   const surfaceGesture = useMemo(() => {
+    const horizontalDrag = Gesture.Pan()
+      .enabled(canHorizontalDrag)
+      .activeOffsetX([-HORIZONTAL_DRAG_MIN_X, HORIZONTAL_DRAG_MIN_X])
+      .failOffsetY([-HORIZONTAL_DRAG_MAX_Y, HORIZONTAL_DRAG_MAX_Y])
+      .runOnJS(true)
+      .onStart(() => {
+        dragSeekStartRef.current = currentTimeRef.current;
+        dragSeekTargetRef.current = currentTimeRef.current;
+        setHolding2x(false);
+        setDragSeekPreview({
+          startSeconds: currentTimeRef.current,
+          targetSeconds: currentTimeRef.current,
+          deltaSeconds: 0,
+        });
+      })
+      .onUpdate((e) => {
+        const preview = computeHorizontalDragTarget({
+          startSeconds: dragSeekStartRef.current,
+          deltaX: e.translationX,
+          containerWidth: windowWidth,
+          durationSeconds: durationRef.current,
+        });
+        dragSeekTargetRef.current = preview.targetSeconds;
+        setDragSeekPreview(preview);
+      })
+      .onEnd((_e, success) => {
+        if (success && dragSeekTargetRef.current != null) {
+          commitSeekSeconds(dragSeekTargetRef.current);
+        }
+      })
+      .onFinalize(() => {
+        dragSeekTargetRef.current = null;
+        setDragSeekPreview(null);
+      });
+
     const longPress = Gesture.LongPress()
       .minDuration(HOLD_TO_2X_MIN_DURATION_MS)
       .maxDistance(30)
@@ -1592,8 +1682,18 @@ export const PlayerCore = ({
         if (success) toggle();
       });
 
-    return Gesture.Exclusive(longPress, doubleTap, singleTap);
-  }, [canHold2x, handleSurfaceDoubleTap, toggle]);
+    return Gesture.Race(
+      horizontalDrag,
+      Gesture.Exclusive(longPress, doubleTap, singleTap),
+    );
+  }, [
+    canHorizontalDrag,
+    canHold2x,
+    commitSeekSeconds,
+    handleSurfaceDoubleTap,
+    toggle,
+    windowWidth,
+  ]);
 
   return (
     <Box className={`flex-1 bg-black ${isTV ? '' : 'overflow-hidden'}`}>
@@ -1751,14 +1851,16 @@ export const PlayerCore = ({
             onBack={onBack}
             onTogglePlay={togglePlay}
             onSeekBy={seekBy}
+            onScrubStart={() => setAdjustingControl(true)}
             onScrub={(v) => {
               setScrubPreview(v);
-              show();
             }}
             onScrubEnd={(v) => {
+              setAdjustingControl(false);
               seekToFraction(v);
               setScrubPreview(null);
             }}
+            onAdjustingChange={setAdjustingControl}
             onOpenEpisodes={isTVShow && onSelectEpisode ? openEpisodes : undefined}
             onOpenSettings={openSettings}
             settingsActive={settingsActive}
@@ -1860,6 +1962,65 @@ export const PlayerCore = ({
             </Text>
           </HStack>
         </Box>
+      )}
+
+      {!pipActive && dragSeekPreview && (
+        <Center style={StyleSheet.absoluteFill} pointerEvents="none">
+          <Box
+            style={{
+              minWidth: 176,
+              backgroundColor: 'rgba(10, 10, 12, 0.88)',
+              borderColor: 'rgba(255, 255, 255, 0.16)',
+              borderWidth: 1,
+              borderRadius: 16,
+              paddingHorizontal: 18,
+              paddingVertical: 12,
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <HStack space="sm" className="items-baseline">
+              <Text size="md" bold className="text-white">
+                {formatTime(dragSeekPreview.targetSeconds)}
+              </Text>
+              <Text
+                size="sm"
+                bold
+                style={{
+                  color:
+                    dragSeekPreview.deltaSeconds === 0
+                      ? '#9CA3AF'
+                      : dragSeekPreview.deltaSeconds > 0
+                        ? '#E50914'
+                        : '#E5E7EB',
+                }}
+              >
+                ({formatSignedSeekOffset(dragSeekPreview.deltaSeconds)})
+              </Text>
+            </HStack>
+            <Box
+              style={{
+                width: 140,
+                height: 3,
+                borderRadius: 999,
+                backgroundColor: 'rgba(255, 255, 255, 0.2)',
+                overflow: 'hidden',
+              }}
+            >
+              <Box
+                style={{
+                  height: '100%',
+                  width: `${
+                    duration > 0
+                      ? Math.min(100, Math.max(0, (dragSeekPreview.targetSeconds / duration) * 100))
+                      : 0
+                  }%`,
+                  backgroundColor: '#E50914',
+                }}
+              />
+            </Box>
+          </Box>
+        </Center>
       )}
 
       <PlayerSettingsDrawer

@@ -33,6 +33,7 @@
     "./android",
     "./ios",
     "./party-server",
-    "./functions"
+    "./functions",
+    "./cloudflare"
   ]
 }

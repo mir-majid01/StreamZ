@@ -73,7 +73,7 @@ export const LivePlayerScreen = ({
   route,
   navigation,
 }: RootStackScreenProps<'LivePlayer'>) => {
-  const { channel: initialChannel, stream: initialStream } = route.params;
+  const { channel: initialChannel, stream: initialStream, privateVault = false } = route.params;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const { decision, integrityTampered } = useSession();
   const gateAuthorized =
@@ -122,7 +122,7 @@ export const LivePlayerScreen = ({
   const { aspect } = useVideoAspect();
   useLiveWatchSession(
     channel,
-    gateAuthorized && firstFrameReceived && !paused && !error && !loading,
+    gateAuthorized && firstFrameReceived && !paused && !error && !loading && !privateVault,
   );
   const [channelsOpen, setChannelsOpen] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -837,7 +837,7 @@ export const LivePlayerScreen = ({
 
       <LivePlayerChannelDrawer
         visible={channelsOpen}
-        channels={channels}
+        channels={privateVault ? [] : channels}
         activeChannelId={channel.id}
         resolvingId={resolvingId}
         onSelect={handleSelectChannel}

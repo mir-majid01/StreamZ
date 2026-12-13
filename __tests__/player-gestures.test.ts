@@ -1,10 +1,14 @@
 import {
+  computeHorizontalDragTarget,
   DOUBLE_TAP_ACCUMULATE_WINDOW_MS,
   DOUBLE_TAP_SEEK_SECONDS,
+  formatSignedSeekOffset,
   HOLD_TO_2X_RATE,
+  HORIZONTAL_DRAG_SPAN_SECONDS,
   nextSeekFeedbackState,
   resolveDoubleTapZone,
   resolveEffectivePlaybackRate,
+  resolveHorizontalDragSpanSeconds,
 } from '@/src/utils/playerGestures';
 
 describe('playerGestures', () => {
@@ -41,5 +45,42 @@ describe('playerGestures', () => {
 
     const expired = nextSeekFeedbackState(flipped, 'backward', t0 + 400 + DOUBLE_TAP_ACCUMULATE_WINDOW_MS + 10);
     expect(expired).toMatchObject({ direction: 'backward', totalSeconds: DOUBLE_TAP_SEEK_SECONDS });
+  });
+
+  it('computes precise horizontal drag seek offsets clamped to video duration', () => {
+    expect(resolveHorizontalDragSpanSeconds(7200)).toBe(HORIZONTAL_DRAG_SPAN_SECONDS);
+    expect(resolveHorizontalDragSpanSeconds(60)).toBe(60);
+
+    // Dragging right 50% across screen on a 2-hour movie scrubs +75s cleanly.
+    expect(
+      computeHorizontalDragTarget({
+        startSeconds: 300,
+        deltaX: 400,
+        containerWidth: 800,
+        durationSeconds: 7200,
+      }),
+    ).toEqual({
+      startSeconds: 300,
+      targetSeconds: 375,
+      deltaSeconds: 75,
+    });
+
+    // Dragging left clamps cleanly at 0 without going negative.
+    expect(
+      computeHorizontalDragTarget({
+        startSeconds: 20,
+        deltaX: -400,
+        containerWidth: 800,
+        durationSeconds: 7200,
+      }),
+    ).toEqual({
+      startSeconds: 20,
+      targetSeconds: 0,
+      deltaSeconds: -20,
+    });
+
+    expect(formatSignedSeekOffset(42)).toBe('+42s');
+    expect(formatSignedSeekOffset(-75)).toBe('-1m 15s');
+    expect(formatSignedSeekOffset(0)).toBe('0s');
   });
 });

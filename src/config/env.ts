@@ -177,3 +177,13 @@ export const updateRepoConfigured = (): boolean =>
 /** Both conditions, so no call site has to remember that the flag alone is not enough. */
 export const updatesActive = (): boolean =>
   UPDATE_CONFIG.enabled && updateRepoConfigured();
+
+const notificationsWorkerUrl =
+  process.env.EXPO_PUBLIC_NOTIFICATIONS_WORKER_URL?.trim().replace(/\/+$/, '') ||
+  'https://streamz-notifications-worker.chatz-app.workers.dev';
+
+/** Cloudflare Worker base URL used to register FCM tokens for push announcements. */
+export const NOTIFICATIONS_CONFIG = {
+  workerUrl: notificationsWorkerUrl,
+  enabled: Boolean(notificationsWorkerUrl),
+} as const;

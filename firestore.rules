@@ -14,6 +14,31 @@ rules_version = '2';
 //   staff       — signed in carrying a `role` custom claim (admin | manager | support) set
 //                 by hand in the Firebase console. Custom claims are not writable from any
 //                 client, which is the only reason a phone can be trusted to mint keys.
+//
+// Assumed Data Model (VIP 18+ extension):
+//   users/{uid} (VIP binding fields added on update):
+//     - vipKeyId: string (optional, 64-char lowercase hex SHA-256 matching vipKeys/{keyId})
+//     - vipExpiresAt: int | null (optional, must match vipKeys/{vipKeyId}.expiresAt)
+//   vipKeys/{keyId}:
+//     - keyHash: string (required, immutable, == keyId == ^[0-9a-f]{64}$)
+//     - status: string (required, 'UNUSED' | 'ACTIVE' | 'EXPIRED' | 'REVOKED')
+//     - durationDays: int (required, immutable, 1..3650)
+//     - durationMs: int | null (optional, immutable when set, 60000..durationDays*86400000)
+//     - createdAt: int (required, immutable, epoch ms)
+//     - createdBy: string (required, immutable, 1..254 chars)
+//     - batchId: string | null (optional, immutable to subscribers, <= 128 chars)
+//     - batchLabel: string | null (optional, immutable to subscribers, <= 128 chars)
+//     - uid: string | null (set on activation, <= 128 chars)
+//     - installationId: string | null (set on activation, 8..128 chars on activation)
+//     - activatedAt: int | null (set on activation, within +-5m of request.time)
+//     - expiresAt: int | null (activatedAt + durationMs on activation; null allowed for admin lifetime)
+//     - lastValidatedAt: int | null (refreshable by owning (uid, installationId) within +-5m)
+//   vipConfig/{docId}:
+//     - enabled: bool (required)
+//     - playlistUrl: string | null (optional, '' or https?://..., <= 2048 chars)
+//     - title: string | null (optional, <= 200 chars)
+//     - updatedAt: int | timestamp | null (optional)
+//     - updatedBy: string | null (optional, <= 254 chars)
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -64,7 +89,9 @@ service cloud.firestore {
     // length through this instead of `data.durationMs` keeps them activatable after the
     // change instead of erroring the rule open on a missing field.
     function keyDurationMs(data) {
-      return 'durationMs' in data ? data.durationMs : data.durationDays * 86400000;
+      return 'durationMs' in data && data.durationMs != null
+        ? data.durationMs
+        : data.durationDays * 86400000;
     }
 
     // Documents minted before the rotation counter existed read as zero rather than
@@ -92,6 +119,124 @@ service cloud.firestore {
       return keyExists(id)
         && keyDocAfter(id).uid == request.auth.uid
         && keyDocAfter(id).status == 'ACTIVE';
+    }
+
+    // VIP key lookups mirror subscriptionKeys so a single transaction can activate
+    // vipKeys/{keyId} and bind vipKeyId/vipExpiresAt on users/{uid} atomically.
+    function vipKeyDocAfter(id) {
+      return getAfter(/databases/$(database)/documents/vipKeys/$(id)).data;
+    }
+
+    function vipKeyExistsAfter(id) {
+      return existsAfter(/databases/$(database)/documents/vipKeys/$(id));
+    }
+
+    // A caller with an existing user record must have status == 'active' (not suspended
+    // or disabled) to activate or refresh a VIP key.
+    function userNotSuspended() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        || (
+          'status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
+        );
+    }
+
+    function vipKeyIsActiveForUser(keyData, uid) {
+      return 'uid' in keyData
+        && keyData.uid == uid
+        && 'status' in keyData
+        && keyData.status == 'ACTIVE'
+        && 'expiresAt' in keyData
+        && (
+          keyData.expiresAt == null
+          || (keyData.expiresAt is int && keyData.expiresAt > request.time.toMillis())
+        );
+    }
+
+    function userIsActiveVipHolder(userData) {
+      return 'status' in userData
+        && userData.status == 'active'
+        && 'vipKeyId' in userData
+        && userData.vipKeyId is string
+        && userData.vipKeyId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && exists(/databases/$(database)/documents/vipKeys/$(userData.vipKeyId))
+        && vipKeyIsActiveForUser(
+             get(/databases/$(database)/documents/vipKeys/$(userData.vipKeyId)).data,
+             request.auth.uid
+           );
+    }
+
+    function isActiveVipHolder() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userIsActiveVipHolder(
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+           );
+    }
+
+    // Domain validator for vipKeys/{keyId} (applied on both create and update).
+    function isValidVipKey(data, keyId) {
+      return isHash(keyId)
+        && data.keys().hasOnly([
+          'keyHash', 'status', 'durationDays', 'durationMs', 'createdAt', 'createdBy',
+          'batchId', 'batchLabel', 'uid', 'installationId', 'activatedAt', 'expiresAt',
+          'lastValidatedAt'
+        ])
+        && data.keys().hasAll(['keyHash', 'status', 'durationDays', 'createdAt', 'createdBy'])
+        && data.keyHash == keyId
+        && data.status in ['UNUSED', 'ACTIVE', 'EXPIRED', 'REVOKED']
+        && data.durationDays is int
+        && data.durationDays >= 1
+        && data.durationDays <= 3650
+        && (!('durationMs' in data) || data.durationMs == null || (
+          data.durationMs is int
+          && data.durationMs >= 60000
+          && data.durationMs <= data.durationDays * 86400000
+          && data.durationMs > (data.durationDays - 1) * 86400000
+        ))
+        && data.createdAt is int
+        && data.createdAt >= 0
+        && data.createdBy is string
+        && data.createdBy.size() >= 1
+        && data.createdBy.size() <= 254
+        && (!('batchId' in data) || data.batchId == null || (
+          data.batchId is string && data.batchId.size() <= 128
+        ))
+        && (!('batchLabel' in data) || data.batchLabel == null || (
+          data.batchLabel is string && data.batchLabel.size() <= 128
+        ))
+        && (!('uid' in data) || data.uid == null || (
+          data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        ))
+        && (!('installationId' in data) || data.installationId == null || (
+          data.installationId is string
+          && data.installationId.size() >= 1
+          && data.installationId.size() <= 128
+        ))
+        && (!('activatedAt' in data) || data.activatedAt == null || data.activatedAt is int)
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is int)
+        && (!('lastValidatedAt' in data) || data.lastValidatedAt == null || data.lastValidatedAt is int);
+    }
+
+    // Domain validator for vipConfig/{docId} (applied on both create and update).
+    function isValidVipConfig(data) {
+      return data.keys().hasOnly(['enabled', 'playlistUrl', 'title', 'updatedAt', 'updatedBy'])
+        && 'enabled' in data
+        && data.enabled is bool
+        && (!('playlistUrl' in data) || data.playlistUrl == null || (
+          data.playlistUrl is string
+          && data.playlistUrl.size() <= 2048
+          && (data.playlistUrl == '' || data.playlistUrl.matches('^https?://.+$'))
+        ))
+        && (!('title' in data) || data.title == null || (
+          data.title is string && data.title.size() <= 200
+        ))
+        && (!('updatedAt' in data) || data.updatedAt == null || (
+          data.updatedAt is int || data.updatedAt is timestamp
+        ))
+        && (!('updatedBy' in data) || data.updatedBy == null || (
+          data.updatedBy is string && data.updatedBy.size() <= 254
+        ));
     }
 
     // ------------------------------------------------------------------ users/{uid}
@@ -166,6 +311,23 @@ service cloud.firestore {
         // Never more time than the key itself grants, so a stale user document cannot
         // outlive a key the admin has shortened.
         && request.resource.data.expiresAt <= keyDocAfter(request.resource.data.subscriptionId).expiresAt
+      ) || (
+        // Binding an activated VIP key onto an active account. Only the two VIP binding
+        // fields may change, and both must match the post-write state of that key.
+        isOwner(uid)
+        && 'status' in resource.data
+        && resource.data.status == 'active'
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['vipKeyId', 'vipExpiresAt'])
+        && request.resource.data.vipKeyId is string
+        && isHash(request.resource.data.vipKeyId)
+        && vipKeyExistsAfter(request.resource.data.vipKeyId)
+        && vipKeyDocAfter(request.resource.data.vipKeyId).uid == uid
+        && vipKeyDocAfter(request.resource.data.vipKeyId).status == 'ACTIVE'
+        && 'vipExpiresAt' in request.resource.data
+        && 'expiresAt' in vipKeyDocAfter(request.resource.data.vipKeyId)
+        && request.resource.data.vipExpiresAt
+             == vipKeyDocAfter(request.resource.data.vipKeyId).expiresAt
       ) || (
         isKeyStaff()
         && request.resource.data.diff(resource.data).affectedKeys()
@@ -265,6 +427,106 @@ service cloud.firestore {
         allow create: if isKeyStaff();
         allow update, delete: if false;
       }
+    }
+
+    // ------------------------------------------------------------------ vipKeys
+
+    match /vipKeys/{keyId} {
+      // Signed-in devices may fetch a single VIP key by hash during activation/validation;
+      // collection listing stays restricted to staff so the keyspace cannot be enumerated.
+      allow get: if signedIn();
+      allow list: if isStaff();
+
+      // Only admins may mint or delete VIP keys; every minted key starts UNUSED and hashed.
+      allow create: if isAdmin()
+        && isValidVipKey(request.resource.data, keyId)
+        && request.resource.data.status == 'UNUSED'
+        && request.resource.data.createdAt <= request.time.toMillis() + 300000
+        && (!('uid' in request.resource.data) || request.resource.data.uid == null)
+        && (!('installationId' in request.resource.data) || request.resource.data.installationId == null)
+        && (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null)
+        && (!('expiresAt' in request.resource.data) || request.resource.data.expiresAt == null);
+
+      allow delete: if isAdmin();
+
+      // Three disjoint write paths:
+      allow update: if (
+        // ... an admin management change (revoke, expire, extend, rebind, label).
+        isAdmin()
+        && isValidVipKey(request.resource.data, keyId)
+        && request.resource.data.keyHash == resource.data.keyHash
+        && request.resource.data.durationDays == resource.data.durationDays
+        && keyDurationMs(request.resource.data) == keyDurationMs(resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (!('createdBy' in resource.data) || request.resource.data.createdBy == resource.data.createdBy)
+      ) || (
+        // ... or a signed-in non-suspended user activating an UNUSED VIP key onto their
+        // own (uid, installationId).
+        signedIn()
+        && userNotSuspended()
+        && isValidVipKey(request.resource.data, keyId)
+        && resource.data.status == 'UNUSED'
+        && request.resource.data.status == 'ACTIVE'
+        && request.resource.data.uid == request.auth.uid
+        // Admin-owned fields remain immutable under a subscriber activation.
+        && request.resource.data.keyHash == resource.data.keyHash
+        && request.resource.data.durationDays == resource.data.durationDays
+        && keyDurationMs(request.resource.data) == keyDurationMs(resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.createdBy == resource.data.createdBy
+        && (!('batchLabel' in resource.data)
+          ? !('batchLabel' in request.resource.data)
+          : request.resource.data.batchLabel == resource.data.batchLabel)
+        && request.resource.data.installationId is string
+        && request.resource.data.installationId.size() >= 8
+        && request.resource.data.installationId.size() <= 128
+        && request.resource.data.activatedAt is int
+        && request.resource.data.activatedAt <= request.time.toMillis() + 300000
+        && request.resource.data.activatedAt >= request.time.toMillis() - 300000
+        && request.resource.data.expiresAt is int
+        && request.resource.data.expiresAt
+             == request.resource.data.activatedAt + keyDurationMs(resource.data)
+        && (
+          !('lastValidatedAt' in request.resource.data)
+          || request.resource.data.lastValidatedAt == null
+          || (
+            request.resource.data.lastValidatedAt is int
+            && request.resource.data.lastValidatedAt <= request.time.toMillis() + 300000
+            && request.resource.data.lastValidatedAt >= request.time.toMillis() - 300000
+          )
+        )
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'uid', 'installationId', 'activatedAt', 'expiresAt', 'lastValidatedAt'
+        ])
+      ) || (
+        // ... or an idempotent validation heartbeat by the owning (uid, installationId).
+        signedIn()
+        && userNotSuspended()
+        && isValidVipKey(request.resource.data, keyId)
+        && resource.data.status == 'ACTIVE'
+        && request.resource.data.status == 'ACTIVE'
+        && 'uid' in resource.data
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == resource.data.uid
+        && 'installationId' in resource.data
+        && resource.data.installationId is string
+        && resource.data.installationId.size() >= 1
+        && request.resource.data.installationId == resource.data.installationId
+        && request.resource.data.lastValidatedAt is int
+        && request.resource.data.lastValidatedAt <= request.time.toMillis() + 300000
+        && request.resource.data.lastValidatedAt >= request.time.toMillis() - 300000
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastValidatedAt'])
+      );
+    }
+
+    // ------------------------------------------------------------------ vipConfig
+
+    match /vipConfig/{docId} {
+      // Hidden 18+ VIP catalog configuration: readable by staff or an active, non-expired
+      // VIP key holder whose user account is active and points at that ACTIVE key.
+      allow read: if isStaff() || isActiveVipHolder();
+      allow create, update: if isAdmin() && isValidVipConfig(request.resource.data);
+      allow delete: if isAdmin();
     }
 
     // ------------------------------------------------------------------ devices

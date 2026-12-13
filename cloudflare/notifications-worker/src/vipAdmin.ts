@@ -1,0 +1,227 @@
+import {
+  getFirestoreDoc,
+  patchFirestoreDoc,
+  runFirestoreQuery,
+} from './firestoreRest.js';
+import { getGoogleAccessToken } from './googleAuth.js';
+import type { Env } from './types.js';
+
+const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const DAY_MS = 86_400_000;
+const encoder = new TextEncoder();
+
+export interface VipKeySummary {
+  keyId: string;
+  status: string;
+  durationDays: number;
+  createdAt: number | null;
+  createdBy: string | null;
+  batchLabel: string | null;
+  uid: string | null;
+  activatedAt: number | null;
+  expiresAt: number | null;
+}
+
+export interface VipCatalogConfig {
+  enabled: boolean;
+  playlistUrl: string;
+  title: string;
+  updatedAt: number | null;
+  updatedBy: string | null;
+}
+
+export function generateCanonicalVipBody(): string {
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  let body = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    // Reject >= 248 so 248 % 31 === 0 gives zero modulo bias on the 31-char alphabet.
+    let v = bytes[i];
+    if (v >= 248) {
+      const retry = new Uint8Array(1);
+      do {
+        crypto.getRandomValues(retry);
+        v = retry[0];
+      } while (v >= 248);
+    }
+    if (i > 0 && i % 5 === 0) body += '-';
+    body += KEY_ALPHABET[v % KEY_ALPHABET.length];
+  }
+  return body;
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(input));
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function generateVipKeys(
+  env: Env,
+  params: { count?: number; durationDays?: number; batchLabel?: string; actor?: string | null },
+  fetchFn: typeof fetch = fetch,
+): Promise<{ keys: string[]; durationDays: number; batchLabel: string | null }> {
+  const count = Math.min(50, Math.max(1, Math.floor(Number(params.count ?? 5) || 5)));
+  const durationDays = Math.min(
+    3650,
+    Math.max(1, Math.floor(Number(params.durationDays ?? 30) || 30)),
+  );
+  const durationMs = durationDays * DAY_MS;
+  const batchLabel =
+    typeof params.batchLabel === 'string' && params.batchLabel.trim()
+      ? params.batchLabel.trim().slice(0, 60)
+      : null;
+  const actor = params.actor?.trim() || 'worker-admin';
+  const now = Date.now();
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+
+  const keys: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const body = generateCanonicalVipBody();
+    const keyHash = await sha256Hex(body);
+    await patchFirestoreDoc(
+      env.FIREBASE_PROJECT_ID,
+      accessToken,
+      `vipKeys/${keyHash}`,
+      {
+        keyHash,
+        status: 'UNUSED',
+        durationDays,
+        durationMs,
+        createdAt: now,
+        createdBy: actor,
+        batchLabel,
+        activatedAt: null,
+        expiresAt: null,
+        uid: null,
+        installationId: null,
+        lastValidatedAt: null,
+      },
+      fetchFn,
+    );
+    keys.push(`VIP-${body}`);
+  }
+
+  return { keys, durationDays, batchLabel };
+}
+
+export async function listVipKeys(
+  env: Env,
+  limit = 40,
+  fetchFn: typeof fetch = fetch,
+): Promise<VipKeySummary[]> {
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+  const rows = await runFirestoreQuery(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    {
+      from: [{ collectionId: 'vipKeys' }],
+      orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+      limit: Math.min(100, Math.max(1, limit)),
+    },
+    fetchFn,
+  );
+
+  return rows.map((row) => ({
+    keyId: row.id,
+    status: String(row.data.status ?? 'UNUSED'),
+    durationDays: Number(row.data.durationDays ?? 30),
+    createdAt: typeof row.data.createdAt === 'number' ? row.data.createdAt : null,
+    createdBy: typeof row.data.createdBy === 'string' ? row.data.createdBy : null,
+    batchLabel: typeof row.data.batchLabel === 'string' ? row.data.batchLabel : null,
+    uid: typeof row.data.uid === 'string' ? row.data.uid : null,
+    activatedAt: typeof row.data.activatedAt === 'number' ? row.data.activatedAt : null,
+    expiresAt: typeof row.data.expiresAt === 'number' ? row.data.expiresAt : null,
+  }));
+}
+
+export async function revokeVipKey(
+  env: Env,
+  keyId: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ revoked: boolean; uid: string | null }> {
+  const cleanId = keyId.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanId)) {
+    throw new Error('keyId must be a 64-char SHA-256 key document id');
+  }
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+  const existing = await getFirestoreDoc(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    `vipKeys/${cleanId}`,
+    fetchFn,
+  );
+  if (!existing) return { revoked: false, uid: null };
+
+  const uid = typeof existing.uid === 'string' ? existing.uid : null;
+  await patchFirestoreDoc(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    `vipKeys/${cleanId}`,
+    { status: 'REVOKED', expiresAt: null },
+    fetchFn,
+  );
+  if (uid) {
+    await patchFirestoreDoc(
+      env.FIREBASE_PROJECT_ID,
+      accessToken,
+      `users/${uid}`,
+      { vipKeyId: null, vipExpiresAt: null },
+      fetchFn,
+    );
+  }
+  return { revoked: true, uid };
+}
+
+export async function getVipCatalogConfig(
+  env: Env,
+  fetchFn: typeof fetch = fetch,
+): Promise<VipCatalogConfig> {
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+  const doc = await getFirestoreDoc(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    'vipConfig/catalog',
+    fetchFn,
+  );
+  return {
+    enabled: Boolean(doc?.enabled),
+    playlistUrl: typeof doc?.playlistUrl === 'string' ? doc.playlistUrl : '',
+    title: typeof doc?.title === 'string' && doc.title.trim() ? doc.title.trim() : 'VIP Streams',
+    updatedAt: typeof doc?.updatedAt === 'number' ? doc.updatedAt : null,
+    updatedBy: typeof doc?.updatedBy === 'string' ? doc.updatedBy : null,
+  };
+}
+
+export async function updateVipCatalogConfig(
+  env: Env,
+  params: { enabled?: boolean; playlistUrl?: string; title?: string; actor?: string | null },
+  fetchFn: typeof fetch = fetch,
+): Promise<VipCatalogConfig> {
+  const url = typeof params.playlistUrl === 'string' ? params.playlistUrl.trim() : '';
+  if (url && !/^https:\/\//i.test(url)) {
+    throw new Error('playlistUrl must start with https://');
+  }
+  const title =
+    typeof params.title === 'string' && params.title.trim()
+      ? params.title.trim().slice(0, 60)
+      : 'VIP Streams';
+  const enabled = Boolean(params.enabled);
+  const updatedAt = Date.now();
+  const updatedBy = params.actor?.trim() || 'worker-admin';
+
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+  await patchFirestoreDoc(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    'vipConfig/catalog',
+    { enabled, playlistUrl: url, title, updatedAt, updatedBy },
+    fetchFn,
+  );
+
+  return { enabled, playlistUrl: url, title, updatedAt, updatedBy };
+}

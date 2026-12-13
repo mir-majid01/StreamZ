@@ -8,6 +8,9 @@ export const HOLD_TO_2X_RATE = 2;
 export const HOLD_TO_2X_MIN_DURATION_MS = 260;
 export const DOUBLE_TAP_SEEK_SECONDS = 10;
 export const DOUBLE_TAP_ACCUMULATE_WINDOW_MS = 850;
+export const HORIZONTAL_DRAG_MIN_X = 14;
+export const HORIZONTAL_DRAG_MAX_Y = 22;
+export const HORIZONTAL_DRAG_SPAN_SECONDS = 150;
 
 export type DoubleTapZone = 'backward' | 'forward' | 'toggle';
 
@@ -68,4 +71,61 @@ export const nextSeekFeedbackState = (
     nonce: (prev?.nonce ?? 0) + 1,
     timestampMs: nowMs,
   };
+};
+
+export interface HorizontalDragPreview {
+  startSeconds: number;
+  targetSeconds: number;
+  deltaSeconds: number;
+}
+
+/**
+ * Full-width drag span capped at `HORIZONTAL_DRAG_SPAN_SECONDS` (or `durationSeconds`
+ * for shorter clips) so long movies scrub with single-second precision instead of
+ * flying several minutes per centimeter.
+ */
+export const resolveHorizontalDragSpanSeconds = (durationSeconds: number): number => {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
+  return Math.min(durationSeconds, HORIZONTAL_DRAG_SPAN_SECONDS);
+};
+
+export const computeHorizontalDragTarget = (params: {
+  startSeconds: number;
+  deltaX: number;
+  containerWidth: number;
+  durationSeconds: number;
+}): HorizontalDragPreview => {
+  const { startSeconds, deltaX, containerWidth, durationSeconds } = params;
+  if (
+    !Number.isFinite(startSeconds) ||
+    !Number.isFinite(deltaX) ||
+    !Number.isFinite(containerWidth) ||
+    containerWidth <= 0 ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0
+  ) {
+    const safe = Number.isFinite(startSeconds) ? Math.max(0, startSeconds) : 0;
+    return { startSeconds: safe, targetSeconds: safe, deltaSeconds: 0 };
+  }
+
+  const clampedStart = Math.min(durationSeconds, Math.max(0, startSeconds));
+  const span = resolveHorizontalDragSpanSeconds(durationSeconds);
+  const rawDelta = (deltaX / containerWidth) * span;
+  const targetSeconds = Math.min(durationSeconds, Math.max(0, clampedStart + rawDelta));
+  return {
+    startSeconds: clampedStart,
+    targetSeconds,
+    deltaSeconds: Math.round(targetSeconds - clampedStart),
+  };
+};
+
+export const formatSignedSeekOffset = (deltaSeconds: number): string => {
+  const rounded = Math.round(deltaSeconds);
+  if (rounded === 0) return '0s';
+  const sign = rounded > 0 ? '+' : '-';
+  const abs = Math.abs(rounded);
+  if (abs < 60) return `${sign}${abs}s`;
+  const mins = Math.floor(abs / 60);
+  const secs = abs % 60;
+  return secs > 0 ? `${sign}${mins}m ${secs}s` : `${sign}${mins}m`;
 };

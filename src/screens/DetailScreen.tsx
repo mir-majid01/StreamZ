@@ -119,6 +119,7 @@ export const DetailScreen = ({
   navigation,
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
+  const privateVault = route.params.privateVault === true;
   const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -293,6 +294,7 @@ export const DetailScreen = ({
         opts?.season != null && opts?.episode != null
           ? `S${opts.season} E${opts.episode}`
           : undefined,
+      privateVault,
     });
   };
 
@@ -1104,12 +1106,14 @@ export const DetailScreen = ({
         episodes={episodes}
         loadingEpisodes={loadingEpisodes}
         firstEpisode={firstEpisode}
-        onDownloadEpisode={onDownloadEpisode}
+        onDownloadEpisode={privateVault ? () => undefined : onDownloadEpisode}
         episodeDownloadStatus={episodeDownloadStatus}
         similarItems={similarItems}
         similarLoadingMore={similarLoadingMore}
         onLoadMoreSimilar={loadMoreSimilar}
-        onPressSimilar={(picked) => navigation.push('Detail', { item: picked })}
+        onPressSimilar={(picked) =>
+          navigation.push('Detail', { item: picked, privateVault })
+        }
       />
       <DownloadQualitySheet
         visible={downloadTarget != null}
@@ -1294,7 +1298,7 @@ export const DetailScreen = ({
             </Button>
           )}
 
-          {movie && !coming.comingSoon && (
+          {!privateVault && movie && !coming.comingSoon && (
             <MovieDownloadButton
               status={movieJob?.status}
               progress={moviePct}
@@ -1340,23 +1344,25 @@ export const DetailScreen = ({
             </Text>
           )}
 
-          <HStack className="mt-2 justify-around">
-            <ActionIcon
-              icon={isInList(item) ? Check : Plus}
-              label="My List"
-              onPress={() => toggle(item)}
-            />
-            <ActionIcon icon={Share2} label="Share" onPress={onShare} />
-            {partyEnabled && !coming.comingSoon && (
+          {!privateVault && (
+            <HStack className="mt-2 justify-around">
               <ActionIcon
-                icon={Users}
-                label="Watch party"
-                onPress={() =>
-                  partyRoom ? setPartyOpen(true) : setPartyIntroOpen(true)
-                }
+                icon={isInList(item) ? Check : Plus}
+                label="My List"
+                onPress={() => toggle(item)}
               />
-            )}
-          </HStack>
+              <ActionIcon icon={Share2} label="Share" onPress={onShare} />
+              {partyEnabled && !coming.comingSoon && (
+                <ActionIcon
+                  icon={Users}
+                  label="Watch party"
+                  onPress={() =>
+                    partyRoom ? setPartyOpen(true) : setPartyIntroOpen(true)
+                  }
+                />
+              )}
+            </HStack>
+          )}
         </VStack>
 
         {/* Tabs */}
@@ -1425,7 +1431,7 @@ export const DetailScreen = ({
                     item={i}
                     width={similarCardWidth}
                     onPress={(picked) =>
-                      navigation.push('Detail', { item: picked })
+                      navigation.push('Detail', { item: picked, privateVault })
                     }
                   />
                 ))}

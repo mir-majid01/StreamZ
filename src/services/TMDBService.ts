@@ -357,6 +357,47 @@ class TMDBServiceImpl {
     };
   }
 
+  // ── Adult Vault (isolated; never exposed outside VIP Vault) ──────────
+  async discoverAdultMovies(page = 1): Promise<TMDBResponse<Movie>> {
+    const data = await this.request<TMDBResponse<Movie>>('/discover/movie', {
+      include_adult: true,
+      sort_by: 'popularity.desc',
+      'vote_count.gte': 10,
+      page,
+    });
+    return {
+      ...data,
+      results: data.results.map((item) => ({ ...item, media_type: 'movie' as const })),
+    };
+  }
+
+  async discoverAdultTV(page = 1): Promise<TMDBResponse<TVShow>> {
+    const data = await this.request<TMDBResponse<TVShow>>('/discover/tv', {
+      include_adult: true,
+      sort_by: 'popularity.desc',
+      'vote_count.gte': 10,
+      page,
+    });
+    return {
+      ...data,
+      results: data.results.map((item) => ({ ...item, media_type: 'tv' as const })),
+    };
+  }
+
+  async searchAdultMulti(query: string, page = 1): Promise<TMDBResponse<MediaItem>> {
+    const data = await this.request<TMDBResponse<MediaItem>>('/search/multi', {
+      query,
+      page,
+      include_adult: true,
+    });
+    return {
+      ...data,
+      results: data.results.filter(
+        (item) => item.media_type === 'movie' || item.media_type === 'tv',
+      ),
+    };
+  }
+
   // ── Details ──────────────────────────────────────────────────────────
   getMovieDetails(id: number) {
     return this.request<MovieDetails>(`/movie/${id}`);

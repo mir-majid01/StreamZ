@@ -19,7 +19,8 @@ export type RootStackParamList = {
   Main: undefined;
   Search: undefined;
   Downloads: undefined;
-  Detail: { item: MediaItem };
+  Detail: { item: MediaItem; privateVault?: boolean };
+  AdultVault: undefined;
   ViewMore: { title: string; query: CategoryQuery };
   AudioSettings: undefined;
   SubtitleSettings: undefined;
@@ -37,12 +38,15 @@ export type RootStackParamList = {
   LivePlayer: {
     channel: LiveChannel;
     stream?: LiveStream;
+    privateVault?: boolean;
   };
   Player: {
     item: MediaItem;
     title: string;
     /** Optional fallback source used if server scraping fails. */
     videoUrl?: string;
+    customHeaders?: Record<string, string>;
+    directPlayback?: boolean;
     subtitle?: string;
     season?: number;
     episode?: number;
@@ -50,6 +54,8 @@ export type RootStackParamList = {
     /** When set, PlayerScreen plays a downloaded local source and skips the
      * WebViewScraper entirely (see DownloadService.getLocalSource). */
     localSourceId?: string;
+    /** When true, playback stays isolated from Watch History, Continue Watching, and resume. */
+    privateVault?: boolean;
   };
 };
 
