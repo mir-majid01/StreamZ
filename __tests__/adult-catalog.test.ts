@@ -7,8 +7,10 @@ import {
   epornerHexHashToBase36,
   extractEpornerHashFromHtml,
   fetchAdultVideos,
+  interleaveAdultFeeds,
   parseVipPlaylistPayload,
   resolveAdultVideoStreams,
+  type AdultVideoItem,
 } from '@/src/services/AdultCatalogService';
 
 describe('AdultCatalogService', () => {
@@ -98,6 +100,26 @@ describe('AdultCatalogService', () => {
     expect(resolved.hlsUrl).toBe('https://cdn.example.com/master.m3u8');
     expect(resolved.bestPlaybackUrl).toBe('https://cdn.example.com/master.m3u8');
     expect(resolved.mp4Qualities.map((q) => q.label)).toEqual(['1080p', '480p', '360p']);
+  });
+
+  it('interleaves diverse feeds in round-robin order without duplicates', () => {
+    const mk = (id: string): AdultVideoItem => ({
+      id,
+      title: id,
+      thumbUrl: 'https://cdn.example.com/t.jpg',
+      durationSec: 60,
+      durationLabel: '1:00',
+      views: 10,
+      rating: '4.5',
+      tags: [],
+      embedUrl: 'https://www.eporner.com/embed/1/',
+    });
+    const mixed = interleaveAdultFeeds([
+      [mk('a1'), mk('a2')],
+      [mk('b1'), mk('a1')],
+      [mk('c1')],
+    ]);
+    expect(mixed.map((x) => x.id)).toEqual(['a1', 'b1', 'c1', 'a2']);
   });
 
   it('parses custom JSON VIP playlists', () => {

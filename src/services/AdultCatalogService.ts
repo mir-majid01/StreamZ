@@ -139,12 +139,12 @@ export interface AdultCategory {
 }
 
 export const ADULT_CATEGORIES: AdultCategory[] = [
-  { id: 'trending', label: 'Trending', query: 'popular' },
-  { id: 'indian', label: 'Indian / Desi', query: 'indian desi' },
+  { id: 'mixed', label: 'Mixed Feed', query: '__mixed__' },
+  { id: 'american', label: 'American', query: 'american' },
+  { id: 'european', label: 'European', query: 'european' },
   { id: 'milf', label: 'MILF', query: 'milf' },
   { id: 'amateur', label: 'Amateur', query: 'amateur' },
   { id: 'teen18', label: 'Teen 18+', query: 'teen' },
-  { id: 'asian', label: 'Asian', query: 'asian' },
   { id: 'latina', label: 'Latina', query: 'latina' },
   { id: 'ebony', label: 'Ebony', query: 'ebony' },
   { id: 'lesbian', label: 'Lesbian', query: 'lesbian' },
@@ -157,21 +157,22 @@ export const ADULT_CATEGORIES: AdultCategory[] = [
   { id: 'big-ass', label: 'Big Ass', query: 'big ass' },
   { id: 'homemade', label: 'Homemade', query: 'homemade' },
   { id: 'romantic', label: 'Romantic', query: 'romantic' },
-  { id: 'hentai', label: 'Hentai / 3D', query: 'hentai' },
   { id: 'bdsm', label: 'BDSM', query: 'bdsm' },
   { id: 'interracial', label: 'Interracial', query: 'interracial' },
   { id: 'cosplay', label: 'Cosplay', query: 'cosplay' },
   { id: 'solo', label: 'Solo', query: 'solo' },
-  { id: 'japanese', label: 'Japanese', query: 'japanese' },
+  { id: 'asian', label: 'Asian', query: 'asian' },
+  { id: 'indian', label: 'Indian / Desi', query: 'indian desi' },
+  { id: 'hentai', label: 'Hentai / 3D', query: 'hentai' },
 ];
 
-export type AdultSortOrder = 'top-weekly' | 'most-popular' | 'top-rated' | 'latest';
+export type AdultSortOrder = 'latest' | 'top-weekly' | 'most-popular' | 'top-rated';
 
 export const ADULT_SORT_OPTIONS: { id: AdultSortOrder; label: string }[] = [
+  { id: 'latest', label: 'Newest' },
   { id: 'top-weekly', label: 'Top Weekly' },
   { id: 'most-popular', label: 'Most Popular' },
   { id: 'top-rated', label: 'Top Rated' },
-  { id: 'latest', label: 'Newest' },
 ];
 
 export interface AdultVideoItem {
@@ -233,19 +234,15 @@ const parseHeightFromLabel = (label: string): number => {
   return m ? Number(m[1]) : 0;
 };
 
-export async function fetchAdultVideos(options: {
-  query?: string;
-  categoryQuery?: string;
-  order?: AdultSortOrder;
-  page?: number;
-}): Promise<AdultVideoSearchResult> {
-  const q = (options.query?.trim() || options.categoryQuery?.trim() || 'popular').slice(0, 80);
-  const page = Math.max(1, Math.floor(options.page ?? 1));
-  const order = options.order ?? 'top-weekly';
-
+async function fetchEpornerSearchPage(
+  query: string,
+  order: AdultSortOrder,
+  page: number,
+  perPage: number,
+): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
-    query: q,
-    per_page: '30',
+    query,
+    per_page: String(perPage),
     page: String(page),
     thumbsize: 'big',
     order,
@@ -265,7 +262,7 @@ export async function fetchAdultVideos(options: {
       },
     });
     if (!res.ok) {
-      throw new Error(`Adult catalog responded HTTP ${res.status}`);
+      throw new Error(`Catalog responded HTTP ${res.status}`);
     }
     const data = (await res.json()) as {
       videos?: Array<{
@@ -317,6 +314,55 @@ export async function fetchAdultVideos(options: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const MIXED_FEED_STREAMS = ['all', 'american', 'european', 'latina', 'milf'] as const;
+
+export function interleaveAdultFeeds(lists: AdultVideoItem[][]): AdultVideoItem[] {
+  const seen = new Set<string>();
+  const out: AdultVideoItem[] = [];
+  const maxLen = Math.max(0, ...lists.map((l) => l.length));
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const list of lists) {
+      const item = list[i];
+      if (!item || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export async function fetchAdultVideos(options: {
+  query?: string;
+  categoryQuery?: string;
+  order?: AdultSortOrder;
+  page?: number;
+}): Promise<AdultVideoSearchResult> {
+  const rawQuery = options.query?.trim();
+  const catQuery = options.categoryQuery?.trim();
+  const page = Math.max(1, Math.floor(options.page ?? 1));
+  const order = options.order ?? 'latest';
+
+  if (!rawQuery && (!catQuery || catQuery === '__mixed__')) {
+    const settled = await Promise.allSettled(
+      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 10)),
+    );
+    const successful = settled
+      .filter((r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled')
+      .map((r) => r.value);
+    if (successful.length === 0) {
+      throw new Error('Unable to load feed.');
+    }
+    return {
+      items: interleaveAdultFeeds(successful.map((s) => s.items)),
+      page,
+      totalPages: Math.max(...successful.map((s) => s.totalPages)),
+    };
+  }
+
+  const q = (rawQuery || catQuery || 'all').slice(0, 80);
+  return fetchEpornerSearchPage(q, order, page, 30);
 }
 
 export async function resolveAdultVideoStreams(videoId: string): Promise<ResolvedAdultStreams> {

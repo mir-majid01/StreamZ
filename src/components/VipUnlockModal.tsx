@@ -7,7 +7,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { Check, Lock, ShieldAlert, X } from 'lucide-react-native';
+import { Lock, Shield, X } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
@@ -48,7 +48,6 @@ export const VipUnlockModal = ({
   onUnlocked,
 }: VipUnlockModalProps) => {
   const [keyInput, setKeyInput] = useState('');
-  const [confirmed18Plus, setConfirmed18Plus] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialMessage ?? null);
 
@@ -62,10 +61,6 @@ export const VipUnlockModal = ({
 
   const handleActivate = async () => {
     if (submitting) return;
-    if (!confirmed18Plus) {
-      setError('Confirm that you are 18+ years old to continue.');
-      return;
-    }
     if (!validFormat) {
       setError('Enter a full 20-character VIP key (VIP-XXXXX-XXXXX-XXXXX-XXXXX).');
       return;
@@ -76,7 +71,6 @@ export const VipUnlockModal = ({
       const res = await activateVipKey(keyInput);
       if (res.code === 'ACTIVATED' || res.code === 'ALREADY_OWNED') {
         setKeyInput('');
-        setConfirmed18Plus(false);
         onUnlocked();
         return;
       }
@@ -104,10 +98,10 @@ export const VipUnlockModal = ({
               </View>
               <VStack>
                 <Text size="md" bold className="text-white">
-                  18+ VIP Vault
+                  Private VIP Access
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF' }}>
-                  Separate VIP key required
+                  Enter your VIP key to continue
                 </Text>
               </VStack>
             </HStack>
@@ -118,10 +112,10 @@ export const VipUnlockModal = ({
 
           <Box style={styles.noticeBox}>
             <HStack space="sm" className="items-start">
-              <ShieldAlert size={16} color="#E50914" style={{ marginTop: 2 }} />
+              <Shield size={16} color="#E50914" style={{ marginTop: 2 }} />
               <Text size="xs" style={{ color: '#D1D5DB', flex: 1, lineHeight: 18 }}>
-                This private section contains 18+ mature content and stays hidden from
-                Home, Search, Watch History, and Continue Watching.
+                This private space is completely isolated. Activity here is never saved to
+                Home, Search, Watch History, or Continue Watching.
               </Text>
             </HStack>
           </Box>
@@ -145,21 +139,6 @@ export const VipUnlockModal = ({
             />
           </VStack>
 
-          <Pressable
-            onPress={() => {
-              setConfirmed18Plus((v) => !v);
-              setError(null);
-            }}
-            style={styles.checkRow}
-          >
-            <View style={[styles.checkbox, confirmed18Plus && styles.checkboxActive]}>
-              {confirmed18Plus ? <Check size={13} color="#FFFFFF" strokeWidth={3} /> : null}
-            </View>
-            <Text size="xs" style={{ color: '#E5E7EB', flex: 1 }}>
-              I confirm I am at least 18 years old and want to unlock this private section.
-            </Text>
-          </Pressable>
-
           {error ? (
             <Text size="xs" style={{ color: '#F87171' }}>
               {error}
@@ -171,14 +150,14 @@ export const VipUnlockModal = ({
             disabled={submitting}
             style={[
               styles.submitBtn,
-              (!confirmed18Plus || !validFormat || submitting) && styles.submitDisabled,
+              (!validFormat || submitting) && styles.submitDisabled,
             ]}
           >
             {submitting ? (
               <ActivityIndicator color="#FFFFFF" size="small" />
             ) : (
               <Text size="sm" bold className="text-white">
-                Unlock VIP Vault
+                Unlock VIP
               </Text>
             )}
           </Pressable>

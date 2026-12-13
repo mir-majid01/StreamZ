@@ -6,6 +6,7 @@ import {
   Image,
   Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Switch,
@@ -13,15 +14,18 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ArrowLeft,
   Check,
   Download,
+  Grid,
   Lock,
   Play,
   Radio,
   Search,
+  ShieldCheck,
   Star,
   Trash2,
   X,
@@ -76,7 +80,16 @@ export const AdultVaultScreen = ({
   navigation,
 }: RootStackScreenProps<'AdultVault'>) => {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const isFocused = useIsFocused();
+  const { width, height } = useWindowDimensions();
+
+  // Always base grid geometry on portrait width so returning from a landscape
+  // video never causes cards/thumbnails to flash or zoom in.
+  const layoutWidth = Math.min(width, height);
+  const cols = layoutWidth >= 900 ? 4 : layoutWidth >= 600 ? 3 : 2;
+  const gridGap = 12;
+  const cardWidth = Math.floor((layoutWidth - 32 - gridGap * (cols - 1)) / cols);
+  const thumbHeight = Math.round((cardWidth * 10) / 16);
 
   const [verifying, setVerifying] = useState(true);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
@@ -85,12 +98,13 @@ export const AdultVaultScreen = ({
   const [tab, setTab] = useState<VaultTab>('videos');
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState(ADULT_CATEGORIES[0]);
-  const [sortOrder, setSortOrder] = useState<AdultSortOrder>('top-weekly');
+  const [sortOrder, setSortOrder] = useState<AdultSortOrder>('latest');
 
   const [videos, setVideos] = useState<AdultVideoItem[]>([]);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loadingVideos, setLoadingVideos] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -100,19 +114,25 @@ export const AdultVaultScreen = ({
   const [streamsConfigured, setStreamsConfigured] = useState(false);
 
   const [downloads, setDownloads] = useState<VipDownloadEntry[]>([]);
+  const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
+  const [termsOpen, setTermsOpen] = useState(false);
   const [qualityPicker, setQualityPicker] = useState<{
     video: AdultVideoItem;
     qualities: AdultStreamQuality[];
     headers: Record<string, string>;
   } | null>(null);
 
-  const cols = width >= 900 ? 4 : width >= 600 ? 3 : 2;
-  const gridGap = 10;
-  const cardWidth = Math.floor((width - 32 - gridGap * (cols - 1)) / cols);
-
   const loadVideosPage = useCallback(
-    async (targetPage: number, append: boolean, searchText: string, catQuery: string, order: AdultSortOrder) => {
-      if (append) setLoadingMore(true);
+    async (
+      targetPage: number,
+      append: boolean,
+      searchText: string,
+      catQuery: string,
+      order: AdultSortOrder,
+      isRefresh = false,
+    ) => {
+      if (isRefresh) setRefreshing(true);
+      else if (append) setLoadingMore(true);
       else setLoadingVideos(true);
       setError(null);
       try {
@@ -131,9 +151,10 @@ export const AdultVaultScreen = ({
         });
       } catch (e) {
         if (!append) setVideos([]);
-        setError(e instanceof Error ? e.message : 'Unable to load 18+ catalog.');
+        setError(e instanceof Error ? e.message : 'Unable to load catalog.');
       } finally {
         setLoadingVideos(false);
+        setRefreshing(false);
         setLoadingMore(false);
       }
     },
@@ -221,7 +242,7 @@ export const AdultVaultScreen = ({
     try {
       const resolved = await resolveAdultVideoStreams(video.id);
       if (resolved.mp4Qualities.length === 0) {
-        Alert.alert('Download unavailable', 'No downloadable MP4 source was found for this video.');
+        Alert.alert('Download unavailable', 'No downloadable MP4 source was found for this item.');
         return;
       }
       if (resolved.mp4Qualities.length === 1) {
@@ -321,6 +342,81 @@ export const AdultVaultScreen = ({
     [downloads],
   );
 
+  const feedHeader = useMemo(
+    () => (
+      <View style={styles.feedHeaderWrap}>
+        <View style={styles.sectionBlock}>
+          <Text size="2xs" bold style={styles.sectionLabel}>
+            SORT BY
+          </Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.spaciousChipRow}
+          >
+            {ADULT_SORT_OPTIONS.map((opt) => {
+              const active = sortOrder === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setSortOrder(opt.id)}
+                  style={[styles.sortChip, active && styles.sortChipActive]}
+                >
+                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+
+        <View style={styles.sectionBlock}>
+          <HStack className="items-center justify-between" style={{ marginBottom: 8 }}>
+            <Text size="2xs" bold style={styles.sectionLabel}>
+              CATEGORIES
+            </Text>
+            <Pressable
+              onPress={() => setAllCategoriesOpen(true)}
+              style={styles.allCatsBtn}
+              hitSlop={8}
+            >
+              <Grid size={12} color="#E50914" />
+              <Text size="2xs" bold style={{ color: '#E50914' }}>
+                Browse All ({ADULT_CATEGORIES.length})
+              </Text>
+            </Pressable>
+          </HStack>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.spaciousChipRow}
+          >
+            {ADULT_CATEGORIES.map((cat) => {
+              const active = selectedCategory.id === cat.id && !query.trim();
+              return (
+                <Pressable
+                  key={cat.id}
+                  onPress={() => {
+                    setQuery('');
+                    setSelectedCategory(cat);
+                  }}
+                  style={[styles.catChip, active && styles.catChipActive]}
+                >
+                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                    {cat.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      </View>
+    ),
+    [sortOrder, selectedCategory, query],
+  );
+
   if (verifying) {
     return (
       <View style={[styles.container, styles.centered]}>
@@ -342,7 +438,7 @@ export const AdultVaultScreen = ({
           <VStack>
             <HStack space="xs" className="items-center">
               <Text size="lg" bold className="text-white">
-                18+ VIP Vault
+                VIP Vault
               </Text>
               <View style={styles.badge}>
                 <Text size="2xs" bold style={{ color: '#E50914' }}>
@@ -352,22 +448,30 @@ export const AdultVaultScreen = ({
             </HStack>
             {expiresAt ? (
               <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                Valid until {new Date(expiresAt).toLocaleDateString()} · History off
+                Valid until {new Date(expiresAt).toLocaleDateString()} · Zero data logged
               </Text>
             ) : (
               <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                Private mode · History disabled
+                Private mode · Zero data logged
               </Text>
             )}
           </VStack>
         </HStack>
 
-        <Pressable onPress={() => navigation.goBack()} style={styles.lockBtn}>
-          <Lock size={14} color="#FFFFFF" />
-          <Text size="xs" bold className="text-white">
-            Lock
-          </Text>
-        </Pressable>
+        <HStack space="xs" className="items-center">
+          <Pressable onPress={() => setTermsOpen(true)} style={styles.privacyBtn} hitSlop={8}>
+            <ShieldCheck size={14} color="#34D399" />
+            <Text size="2xs" bold style={{ color: '#34D399' }}>
+              Privacy
+            </Text>
+          </Pressable>
+          <Pressable onPress={() => navigation.goBack()} style={styles.lockBtn}>
+            <Lock size={14} color="#FFFFFF" />
+            <Text size="xs" bold className="text-white">
+              Lock
+            </Text>
+          </Pressable>
+        </HStack>
       </HStack>
 
       <View style={styles.lockPrefCard}>
@@ -394,7 +498,7 @@ export const AdultVaultScreen = ({
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Search 18+ videos, tags, categories…"
+          placeholder="Search VIP catalog…"
           placeholderTextColor="#6B7280"
           style={styles.searchInput}
           autoCorrect={false}
@@ -406,10 +510,10 @@ export const AdultVaultScreen = ({
         ) : null}
       </View>
 
-      <HStack space="sm" className="px-4 py-2">
+      <HStack space="sm" className="px-4 py-3">
         {(
           [
-            ['videos', '18+ Videos'],
+            ['videos', 'Explore'],
             ['streams', streamsTitle],
             ['downloads', `Downloads (${downloads.length})`],
           ] as [VaultTab, string][]
@@ -431,89 +535,62 @@ export const AdultVaultScreen = ({
 
       {tab === 'videos' ? (
         <View style={{ flex: 1 }}>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.chipRow}
-            style={{ maxHeight: 38 }}
-          >
-            {ADULT_SORT_OPTIONS.map((opt) => {
-              const active = sortOrder === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setSortOrder(opt.id)}
-                  style={[styles.sortChip, active && styles.sortChipActive]}
-                >
-                  <Text size="2xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.chipRow}
-            style={{ maxHeight: 42, marginTop: 4 }}
-          >
-            {ADULT_CATEGORIES.map((cat) => {
-              const active = selectedCategory.id === cat.id && !query.trim();
-              return (
-                <Pressable
-                  key={cat.id}
-                  onPress={() => {
-                    setQuery('');
-                    setSelectedCategory(cat);
-                  }}
-                  style={[styles.catChip, active && styles.catChipActive]}
-                >
-                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
-                    {cat.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
-          {loadingVideos ? (
-            <View style={styles.centered}>
-              <ActivityIndicator color="#E50914" size="large" />
+          {loadingVideos && videos.length === 0 ? (
+            <View style={{ flex: 1 }}>
+              {feedHeader}
+              <View style={styles.centered}>
+                <ActivityIndicator color="#E50914" size="large" />
+              </View>
             </View>
-          ) : error ? (
-            <View style={styles.centered}>
-              <Text size="sm" style={{ color: '#FCA5A5', textAlign: 'center' }}>
-                {error}
-              </Text>
-              <Pressable
-                onPress={() =>
-                  void loadVideosPage(1, false, query, selectedCategory.query, sortOrder)
-                }
-                style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
-              >
-                <Text size="xs" bold className="text-white">
-                  Retry
+          ) : error && videos.length === 0 ? (
+            <View style={{ flex: 1 }}>
+              {feedHeader}
+              <View style={styles.centered}>
+                <Text size="sm" style={{ color: '#FCA5A5', textAlign: 'center' }}>
+                  {error}
                 </Text>
-              </Pressable>
+                <Pressable
+                  onPress={() =>
+                    void loadVideosPage(1, false, query, selectedCategory.query, sortOrder)
+                  }
+                  style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
+                >
+                  <Text size="xs" bold className="text-white">
+                    Retry
+                  </Text>
+                </Pressable>
+              </View>
             </View>
           ) : (
             <FlatList
-              key={`grid-${cols}`}
+              key={`grid-${cols}-${isFocused ? 'focused' : 'idle'}`}
               data={videos}
               keyExtractor={(item) => item.id}
               numColumns={cols}
-              contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 32 }}
-              columnWrapperStyle={{ gap: gridGap, marginBottom: 12 }}
+              ListHeaderComponent={feedHeader}
+              refreshControl={
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={() =>
+                    void loadVideosPage(1, false, query, selectedCategory.query, sortOrder, true)
+                  }
+                  tintColor="#E50914"
+                />
+              }
+              contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
+              columnWrapperStyle={{ gap: gridGap, marginBottom: 14 }}
               renderItem={({ item }) => {
                 const isBusy = resolvingId === item.id;
                 const isSaved = downloadedIds.has(item.id);
                 return (
                   <View style={[styles.videoCard, { width: cardWidth }]}>
                     <Pressable onPress={() => void handlePlayVideo(item)}>
-                      <View style={styles.thumbWrap}>
-                        <Image source={{ uri: item.thumbUrl }} style={styles.thumbImg} />
+                      <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
+                        <Image
+                          source={{ uri: item.thumbUrl }}
+                          style={{ width: cardWidth, height: thumbHeight }}
+                          resizeMode="cover"
+                        />
                         <View style={styles.durationPill}>
                           <Text size="2xs" bold className="text-white">
                             {item.durationLabel}
@@ -610,7 +687,7 @@ export const AdultVaultScreen = ({
               <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
                 {streamsConfigured
                   ? 'Try clearing the search filter.'
-                  : 'Admins can attach a custom 18+ M3U or JSON feed in StreamZ Admin → VIP Keys & Playlist.'}
+                  : 'Admins can attach a custom VIP M3U or JSON feed in StreamZ Admin.'}
               </Text>
             </View>
           }
@@ -647,15 +724,12 @@ export const AdultVaultScreen = ({
                 No VIP Downloads yet
               </Text>
               <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                Tap Save on any 18+ video to download it privately inside the VIP Vault.
+                Tap Save on any video to download it privately inside the VIP Vault.
               </Text>
             </View>
           }
           renderItem={({ item }) => (
-            <Pressable
-              onPress={() => openOfflineDownload(item)}
-              style={styles.streamRow}
-            >
+            <Pressable onPress={() => openOfflineDownload(item)} style={styles.streamRow}>
               {item.thumbUrl ? (
                 <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
               ) : (
@@ -692,6 +766,105 @@ export const AdultVaultScreen = ({
         />
       )}
 
+      {/* All Categories Picker Modal */}
+      <Modal
+        visible={allCategoriesOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setAllCategoriesOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '78%' }]}>
+            <HStack className="items-center justify-between mb-3">
+              <Text size="md" bold className="text-white">
+                Browse Categories
+              </Text>
+              <Pressable onPress={() => setAllCategoriesOpen(false)} hitSlop={10}>
+                <X size={20} color="#9CA3AF" />
+              </Pressable>
+            </HStack>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <View style={styles.catGrid}>
+                {ADULT_CATEGORIES.map((cat) => {
+                  const active = selectedCategory.id === cat.id && !query.trim();
+                  return (
+                    <Pressable
+                      key={cat.id}
+                      onPress={() => {
+                        setQuery('');
+                        setSelectedCategory(cat);
+                        setAllCategoriesOpen(false);
+                      }}
+                      style={[styles.catGridPill, active && styles.catChipActive]}
+                    >
+                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#E5E7EB' }}>
+                        {cat.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* VIP Privacy & Terms Modal */}
+      <Modal
+        visible={termsOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setTermsOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <HStack className="items-center justify-between mb-3">
+              <HStack space="xs" className="items-center">
+                <ShieldCheck size={18} color="#34D399" />
+                <Text size="md" bold className="text-white">
+                  VIP Privacy & Terms
+                </Text>
+              </HStack>
+              <Pressable onPress={() => setTermsOpen(false)} hitSlop={10}>
+                <X size={20} color="#9CA3AF" />
+              </Pressable>
+            </HStack>
+
+            <VStack space="sm">
+              <Text size="xs" style={styles.termsText}>
+                1. <Text size="xs" bold className="text-white">Zero Content Data Collected:</Text> We
+                do not collect, track, log, or analyze any videos you browse, search, stream, or
+                download inside the VIP section.
+              </Text>
+              <Text size="xs" style={styles.termsText}>
+                2. <Text size="xs" bold className="text-white">Nothing Kept on Our Servers:</Text> No
+                VIP watch history, playback position, search history, or download records are ever
+                sent to or stored on StreamZ servers.
+              </Text>
+              <Text size="xs" style={styles.termsText}>
+                3. <Text size="xs" bold className="text-white">Strictly Local & Isolated:</Text> All
+                offline VIP downloads stay inside private app storage on your device and never appear
+                in Home, Search, Watch History, or regular Downloads.
+              </Text>
+              <Text size="xs" style={styles.termsText}>
+                4. <Text size="xs" bold className="text-white">Pass Verification Only:</Text> Only
+                your VIP key validity and expiration date are checked when unlocking access.
+              </Text>
+            </VStack>
+
+            <Pressable
+              onPress={() => setTermsOpen(false)}
+              style={[styles.tabPill, styles.tabPillActive, { marginTop: 16, alignItems: 'center' }]}
+            >
+              <Text size="xs" bold className="text-white">
+                Got It
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Download Quality Picker Modal */}
       <Modal
         visible={qualityPicker !== null}
         transparent
@@ -755,6 +928,17 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     borderRadius: 6,
   },
+  privacyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(52,211,153,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(52,211,153,0.35)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
   lockBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -795,8 +979,8 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   tabPill: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     borderRadius: 999,
     backgroundColor: '#16161D',
     borderWidth: 1,
@@ -806,34 +990,75 @@ const styles = StyleSheet.create({
     backgroundColor: '#E50914',
     borderColor: '#E50914',
   },
-  chipRow: {
-    paddingHorizontal: 16,
-    gap: 8,
+  feedHeaderWrap: {
+    marginTop: 4,
+    marginBottom: 14,
+    gap: 14,
+  },
+  sectionBlock: {
+    backgroundColor: '#121218',
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#21212B',
+  },
+  sectionLabel: {
+    color: '#9CA3AF',
+    letterSpacing: 1,
+    marginBottom: 8,
+  },
+  allCatsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: 'rgba(229,9,20,0.12)',
+  },
+  spaciousChipRow: {
+    gap: 10,
+    paddingRight: 8,
     alignItems: 'center',
   },
   sortChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    backgroundColor: '#14141A',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#1A1A23',
     borderWidth: 1,
-    borderColor: '#262632',
+    borderColor: '#2A2A37',
   },
   sortChipActive: {
     backgroundColor: '#272734',
     borderColor: '#E50914',
   },
   catChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     borderRadius: 999,
-    backgroundColor: '#181820',
+    backgroundColor: '#1B1B24',
     borderWidth: 1,
-    borderColor: '#2C2C38',
+    borderColor: '#2E2E3C',
   },
   catChipActive: {
     backgroundColor: '#E50914',
     borderColor: '#E50914',
+  },
+  catGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    paddingBottom: 8,
+  },
+  catGridPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#1E1E28',
+    borderWidth: 1,
+    borderColor: '#2E2E3C',
   },
   videoCard: {
     backgroundColor: '#14141A',
@@ -843,15 +1068,9 @@ const styles = StyleSheet.create({
     borderColor: '#23232D',
   },
   thumbWrap: {
-    width: '100%',
-    aspectRatio: 16 / 10,
     backgroundColor: '#000',
     position: 'relative',
-  },
-  thumbImg: {
-    width: '100%',
-    height: '100%',
-    resizeMode: 'cover',
+    overflow: 'hidden',
   },
   durationPill: {
     position: 'absolute',
@@ -884,7 +1103,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   cardBody: {
-    padding: 8,
+    padding: 10,
   },
   dlBtn: {
     flexDirection: 'row',
@@ -941,12 +1160,16 @@ const styles = StyleSheet.create({
   },
   modalCard: {
     width: '100%',
-    maxWidth: 360,
+    maxWidth: 380,
     backgroundColor: '#16161E',
     borderRadius: 16,
     padding: 18,
     borderWidth: 1,
     borderColor: '#2A2A36',
+  },
+  termsText: {
+    color: '#D1D5DB',
+    lineHeight: 18,
   },
   qualityRow: {
     flexDirection: 'row',
