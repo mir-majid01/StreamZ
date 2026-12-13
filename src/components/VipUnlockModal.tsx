@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -51,6 +51,12 @@ export const VipUnlockModal = ({
   const [confirmed18Plus, setConfirmed18Plus] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialMessage ?? null);
+
+  useEffect(() => {
+    if (visible) {
+      setError(initialMessage ?? null);
+    }
+  }, [visible, initialMessage]);
 
   const validFormat = canonicalVipPlaintext(keyInput) !== null;
 

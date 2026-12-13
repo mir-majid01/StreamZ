@@ -127,3 +127,277 @@ export async function loadVipCustomFeed(): Promise<VipPlaylistFeed> {
     clearTimeout(timer);
   }
 }
+
+// ---------------------------------------------------------------------------
+// 18+ Adult Video Catalog & Stream Extraction (Eporner API v2)
+// ---------------------------------------------------------------------------
+
+export interface AdultCategory {
+  id: string;
+  label: string;
+  query: string;
+}
+
+export const ADULT_CATEGORIES: AdultCategory[] = [
+  { id: 'trending', label: 'Trending', query: 'popular' },
+  { id: 'indian', label: 'Indian / Desi', query: 'indian desi' },
+  { id: 'milf', label: 'MILF', query: 'milf' },
+  { id: 'amateur', label: 'Amateur', query: 'amateur' },
+  { id: 'teen18', label: 'Teen 18+', query: 'teen' },
+  { id: 'asian', label: 'Asian', query: 'asian' },
+  { id: 'latina', label: 'Latina', query: 'latina' },
+  { id: 'ebony', label: 'Ebony', query: 'ebony' },
+  { id: 'lesbian', label: 'Lesbian', query: 'lesbian' },
+  { id: 'threesome', label: 'Threesome', query: 'threesome' },
+  { id: 'pov', label: 'POV', query: 'pov' },
+  { id: 'hardcore', label: 'Hardcore', query: 'hardcore' },
+  { id: 'anal', label: 'Anal', query: 'anal' },
+  { id: 'blowjob', label: 'Blowjob', query: 'blowjob' },
+  { id: 'big-tits', label: 'Big Tits', query: 'big tits' },
+  { id: 'big-ass', label: 'Big Ass', query: 'big ass' },
+  { id: 'homemade', label: 'Homemade', query: 'homemade' },
+  { id: 'romantic', label: 'Romantic', query: 'romantic' },
+  { id: 'hentai', label: 'Hentai / 3D', query: 'hentai' },
+  { id: 'bdsm', label: 'BDSM', query: 'bdsm' },
+  { id: 'interracial', label: 'Interracial', query: 'interracial' },
+  { id: 'cosplay', label: 'Cosplay', query: 'cosplay' },
+  { id: 'solo', label: 'Solo', query: 'solo' },
+  { id: 'japanese', label: 'Japanese', query: 'japanese' },
+];
+
+export type AdultSortOrder = 'top-weekly' | 'most-popular' | 'top-rated' | 'latest';
+
+export const ADULT_SORT_OPTIONS: { id: AdultSortOrder; label: string }[] = [
+  { id: 'top-weekly', label: 'Top Weekly' },
+  { id: 'most-popular', label: 'Most Popular' },
+  { id: 'top-rated', label: 'Top Rated' },
+  { id: 'latest', label: 'Newest' },
+];
+
+export interface AdultVideoItem {
+  id: string;
+  title: string;
+  thumbUrl: string;
+  durationSec: number;
+  durationLabel: string;
+  views: number;
+  rating: string;
+  tags: string[];
+  embedUrl: string;
+}
+
+export interface AdultVideoSearchResult {
+  items: AdultVideoItem[];
+  page: number;
+  totalPages: number;
+}
+
+export interface AdultStreamQuality {
+  label: string;
+  url: string;
+  height: number;
+}
+
+export interface ResolvedAdultStreams {
+  videoId: string;
+  mp4Qualities: AdultStreamQuality[];
+  hlsUrl: string | null;
+  bestPlaybackUrl: string;
+  headers: Record<string, string>;
+}
+
+const EPORNER_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+export function epornerHexHashToBase36(hexHash: string): string {
+  const clean = hexHash.trim();
+  if (!/^[a-f0-9]{32}$/i.test(clean)) {
+    throw new Error('Invalid Eporner video hash.');
+  }
+  let out = '';
+  for (let i = 0; i < 32; i += 8) {
+    out += parseInt(clean.slice(i, i + 8), 16).toString(36);
+  }
+  return out;
+}
+
+export function extractEpornerHashFromHtml(html: string): string | null {
+  const match =
+    html.match(/hash\s*[:=]\s*['"]([a-f0-9]{32})['"]/i) ||
+    html.match(/EP\.video\.player\.hash\s*=\s*['"]([a-f0-9]{32})['"]/i);
+  return match?.[1] ?? null;
+}
+
+const parseHeightFromLabel = (label: string): number => {
+  const m = label.match(/(\d{3,4})p/i);
+  return m ? Number(m[1]) : 0;
+};
+
+export async function fetchAdultVideos(options: {
+  query?: string;
+  categoryQuery?: string;
+  order?: AdultSortOrder;
+  page?: number;
+}): Promise<AdultVideoSearchResult> {
+  const q = (options.query?.trim() || options.categoryQuery?.trim() || 'popular').slice(0, 80);
+  const page = Math.max(1, Math.floor(options.page ?? 1));
+  const order = options.order ?? 'top-weekly';
+
+  const params = new URLSearchParams({
+    query: q,
+    per_page: '30',
+    page: String(page),
+    thumbsize: 'big',
+    order,
+    gay: '0',
+    lq: '0',
+    format: 'json',
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetch(`https://www.eporner.com/api/v2/video/search/?${params.toString()}`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': EPORNER_UA,
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Adult catalog responded HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      videos?: Array<{
+        id?: string;
+        title?: string;
+        keywords?: string;
+        views?: number;
+        rate?: string;
+        length_sec?: number;
+        length_min?: string;
+        embed?: string;
+        default_thumb?: { src?: string };
+      }>;
+      total_pages?: number;
+    };
+
+    const items: AdultVideoItem[] = [];
+    for (const v of data.videos ?? []) {
+      const id = typeof v.id === 'string' ? v.id.trim() : '';
+      const title = typeof v.title === 'string' ? v.title.trim() : '';
+      const thumbUrl = safeHttpsUrl(v.default_thumb?.src) ?? '';
+      const embedUrl = safeHttpsUrl(v.embed) ?? `https://www.eporner.com/embed/${id}/`;
+      if (!id || !title || !thumbUrl) continue;
+      const tags =
+        typeof v.keywords === 'string'
+          ? v.keywords
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean)
+              .slice(0, 4)
+          : [];
+      items.push({
+        id,
+        title,
+        thumbUrl,
+        durationSec: typeof v.length_sec === 'number' ? v.length_sec : 0,
+        durationLabel: typeof v.length_min === 'string' && v.length_min ? v.length_min : '0:00',
+        views: typeof v.views === 'number' ? v.views : 0,
+        rating: typeof v.rate === 'string' && v.rate ? v.rate : '4.0',
+        tags,
+        embedUrl,
+      });
+    }
+    return {
+      items,
+      page,
+      totalPages: Math.max(1, Number(data.total_pages ?? 1)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function resolveAdultVideoStreams(videoId: string): Promise<ResolvedAdultStreams> {
+  const cleanId = videoId.trim();
+  if (!cleanId) throw new Error('Missing video ID');
+  const embedUrl = `https://www.eporner.com/embed/${cleanId}/`;
+  const headers = {
+    'User-Agent': EPORNER_UA,
+    Referer: embedUrl,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const embedRes = await fetch(embedUrl, {
+      signal: controller.signal,
+      headers: { 'User-Agent': EPORNER_UA },
+    });
+    if (!embedRes.ok) {
+      throw new Error(`Embed responded HTTP ${embedRes.status}`);
+    }
+    const html = await embedRes.text();
+    const hexHash = extractEpornerHashFromHtml(html);
+    if (!hexHash) {
+      throw new Error('Could not extract stream token for this video.');
+    }
+    const b36 = epornerHexHashToBase36(hexHash);
+
+    const xhrUrl = `https://www.eporner.com/xhr/video/${encodeURIComponent(cleanId)}?hash=${encodeURIComponent(b36)}&domain=www.eporner.com&fallback=false&embed=true&supportedFormats=hls,mp4`;
+    const xhrRes = await fetch(xhrUrl, {
+      signal: controller.signal,
+      headers: {
+        ...headers,
+        Accept: 'application/json',
+      },
+    });
+    if (!xhrRes.ok) {
+      throw new Error(`Stream endpoint responded HTTP ${xhrRes.status}`);
+    }
+    const payload = (await xhrRes.json()) as {
+      available?: boolean;
+      sources?: {
+        mp4?: Record<string, { labelShort?: string; src?: string }>;
+        hls?: Record<string, { src?: string }>;
+      };
+    };
+    if (payload.available === false) {
+      throw new Error('This video is currently unavailable.');
+    }
+
+    const mp4Qualities: AdultStreamQuality[] = [];
+    for (const [key, entry] of Object.entries(payload.sources?.mp4 ?? {})) {
+      const url = safeHttpsUrl(entry?.src);
+      if (!url) continue;
+      const label = entry?.labelShort?.trim() || key;
+      mp4Qualities.push({
+        label,
+        url,
+        height: parseHeightFromLabel(label),
+      });
+    }
+    mp4Qualities.sort((a, b) => b.height - a.height);
+
+    const hlsUrl =
+      safeHttpsUrl(payload.sources?.hls?.auto?.src) ??
+      safeHttpsUrl(Object.values(payload.sources?.hls ?? {})[0]?.src) ??
+      null;
+
+    const bestPlaybackUrl = hlsUrl ?? mp4Qualities[0]?.url;
+    if (!bestPlaybackUrl) {
+      throw new Error('No playable stream sources returned.');
+    }
+
+    return {
+      videoId: cleanId,
+      mp4Qualities,
+      hlsUrl,
+      bestPlaybackUrl,
+      headers,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -67,7 +67,7 @@ import { getLanguageLabel } from '@/src/constants/languages';
 import { getRegionName, useCatalogRegion } from '@/src/hooks/useCatalogRegion';
 import { UpdateModal } from '@/src/components/UpdateModal';
 import { VipUnlockModal } from '@/src/components/VipUnlockModal';
-import { validateVipAccess } from '@/src/firebase/vip/api';
+import { getVipRequireKeyEachTime, validateVipAccess } from '@/src/firebase/vip/api';
 import { updateService, type UpdateInfo } from '@/src/services/UpdateService';
 import { evaluateReleasePolicy } from '@/src/firebase/release/policy';
 import {
@@ -151,17 +151,22 @@ export const SettingsScreen = () => {
     if (checkingVipRef.current) return;
     checkingVipRef.current = true;
     try {
-      const verdict = await validateVipAccess();
-      if (verdict.active) {
+      const [verdict, requireKeyEachTime] = await Promise.all([
+        validateVipAccess(),
+        getVipRequireKeyEachTime(),
+      ]);
+      if (verdict.active && !requireKeyEachTime) {
         navigation.navigate('AdultVault');
         return;
       }
       setVipModalNotice(
-        verdict.status === 'expired'
-          ? 'Your previous VIP key expired. Enter a new VIP key to continue.'
-          : verdict.status === 'revoked'
-            ? 'Your previous VIP key was revoked. Enter an active VIP key.'
-            : null,
+        verdict.active && requireKeyEachTime
+          ? 'VIP lock is enabled. Enter your active VIP key to unlock.'
+          : verdict.status === 'expired'
+            ? 'Your previous VIP key expired. Enter a new VIP key to continue.'
+            : verdict.status === 'revoked'
+              ? 'Your previous VIP key was revoked. Enter an active VIP key.'
+              : null,
       );
       setVipModalOpen(true);
     } catch {

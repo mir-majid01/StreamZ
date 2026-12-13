@@ -13,7 +13,23 @@ import { getMonotonicUptimeMs } from '@/src/utils/apkIntegrity';
 import { vipKeyDocId } from './vipKeyFormat';
 
 const VIP_CACHE_KEY = 'streamz.vipSession.v1';
+const VIP_REQUIRE_KEY_EACH_TIME_KEY = 'streamz.vipRequireKeyEachTime.v1';
 const VIP_OFFLINE_GRACE_MS = 24 * 3_600_000;
+
+export async function getVipRequireKeyEachTime(): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(VIP_REQUIRE_KEY_EACH_TIME_KEY);
+    return raw === '1';
+  } catch {
+    return false;
+  }
+}
+
+export async function setVipRequireKeyEachTime(enabled: boolean): Promise<void> {
+  await AsyncStorage.setItem(VIP_REQUIRE_KEY_EACH_TIME_KEY, enabled ? '1' : '0').catch(
+    () => undefined,
+  );
+}
 
 export type VipActivateCode =
   | 'ACTIVATED'
