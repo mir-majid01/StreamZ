@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { contentIdentityFor } from '@/src/firebase/analytics/contentIdentity';
+import { AppState } from 'react-native';
+import {
+  contentIdentityFor,
+  liveChannelIdentityFor,
+} from '@/src/firebase/analytics/contentIdentity';
 import { openWatchSession, type WatchSessionRecorder } from '@/src/firebase/analytics/watchSession';
 import type { MediaItem } from '@/src/types';
 
@@ -33,8 +37,14 @@ export const useWatchSession = (
       settled = recorder;
       recorderRef.current = recorder;
     });
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'background' || state === 'inactive') {
+        recorderRef.current?.flushNow();
+      }
+    });
     return () => {
       cancelled = true;
+      appSub.remove();
       recorderRef.current = null;
       settled?.finalize();
     };
@@ -46,4 +56,58 @@ export const useWatchSession = (
   }, []);
 
   return { note };
+};
+
+const LIVE_TICK_MS = 5_000;
+
+/**
+ * Records a Live TV broadcast session while video/audio is actively playing.
+ */
+export const useLiveWatchSession = (
+  channel: { id: string; name: string } | null | undefined,
+  active: boolean,
+) => {
+  const recorderRef = useRef<WatchSessionRecorder | null>(null);
+  const elapsedMsRef = useRef(0);
+  const channelId = channel?.id ?? null;
+  const channelName = channel?.name ?? '';
+
+  useEffect(() => {
+    elapsedMsRef.current = 0;
+    if (!channelId || !channelName) return;
+    let settled: WatchSessionRecorder | null = null;
+    let cancelled = false;
+    void openWatchSession(
+      liveChannelIdentityFor({ id: channelId, name: channelName }),
+    ).then((recorder) => {
+      if (!recorder) return;
+      if (cancelled) {
+        recorder.finalize();
+        return;
+      }
+      settled = recorder;
+      recorderRef.current = recorder;
+    });
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'background' || state === 'inactive') {
+        recorderRef.current?.flushNow();
+      }
+    });
+    return () => {
+      cancelled = true;
+      appSub.remove();
+      recorderRef.current = null;
+      settled?.finalize();
+    };
+  }, [channelId, channelName]);
+
+  useEffect(() => {
+    if (!active || !channelId) return;
+    const timer = setInterval(() => {
+      elapsedMsRef.current += LIVE_TICK_MS;
+      const pos = elapsedMsRef.current;
+      recorderRef.current?.note(pos, Math.max(pos, 60_000));
+    }, LIVE_TICK_MS);
+    return () => clearInterval(timer);
+  }, [active, channelId]);
 };

@@ -25,7 +25,10 @@ import {
   type RecorderSink,
 } from '@/src/firebase/analytics/watchSession';
 import type { WatchSessionDoc } from '@/src/firebase/models';
-import { contentIdentityFor } from '@/src/firebase/analytics/contentIdentity';
+import {
+  contentIdentityFor,
+  liveChannelIdentityFor,
+} from '@/src/firebase/analytics/contentIdentity';
 
 const identity = { contentId: 'tmdb:603', contentTitle: 'Sintel', contentType: 'movie' } as const;
 
@@ -70,6 +73,17 @@ describe('contentIdentity', () => {
     expect(contentIdentityFor(null)).toBeNull();
     expect(contentIdentityFor(undefined)).toBeNull();
     expect(contentIdentityFor({ id: 'not-a-number' } as never)).toBeNull();
+  });
+
+  it('identifies live TV broadcasts as valid series analytics items', () => {
+    expect(
+      liveChannelIdentityFor({ id: 'iptv:ph:gma', name: '  GMA 7  ' }),
+    ).toEqual({
+      contentId: 'live:iptv:ph:gma',
+      contentTitle: 'GMA 7',
+      contentType: 'series',
+    });
+    expect(liveChannelIdentityFor(null)).toBeNull();
   });
 });
 
@@ -171,5 +185,23 @@ describe('WatchSessionRecorder', () => {
     recorder.finalize();
     await flush();
     expect(writes).toHaveLength(count);
+  });
+
+  it('flushes progress immediately via flushNow without finalizing or double-rolling', async () => {
+    const { sink, writes, rolls } = makeSink();
+    const recorder = open(sink);
+    recorder.note(0, 60_000);
+    recorder.note(8_000, 60_000);
+    await flush();
+    expect(writes).toHaveLength(1);
+    recorder.flushNow();
+    await flush();
+    expect(writes).toHaveLength(2);
+    expect(writes[1].data.state).toBe('open');
+    expect(writes[1].data.watchDurationMs).toBe(8_000);
+    expect(rolls).toHaveLength(0);
+    recorder.finalize();
+    await flush();
+    expect(rolls).toHaveLength(1);
   });
 });

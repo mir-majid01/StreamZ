@@ -167,7 +167,19 @@ export const LiveTvScreen = () => {
   }, []);
 
   useEffect(() => {
-    void load(false);
+    let active = true;
+    void load(false).then(() => {
+      if (!active) return;
+      void DaddyLiveService.refreshIfStale().then((fresh) => {
+        if (!active || !fresh) return;
+        setChannels(fresh.channels);
+        setDays(fresh.epg.days);
+        setCategories(fresh.categories);
+      });
+    });
+    return () => {
+      active = false;
+    };
   }, [load]);
 
   const filteredChannels = useMemo(() => {

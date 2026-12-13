@@ -11,6 +11,7 @@ import type { AudioTrack } from 'react-native-video';
 import {
   audioTracksNotice,
   buildPreferredAudioOrder,
+  enrichAudioTrackOptions,
   findPreferredAudioTrackIndex,
   formatAudioTrackLabel,
   normalizeAudioLanguageCode,
@@ -159,5 +160,20 @@ describe('preferred audio language matching', () => {
     expect(buildPreferredAudioOrder('en')).toEqual(['en']);
     expect(buildPreferredAudioOrder('hi')).toEqual(['hi', 'en']);
     expect(buildPreferredAudioOrder('')).toEqual(['en', 'hi']);
+  });
+
+  it('enriches generic native labels using HLS #EXT-X-MEDIA audio renditions while preserving native index', () => {
+    const native = [
+      track({ index: 2, title: 'Track 1', language: 'und' }),
+      track({ index: 5, title: 'Track 2', language: 'hin' }),
+    ];
+    const enriched = enrichAudioTrackOptions(native, [
+      { groupId: 'aud', name: 'eng', language: 'en', uri: 'https://x/en.m3u8', isDefault: true, autoselect: true },
+      { groupId: 'aud', name: 'Hindi Dub', language: 'hi', uri: 'https://x/hi.m3u8', isDefault: false, autoselect: false },
+    ]);
+    expect(enriched).toEqual([
+      { index: 2, label: 'English' },
+      { index: 5, label: 'Hindi · Hindi Dub' },
+    ]);
   });
 });

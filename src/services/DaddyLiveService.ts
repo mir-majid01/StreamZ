@@ -1,6 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FLIXQUEST_CONFIG, LIVE_TV_M3U_CONFIG } from '@/src/config/env';
-import { loadPlaylistCatalogue } from '@/src/services/liveTv/playlistCatalog';
+import {
+  loadCachedPlaylistCatalogue,
+  loadPlaylistCatalogue,
+} from '@/src/services/liveTv/playlistCatalog';
 import { resolveSources } from '@/src/services/liveTv/playlistSources';
 import { createFileTextStore } from '@/src/services/liveTv/playlistStore';
 import {
@@ -459,7 +462,7 @@ const mergeCatalog = (
  * cannot produce its playlist in 12s is not merely slow, and the engine's fallback keeps
  * the last good copy, so waiting longer only delays channels the user can already have.
  */
-const PLAYLIST_TIMEOUT_MS = 12000;
+const PLAYLIST_TIMEOUT_MS = 7500;
 
 /**
  * Two tries, not three. The second try exists to ride out a reset socket; a third only
@@ -468,6 +471,7 @@ const PLAYLIST_TIMEOUT_MS = 12000;
 const PLAYLIST_ATTEMPTS = 2;
 
 const playlistStore = createFileTextStore();
+let lastPlaylistsFetchedAt = 0;
 
 /**
  * Reads every configured playlist through the caching catalogue engine: a source that
@@ -498,6 +502,7 @@ const fetchPlaylistChannels = async (): Promise<LiveChannel[]> => {
       `No Live TV playlist could be read (${degraded.join(' ') || 'no sources configured'}).`,
     );
   }
+  lastPlaylistsFetchedAt = Date.now();
   return catalogue.entries.map(toLiveChannel);
 };
 
@@ -522,11 +527,31 @@ const mergePlaylistIntoCatalog = (
 
 const FULL_CATALOG_MEMORY_TTL_MS = 15 * 60 * 1000;
 let lastCatalog: LiveChannel[] | null = null;
+let lastChannelById = new Map<string, LiveChannel>();
 let lastFullCatalog: LiveCatalog | null = null;
+let backgroundRefreshPromise: Promise<LiveCatalog | null> | null = null;
+
+const indexCatalogChannels = (channels: LiveChannel[]): Map<string, LiveChannel> => {
+  const map = new Map<string, LiveChannel>();
+  for (const ch of channels) map.set(ch.id, ch);
+  return map;
+};
 
 const rememberCatalog = (catalog: LiveCatalog): void => {
   lastCatalog = catalog.channels;
+  lastChannelById = indexCatalogChannels(catalog.channels);
   lastFullCatalog = catalog;
+};
+
+const withDefaultLiveHeaders = (headers?: Record<string, string>): Record<string, string> => {
+  const hasUa =
+    headers != null &&
+    Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
+  if (hasUa) return { ...headers };
+  return {
+    'User-Agent': BROWSER_UA,
+    ...(headers ?? {}),
+  };
 };
 
 /**
@@ -567,9 +592,25 @@ const getCatalog = async (opts?: {
   let playlistChannels: LiveChannel[] = [];
   let playlistError: unknown = null;
 
-  // Only the FlixQuest half is read from AsyncStorage. Playlists always go through the
-  // catalogue engine, because that is what decides fresh-vs-last-good per source.
-  if (!opts?.refresh) flixCatalog = await readCachedCatalog();
+  if (!opts?.refresh) {
+    const [cachedFlix, cachedPlaylists] = await Promise.all([
+      readCachedCatalog(),
+      loadCachedPlaylistCatalogue(
+        resolveSources(LIVE_TV_M3U_CONFIG.overrideUrl),
+        playlistStore,
+      ),
+    ]);
+    flixCatalog = cachedFlix;
+    if (cachedPlaylists?.catalogue.entries.length) {
+      lastPlaylistsFetchedAt = cachedPlaylists.oldestFetchedAt;
+      const instant = mergePlaylistIntoCatalog(
+        flixCatalog ?? mergeCatalog([], emptyEpg()),
+        cachedPlaylists.catalogue.entries.map(toLiveChannel),
+      );
+      rememberCatalog(instant);
+      return instant;
+    }
+  }
 
   const flixTask =
     flixCatalog || !FLIXQUEST_CONFIG.enabled
@@ -620,23 +661,43 @@ const getCatalog = async (opts?: {
 };
 
 /**
- * Locates a playlist channel's direct stream. Memory first, then the engine's cached
- * catalogues — which is why this still resolves with no network at all.
+ * Quietly refreshes playlists/EPG in the background when the cached copy is
+ * older than `FULL_CATALOG_MEMORY_TTL_MS`. Never throws; returns `null` if
+ * fresh or if network refresh fails so cached playback stays uninterrupted.
+ */
+const refreshIfStale = async (): Promise<LiveCatalog | null> => {
+  if (Date.now() - lastPlaylistsFetchedAt < FULL_CATALOG_MEMORY_TTL_MS) {
+    return null;
+  }
+  if (!backgroundRefreshPromise) {
+    backgroundRefreshPromise = getCatalog({ refresh: true })
+      .catch(() => null)
+      .finally(() => {
+        backgroundRefreshPromise = null;
+      });
+  }
+  return backgroundRefreshPromise;
+};
+
+/**
+ * Locates a playlist channel's direct stream. O(1) memory map first, then the
+ * engine's cached catalogues — which is why this resolves with no network at all.
  */
 const findPlaylistStreamUrl = async (channelId: string): Promise<string | null> => {
-  const fromMemory = lastCatalog?.find((c) => c.id === channelId)?.streamUrl;
+  const fromMemory = lastChannelById.get(channelId)?.streamUrl;
   if (fromMemory) return fromMemory;
   try {
     const channels = await fetchPlaylistChannels();
     lastCatalog = appendUniqueChannels(lastCatalog ?? [], channels);
-    return channels.find((c) => c.id === channelId)?.streamUrl ?? null;
+    lastChannelById = indexCatalogChannels(lastCatalog);
+    return lastChannelById.get(channelId)?.streamUrl ?? null;
   } catch {
     return null;
   }
 };
 
 const playlistHeadersOf = (channelId: string): Record<string, string> =>
-  lastCatalog?.find((c) => c.id === channelId)?.headers ?? {};
+  withDefaultLiveHeaders(lastChannelById.get(channelId)?.headers);
 
 const getStream = async (channelId: string): Promise<LiveStream> => {
   if (channelId.startsWith(IPTV_ID_PREFIX)) {
@@ -652,12 +713,20 @@ const getStream = async (channelId: string): Promise<LiveStream> => {
   const apiStream = parseStream(body);
   if (apiStream.embedUrl) {
     const deviceStream = await resolveFromEmbed(apiStream);
-    if (deviceStream) return deviceStream;
+    if (deviceStream) {
+      return {
+        ...deviceStream,
+        headers: withDefaultLiveHeaders(deviceStream.headers),
+      };
+    }
   }
   if (!apiStream.url) {
     throw new Error('The channel returned no playable stream.');
   }
-  return apiStream;
+  return {
+    ...apiStream,
+    headers: withDefaultLiveHeaders(apiStream.headers),
+  };
 };
 
 /** An env override renames the Philippine source, so saved ids must be mapped against it. */
@@ -729,6 +798,7 @@ export const formatEventTime = (event: LiveEpgEvent): string => {
 
 export const DaddyLiveService = {
   getCatalog,
+  refreshIfStale,
   getStream,
   getFavorites,
   toggleFavorite,

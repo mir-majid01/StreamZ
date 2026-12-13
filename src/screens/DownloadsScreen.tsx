@@ -27,6 +27,7 @@ import { Focusable } from '@/src/components/Focusable';
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { formatBytes, type DownloadJob } from '@/src/services/DownloadService';
+import { formatAudioTrackLabel } from '@/src/utils/audioTracks';
 import { TMDBService } from '@/src/services/TMDBService';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackParamList } from '@/src/navigation/types';
@@ -393,6 +394,9 @@ const EpisodeRow = ({
         </Heading>
         <Text size="xs" className="text-muted-foreground" numberOfLines={1}>
           {job.qualityLabel}
+          {job.audioLanguage
+            ? ` · ${formatAudioTrackLabel(job.audioLanguage)}`
+            : ''}
           {job.serverName ? ` · ${job.serverName}` : ''} · {sizeLabel(job)}
         </Text>
         <Text size="xs" className="mt-0.5 text-muted-foreground" numberOfLines={1}>
@@ -494,6 +498,9 @@ const DownloadRow = ({
           </Heading>
           <Text size="xs" className="text-muted-foreground">
             {job.qualityLabel}
+            {job.audioLanguage
+              ? ` · ${formatAudioTrackLabel(job.audioLanguage)}`
+              : ''}
           {job.serverName ? ` · ${job.serverName}` : ''} · {sizeLabel(job)}
           </Text>
           <Text size="xs" className="mt-0.5 text-muted-foreground">

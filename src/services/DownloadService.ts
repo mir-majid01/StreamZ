@@ -12,13 +12,17 @@ import {
 } from '@/src/services/playbackHeaders';
 import { STREAMFLIX_PLAYBACK_HEADERS } from '@/src/services/StreamflixService';
 import {
-  fetchHlsVariants,
+  buildLocalMasterPlaylist,
+  fetchHlsMasterInfo,
   fetchMediaPlaylist,
   isPreferredVariant,
   rewriteMediaPlaylist,
   toAbsoluteFilePlaylist,
+  type FetchedMediaPlaylist,
+  type HlsAudioRendition,
   type Variant,
 } from '@/src/utils/hlsVariants';
+import { normalizeAudioLanguageCode } from '@/src/utils/audioTracks';
 import {
   clearJobNotificationDedupe,
   computeDownloadPct,
@@ -88,6 +92,12 @@ export interface DownloadJob {
    * ISO 639-1 language requested for offline captions at enqueue time.
    * Empty/undefined means no subtitle download was requested.
    */
+  /** ISO 639-1 / label of the selected dubbed audio stream or rendition. */
+  audioLanguage?: string;
+  /** External HLS `#EXT-X-MEDIA:TYPE=AUDIO` URI selected for this job. */
+  audioRenditionUri?: string;
+  /** Human-readable name for the selected HLS audio rendition. */
+  audioRenditionName?: string;
   subtitleLanguage?: string;
   /** Local subtitle files written next to the video (default language). */
   subtitles?: LocalDownloadedSubtitle[];
@@ -118,6 +128,7 @@ export interface ResolveRequest {
 export interface ResolvedStream {
   videoUrl: string;
   isWebM: boolean;
+  headers?: Record<string, string>;
 }
 
 export type Resolver = (req: ResolveRequest) => Promise<ResolvedStream>;
@@ -143,6 +154,12 @@ export interface EnqueueOptions {
    * fall back to `inferKind(streamUri)`.
    */
   kind?: 'hls' | 'file';
+  /** Selected dub language label / ISO code for this download. */
+  audioLanguage?: string;
+  /** External HLS `#EXT-X-MEDIA:TYPE=AUDIO` playlist URI to bundle offline. */
+  audioRenditionUri?: string;
+  /** Human-readable rendition label for the bundled local master playlist. */
+  audioRenditionName?: string;
   /**
    * ISO 639-1 code for the offline subtitle language to bundle (typically
    * the user's Settings default). Empty/undefined skips subtitle download.
@@ -447,7 +464,26 @@ class DownloadServiceImpl {
     if (Platform.OS === 'android' && job.kind === 'hls' && job.localUri) {
       try {
         const playlist = new File(job.localUri);
-        const text = await playlist.text();
+        let text = await playlist.text();
+        if (text.includes('#EXT-X-STREAM-INF:')) {
+          const childNames = new Set<string>();
+          const matches = text.match(/\b[a-z0-9_-]+\.m3u8\b/gi) ?? [];
+          for (const m of matches) {
+            if (m !== 'local.m3u8') childNames.add(m);
+          }
+          for (const childName of childNames) {
+            const childFile = new File(job.localDir, childName);
+            if (!childFile.exists) continue;
+            const childText = await childFile.text();
+            const childAbs = toAbsoluteFilePlaylist(childText, childFile.uri);
+            const playableChildName = childName.replace(/\.m3u8$/i, '.file.m3u8');
+            const playableChild = new File(job.localDir, playableChildName);
+            if (playableChild.exists) playableChild.delete();
+            playableChild.create();
+            playableChild.write(childAbs);
+            text = text.split(childName).join(playableChildName);
+          }
+        }
         const absolute = toAbsoluteFilePlaylist(text, job.localUri);
         const playable = new File(job.localDir, 'local.file.m3u8');
         if (playable.exists) playable.delete();
@@ -510,6 +546,10 @@ class DownloadServiceImpl {
           serverName: opts.serverName ?? existing.serverName,
           server: opts.server,
           serverId: opts.server.id,
+          audioLanguage: opts.audioLanguage?.trim() || existing.audioLanguage,
+          audioRenditionUri: opts.audioRenditionUri ?? existing.audioRenditionUri,
+          audioRenditionName:
+            opts.audioRenditionName ?? existing.audioRenditionName,
           subtitleLanguage:
             opts.subtitleLanguage?.trim() || existing.subtitleLanguage,
           error: undefined,
@@ -548,6 +588,9 @@ class DownloadServiceImpl {
       bytesWritten: 0,
       totalBytes: 0,
       localDir,
+      audioLanguage: opts.audioLanguage?.trim() || undefined,
+      audioRenditionUri: opts.audioRenditionUri,
+      audioRenditionName: opts.audioRenditionName,
       subtitleLanguage: opts.subtitleLanguage?.trim() || undefined,
       headers: opts.headers ?? buildHeaders(opts.server.url, opts.server.resolver),
       serverId: opts.server.id,
@@ -705,6 +748,9 @@ class DownloadServiceImpl {
         this.updateJob(id, {
           streamUri,
           kind: opts.kind ?? inferKind(streamUri),
+          headers: resolved.headers
+            ? { ...job.headers, ...resolved.headers }
+            : job.headers,
         });
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
@@ -903,25 +949,59 @@ class DownloadServiceImpl {
     const job = this.jobs.get(id);
     if (!job) return;
 
-    // 1) Fetch master playlist and pick variant.
+    // 1) Fetch master playlist and pick variant + optional demuxed audio track.
     let variantUri = masterUri;
-    let variants: Variant[] = [];
+    let chosenVariant: Variant | null = null;
+    let chosenAudio: HlsAudioRendition | null = null;
     try {
-      variants = await fetchHlsVariants(masterUri, job.headers);
-      if (variants.length) {
-        const closest = pickClosest(variants, qualityHeight);
-        if (closest) variantUri = closest.uri;
+      const masterInfo = await fetchHlsMasterInfo(masterUri, job.headers);
+      if (masterInfo.variants.length) {
+        chosenVariant = pickClosest(masterInfo.variants, qualityHeight);
+        if (chosenVariant) variantUri = chosenVariant.uri;
+      }
+      if (job.audioRenditionUri) {
+        chosenAudio =
+          masterInfo.audioRenditions.find(
+            (r) => r.uri === job.audioRenditionUri,
+          ) ?? {
+            groupId: chosenVariant?.audioGroupId ?? 'aud',
+            name: job.audioRenditionName ?? job.audioLanguage ?? 'Audio',
+            language: job.audioLanguage,
+            uri: job.audioRenditionUri,
+            isDefault: true,
+            autoselect: true,
+          };
+      } else if (
+        masterInfo.audioRenditions.length > 0 &&
+        (chosenVariant?.audioGroupId ||
+          masterInfo.audioRenditions.some((r) => Boolean(r.uri)))
+      ) {
+        const pool = masterInfo.audioRenditions.filter(
+          (r) =>
+            Boolean(r.uri) &&
+            (!chosenVariant?.audioGroupId ||
+              r.groupId === chosenVariant.audioGroupId),
+        );
+        const prefNorm = normalizeAudioLanguageCode(job.audioLanguage);
+        chosenAudio =
+          (prefNorm
+            ? pool.find(
+                (r) =>
+                  normalizeAudioLanguageCode(r.language) === prefNorm ||
+                  normalizeAudioLanguageCode(r.name) === prefNorm,
+              )
+            : undefined) ??
+          pool.find((r) => r.isDefault) ??
+          pool[0] ??
+          null;
       }
     } catch (e) {
-      log('fetchHlsVariants failed', e);
+      log('fetchHlsMasterInfo failed', e);
     }
     if (this.cancelled.has(id)) return;
     this.updateJob(id, { variantUri });
 
-    // 2) Fetch media playlist. `fetchMediaPlaylist` returns the raw text
-    // alongside the parsed data so step 6 can rewrite the playlist without
-    // a second (potentially-hanging) network round trip — which is what was
-    // leaving jobs stuck at 100%.
+    // 2) Fetch video media playlist (and demuxed audio media playlist if any).
     const media = await fetchMediaPlaylist(variantUri, job.headers);
     if (!media.segments.length) {
       this.updateJob(id, {
@@ -931,7 +1011,19 @@ class DownloadServiceImpl {
       return;
     }
 
-    const unsupported = media.keys.find((k) => {
+    let audioMedia: FetchedMediaPlaylist | null = null;
+    if (chosenAudio?.uri && chosenAudio.uri !== variantUri) {
+      const fetchedAudio = await fetchMediaPlaylist(
+        chosenAudio.uri,
+        job.headers,
+      );
+      if (fetchedAudio.segments.length > 0) {
+        audioMedia = fetchedAudio;
+      }
+    }
+
+    const allKeys = [...media.keys, ...(audioMedia?.keys ?? [])];
+    const unsupported = allKeys.find((k) => {
       const method = k.method.toUpperCase();
       return method !== 'AES-128' && method !== 'NONE';
     });
@@ -943,9 +1035,7 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 3) Build the URL map (remote URI → relative path next to local.m3u8)
-    // and prepare the segments folder. Relative paths work for both the iOS
-    // loopback HTTP server and Android file:// HLS.
+    // 3) Build URL maps and prepare the segments folder.
     const segmentsDirUri = `${job.localDir}/segments`;
     try {
       new Directory(segmentsDirUri).create({ intermediates: true });
@@ -961,52 +1051,66 @@ class DownloadServiceImpl {
     };
 
     const urlMap = new Map<string, string>();
+    const sidecars: { uri: string; destRel: string; kind: 'init' | 'key' }[] = [];
+    const segmentTasks: { uri: string; destRel: string }[] = [];
 
     media.mapInits.forEach((uri, i) => {
-      urlMap.set(uri, `segments/init-${i}.${extForUrl(uri, 'mp4')}`);
+      const rel = `segments/init-${i}.${extForUrl(uri, 'mp4')}`;
+      urlMap.set(uri, rel);
+      sidecars.push({ uri, destRel: rel, kind: 'init' });
     });
     media.keys.forEach((k, i) => {
-      urlMap.set(k.uri, `segments/key-${i}.bin`);
+      const rel = `segments/key-${i}.bin`;
+      urlMap.set(k.uri, rel);
+      sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
     });
     media.segments.forEach((seg, idx) => {
-      urlMap.set(seg.uri, `segments/${pad(idx)}.${extForUrl(seg.uri, 'ts')}`);
+      const rel = `segments/${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+      urlMap.set(seg.uri, rel);
+      segmentTasks.push({ uri: seg.uri, destRel: rel });
     });
 
-    // Reset progress counters — `markSegmentComplete` is idempotent and
-    // will re-tally as segments (already on disk or freshly downloaded)
-    // flow through it. No full-playlist HEAD probe: that stampeded the CDN
-    // (~12 concurrent hits) and triggered 403/429 on the real downloads.
+    let audioUrlMap: Map<string, string> | null = null;
+    if (audioMedia) {
+      const map = new Map<string, string>();
+      audioMedia.mapInits.forEach((uri, i) => {
+        const rel = `segments/aud-init-${i}.${extForUrl(uri, 'mp4')}`;
+        map.set(uri, rel);
+        sidecars.push({ uri, destRel: rel, kind: 'init' });
+      });
+      audioMedia.keys.forEach((k, i) => {
+        const rel = `segments/aud-key-${i}.bin`;
+        map.set(k.uri, rel);
+        sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
+      });
+      audioMedia.segments.forEach((seg, idx) => {
+        const rel = `segments/aud-${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+        map.set(seg.uri, rel);
+        segmentTasks.push({ uri: seg.uri, destRel: rel });
+      });
+      audioUrlMap = map;
+    }
+
+    // Reset progress counters — `markSegmentComplete` is idempotent.
     this.updateJob(id, {
       status: 'downloading',
-      totalSegments: media.segments.length,
+      totalSegments: segmentTasks.length,
       completedSegments: 0,
       completedSegmentIndices: [],
       bytesWritten: 0,
       totalBytes: 0,
     });
 
-    // 4) Download every sidecar (every init + every rotated key) first.
-    for (const uri of media.mapInits) {
-      const ok = await this.downloadSidecar(id, uri, absLocal(urlMap.get(uri)!));
+    // 4) Download every sidecar (init + key) first.
+    for (const sc of sidecars) {
+      const ok = await this.downloadSidecar(id, sc.uri, absLocal(sc.destRel));
       if (!ok) {
         this.updateJob(id, {
           status: 'failed',
-          error: 'Failed to download HLS init segment',
-        });
-        return;
-      }
-      if (this.cancelled.has(id)) return;
-    }
-    for (const k of media.keys) {
-      const ok = await this.downloadSidecar(
-        id,
-        k.uri,
-        absLocal(urlMap.get(k.uri)!),
-      );
-      if (!ok) {
-        this.updateJob(id, {
-          status: 'failed',
-          error: 'Failed to download HLS encryption key',
+          error:
+            sc.kind === 'key'
+              ? 'Failed to download HLS encryption key'
+              : 'Failed to download HLS init segment',
         });
         return;
       }
@@ -1014,21 +1118,19 @@ class DownloadServiceImpl {
     }
 
     // 5) Segments — concurrent with a small pool.
-    const queue = media.segments.map((seg, idx) => ({ seg, idx }));
     let cursor = 0;
 
     const runner = async () => {
-      while (cursor < queue.length) {
+      while (cursor < segmentTasks.length) {
         if (this.cancelled.has(id)) return;
         const my = cursor++;
-        const entry = queue[my];
-        const rel = urlMap.get(entry.seg.uri)!;
-        await this.downloadOneSegment(id, my, entry.seg.uri, absLocal(rel));
+        const entry = segmentTasks[my];
+        await this.downloadOneSegment(id, my, entry.uri, absLocal(entry.destRel));
       }
     };
 
     const workers = Array.from(
-      { length: Math.min(SEGMENT_CONCURRENCY, queue.length) },
+      { length: Math.min(SEGMENT_CONCURRENCY, segmentTasks.length) },
       () => runner(),
     );
     await Promise.all(workers);
@@ -1037,7 +1139,7 @@ class DownloadServiceImpl {
 
     const jobAfter = this.jobs.get(id);
     if (!jobAfter) return;
-    if (jobAfter.completedSegments < media.segments.length) {
+    if (jobAfter.completedSegments < segmentTasks.length) {
       this.updateJob(id, {
         status: 'failed',
         error: 'Some segments failed',
@@ -1045,15 +1147,10 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 6) Rewrite playlist to relative local paths and save as local.m3u8.
-    // Reuses the raw text captured in step 2 — the network is *not* touched
-    // here, so a stale/hung CDN cannot leave the job stuck at 100%.
+    // 6) Rewrite playlist(s) to relative local paths and save local.m3u8.
     try {
-      const { playlist: rewritten, leftoverRemoteUris } = rewriteMediaPlaylist(
-        media.rawText,
-        variantUri,
-        urlMap,
-      );
+      const { playlist: rewrittenVideo, leftoverRemoteUris } =
+        rewriteMediaPlaylist(media.rawText, variantUri, urlMap);
       if (leftoverRemoteUris.length) {
         const sample = leftoverRemoteUris[0];
         this.updateJob(id, {
@@ -1065,14 +1162,66 @@ class DownloadServiceImpl {
         });
         return;
       }
-      const localPlaylist = new File(job.localDir, 'local.m3u8');
-      if (localPlaylist.exists) localPlaylist.delete();
-      localPlaylist.create();
-      localPlaylist.write(rewritten);
-      this.updateJob(id, {
-        status: 'completed',
-        localUri: localPlaylist.uri,
-      });
+
+      if (audioMedia && audioUrlMap && chosenAudio?.uri) {
+        const {
+          playlist: rewrittenAudio,
+          leftoverRemoteUris: audioLeftover,
+        } = rewriteMediaPlaylist(
+          audioMedia.rawText,
+          chosenAudio.uri,
+          audioUrlMap,
+        );
+        if (audioLeftover.length) {
+          this.updateJob(id, {
+            status: 'failed',
+            error: `Audio playlist still references remote: ${audioLeftover[0]}`,
+          });
+          return;
+        }
+        const videoPlaylist = new File(job.localDir, 'video.m3u8');
+        if (videoPlaylist.exists) videoPlaylist.delete();
+        videoPlaylist.create();
+        videoPlaylist.write(rewrittenVideo);
+
+        const audioPlaylist = new File(job.localDir, 'audio.m3u8');
+        if (audioPlaylist.exists) audioPlaylist.delete();
+        audioPlaylist.create();
+        audioPlaylist.write(rewrittenAudio);
+
+        const masterText = buildLocalMasterPlaylist({
+          videoRelUri: 'video.m3u8',
+          width: chosenVariant?.width,
+          height: chosenVariant?.height,
+          bandwidth: chosenVariant?.bandwidth,
+          codecs: chosenVariant?.codecs,
+          audioTracks: [
+            {
+              relUri: 'audio.m3u8',
+              name: chosenAudio.name || 'Audio',
+              language: chosenAudio.language || job.audioLanguage,
+              isDefault: true,
+            },
+          ],
+        });
+        const localMaster = new File(job.localDir, 'local.m3u8');
+        if (localMaster.exists) localMaster.delete();
+        localMaster.create();
+        localMaster.write(masterText);
+        this.updateJob(id, {
+          status: 'completed',
+          localUri: localMaster.uri,
+        });
+      } else {
+        const localPlaylist = new File(job.localDir, 'local.m3u8');
+        if (localPlaylist.exists) localPlaylist.delete();
+        localPlaylist.create();
+        localPlaylist.write(rewrittenVideo);
+        this.updateJob(id, {
+          status: 'completed',
+          localUri: localPlaylist.uri,
+        });
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       this.updateJob(id, {

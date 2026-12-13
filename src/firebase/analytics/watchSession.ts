@@ -113,6 +113,16 @@ export class WatchSessionRecorder {
     this.enqueue('update');
   }
 
+  /**
+   * Persist progress immediately (e.g. when the app backgrounds) without finalizing
+   * or double-counting daily stats so killed background tasks keep their watch time.
+   */
+  flushNow(): void {
+    if (this.closed || !this.opened) return;
+    this.lastFlushAt = Date.now();
+    this.enqueue('update');
+  }
+
   finalize(): void {
     if (this.closed) return;
     this.closed = true;

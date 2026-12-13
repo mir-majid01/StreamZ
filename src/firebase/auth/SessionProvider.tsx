@@ -316,7 +316,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (decision !== 'ready' && decision !== 'offlineCached') return;
     return startPresenceHeartbeat();
-  }, [decision]);
+  }, [decision, uid]);
 
   const value: SessionValue = {
     decision,

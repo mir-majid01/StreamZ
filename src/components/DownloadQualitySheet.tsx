@@ -1,6 +1,12 @@
 import { useState, useEffect } from 'react';
 import { ScrollView, StyleSheet } from 'react-native';
-import { ChevronLeft, ChevronRight, Layers, Server } from 'lucide-react-native';
+import {
+  AudioLines,
+  ChevronLeft,
+  ChevronRight,
+  Layers,
+  Server,
+} from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { Text } from '@/components/ui/text';
@@ -11,21 +17,45 @@ import { Icon } from '@/components/ui/icon';
 import { Spinner } from '@/components/ui/spinner';
 import { Focusable } from '@/src/components/Focusable';
 import type { PlaybackServer } from '@/src/hooks/useServers';
-import type { Variant } from '@/src/utils/hlsVariants';
+import {
+  formatAudioTrackLabel,
+  getAudioLanguageLabel,
+  normalizeAudioLanguageCode,
+} from '@/src/utils/audioTracks';
+import type { HlsAudioRendition, Variant } from '@/src/utils/hlsVariants';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
 export interface DownloadQualityChoice {
   height: number;
   label: string;
   bandwidth?: number;
+  audioRenditionUri?: string;
+  audioRenditionName?: string;
+  audioLanguage?: string;
 }
 
 export interface DownloadStreamflixSourceOption {
   id: string;
   name: string;
+  language?: string;
+  verified?: boolean;
 }
 
-type PickingPane = 'server' | 'source' | null;
+export const audioRenditionKey = (
+  r: HlsAudioRendition,
+  idx: number,
+): string => r.uri || `${r.groupId}:${r.name}:${r.language ?? ''}:${idx}`;
+
+const formatRenditionLabel = (r: HlsAudioRendition): string => {
+  const lang = r.language ? getAudioLanguageLabel(r.language) : '';
+  const name = r.name ? formatAudioTrackLabel(r.name) : '';
+  if (lang && name && lang.toLowerCase() !== name.toLowerCase()) {
+    return `${lang} (${name})`;
+  }
+  return lang || name || 'Default audio';
+};
+
+type PickingPane = 'server' | 'source' | 'audio' | null;
 
 interface DownloadQualitySheetProps {
   visible: boolean;
@@ -36,8 +66,14 @@ interface DownloadQualitySheetProps {
   streamflixSources?: DownloadStreamflixSourceOption[];
   selectedStreamflixSourceId?: string | null;
   onSelectStreamflixSource?: (id: string) => void;
+  verifiedSourceIds?: ReadonlySet<string>;
   /** Show the Source row even before the Streamflix list arrives. */
   showStreamflixSourcePicker?: boolean;
+  /** Demuxed HLS audio renditions (`#EXT-X-MEDIA:TYPE=AUDIO`) if advertised. */
+  audioRenditions?: HlsAudioRendition[];
+  selectedAudioRenditionKey?: string | null;
+  onSelectAudioRendition?: (key: string) => void;
+  preferredAudioLanguage?: string;
   /** HLS variants, or an empty list for single-source MP4/MKV streams. */
   variants: Variant[];
   resolving: boolean;
@@ -61,7 +97,12 @@ export const DownloadQualitySheet = ({
   streamflixSources = [],
   selectedStreamflixSourceId,
   onSelectStreamflixSource,
+  verifiedSourceIds,
   showStreamflixSourcePicker = false,
+  audioRenditions = [],
+  selectedAudioRenditionKey,
+  onSelectAudioRendition,
+  preferredAudioLanguage,
   variants,
   resolving,
   resolveError,
@@ -85,13 +126,52 @@ export const DownloadQualitySheet = ({
     showStreamflixSourcePicker ||
     (streamflixSources.length > 0 && !!onSelectStreamflixSource);
 
+  const preferredNorm = normalizeAudioLanguageCode(preferredAudioLanguage);
+  const resolvedAudioEntry =
+    audioRenditions.length > 0
+      ? (() => {
+          const keyed = selectedAudioRenditionKey
+            ? audioRenditions.findIndex(
+                (r, idx) => audioRenditionKey(r, idx) === selectedAudioRenditionKey,
+              )
+            : -1;
+          if (keyed >= 0) {
+            return { rendition: audioRenditions[keyed], idx: keyed };
+          }
+          if (preferredNorm) {
+            const prefIdx = audioRenditions.findIndex(
+              (r) =>
+                normalizeAudioLanguageCode(r.language) === preferredNorm ||
+                normalizeAudioLanguageCode(r.name) === preferredNorm,
+            );
+            if (prefIdx >= 0) {
+              return { rendition: audioRenditions[prefIdx], idx: prefIdx };
+            }
+          }
+          const defIdx = audioRenditions.findIndex((r) => r.isDefault);
+          const idx = defIdx >= 0 ? defIdx : 0;
+          return { rendition: audioRenditions[idx], idx };
+        })()
+      : null;
+
   const close = () => {
     setPicking(null);
     onClose();
   };
 
   const paneTitle =
-    picking === 'server' ? 'Server' : picking === 'source' ? 'Source' : null;
+    picking === 'server'
+      ? 'Server'
+      : picking === 'source'
+        ? 'Source & Language'
+        : picking === 'audio'
+          ? 'Audio Language'
+          : null;
+
+  const activeAudioLang =
+    resolvedAudioEntry?.rendition.language ??
+    resolvedAudioEntry?.rendition.name ??
+    selectedStreamflixSource?.language;
 
   // If no HLS variants were found, still surface a single actionable option
   // so nothing is downloaded silently.
@@ -100,8 +180,19 @@ export const DownloadQualitySheet = ({
         height: v.height,
         label: v.label,
         bandwidth: v.bandwidth,
+        audioRenditionUri: resolvedAudioEntry?.rendition.uri,
+        audioRenditionName: resolvedAudioEntry?.rendition.name,
+        audioLanguage: activeAudioLang,
       }))
-    : [{ height: 0, label: 'Source (best available)' }];
+    : [
+        {
+          height: 0,
+          label: 'Source (best available)',
+          audioRenditionUri: resolvedAudioEntry?.rendition.uri,
+          audioRenditionName: resolvedAudioEntry?.rendition.name,
+          audioLanguage: activeAudioLang,
+        },
+      ];
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -159,30 +250,90 @@ export const DownloadQualitySheet = ({
             </VStack>
           ) : picking === 'source' ? (
             <VStack space="xs">
-              {streamflixSources.map((s, idx) => (
-                <Focusable
-                  key={s.id}
-                  hasTVPreferredFocus={idx === 0}
-                  onPress={() => {
-                    onSelectStreamflixSource?.(s.id);
-                    setPicking(null);
-                  }}
-                  className={`rounded-md px-3 py-3 ${
-                    s.id === selectedStreamflixSourceId ? 'bg-primary/20' : ''
-                  }`}
-                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-                >
-                  <Text
-                    className={
-                      s.id === selectedStreamflixSourceId
-                        ? 'font-semibold text-foreground'
-                        : 'text-muted-foreground'
-                    }
+              {streamflixSources.map((s, idx) => {
+                const isSelected = s.id === selectedStreamflixSourceId;
+                const isReady = Boolean(verifiedSourceIds?.has(s.id) || s.verified);
+                const lang = s.language ? formatAudioTrackLabel(s.language) : null;
+                return (
+                  <Focusable
+                    key={s.id}
+                    hasTVPreferredFocus={idx === 0}
+                    onPress={() => {
+                      onSelectStreamflixSource?.(s.id);
+                      setPicking(null);
+                    }}
+                    className={`rounded-md px-3 py-3 ${
+                      isSelected ? 'bg-primary/20' : ''
+                    }`}
+                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
                   >
-                    {s.name}
-                  </Text>
-                </Focusable>
-              ))}
+                    <HStack className="items-center justify-between" space="sm">
+                      <Text
+                        className={
+                          isSelected
+                            ? 'flex-1 font-semibold text-foreground'
+                            : 'flex-1 text-muted-foreground'
+                        }
+                        numberOfLines={1}
+                      >
+                        {s.name}
+                      </Text>
+                      <HStack className="items-center" space="xs">
+                        {lang ? (
+                          <Box className="rounded bg-white/10 px-2 py-0.5">
+                            <Text size="xs" className="font-medium text-foreground">
+                              {lang}
+                            </Text>
+                          </Box>
+                        ) : null}
+                        {isReady ? (
+                          <Text size="xs" className="text-emerald-400">
+                            Ready
+                          </Text>
+                        ) : null}
+                      </HStack>
+                    </HStack>
+                  </Focusable>
+                );
+              })}
+            </VStack>
+          ) : picking === 'audio' ? (
+            <VStack space="xs">
+              {audioRenditions.map((r, idx) => {
+                const key = audioRenditionKey(r, idx);
+                const selected = resolvedAudioEntry?.idx === idx;
+                return (
+                  <Focusable
+                    key={key}
+                    hasTVPreferredFocus={idx === 0}
+                    onPress={() => {
+                      onSelectAudioRendition?.(key);
+                      setPicking(null);
+                    }}
+                    className={`rounded-md px-3 py-3 ${
+                      selected ? 'bg-primary/20' : ''
+                    }`}
+                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                  >
+                    <HStack className="items-center justify-between" space="sm">
+                      <Text
+                        className={
+                          selected
+                            ? 'font-semibold text-foreground'
+                            : 'text-muted-foreground'
+                        }
+                      >
+                        {formatRenditionLabel(r)}
+                      </Text>
+                      {r.isDefault ? (
+                        <Text size="xs" className="text-muted-foreground">
+                          Default
+                        </Text>
+                      ) : null}
+                    </HStack>
+                  </Focusable>
+                );
+              })}
             </VStack>
           ) : (
             <VStack space="md">
@@ -223,11 +374,41 @@ export const DownloadQualitySheet = ({
                       <Icon as={Layers} className="text-foreground" />
                       <VStack>
                         <Text size="xs" className="text-muted-foreground">
-                          Source
+                          Source & Language
                         </Text>
                         <Text className="font-semibold text-foreground">
-                          {selectedStreamflixSource?.name ??
-                            (resolving ? 'Finding sources…' : 'Choose a source')}
+                          {selectedStreamflixSource
+                            ? selectedStreamflixSource.language
+                              ? `${selectedStreamflixSource.name} · ${formatAudioTrackLabel(selectedStreamflixSource.language)}`
+                              : selectedStreamflixSource.name
+                            : resolving
+                              ? 'Finding sources…'
+                              : 'Choose a source'}
+                        </Text>
+                      </VStack>
+                    </HStack>
+                    <Icon as={ChevronRight} className="text-muted-foreground" />
+                  </HStack>
+                </Focusable>
+              )}
+
+              {audioRenditions.length > 0 && (
+                <Focusable
+                  onPress={() => setPicking('audio')}
+                  className="rounded-md"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                >
+                  <HStack className="items-center justify-between rounded-md px-3 py-3">
+                    <HStack className="items-center" space="sm">
+                      <Icon as={AudioLines} className="text-foreground" />
+                      <VStack>
+                        <Text size="xs" className="text-muted-foreground">
+                          Audio track
+                        </Text>
+                        <Text className="font-semibold text-foreground">
+                          {resolvedAudioEntry
+                            ? formatRenditionLabel(resolvedAudioEntry.rendition)
+                            : 'Default'}
                         </Text>
                       </VStack>
                     </HStack>

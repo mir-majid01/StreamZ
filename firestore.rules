@@ -131,9 +131,10 @@ service cloud.firestore {
         ]);
 
       allow update: if (
-        // Presence heartbeat — the one write that needs no entitlement behind it.
+        // Presence heartbeat & benign profile/telemetry fields — nothing entitlement-related.
         isOwner(uid)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastActiveAt'])
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['lastActiveAt', 'appVersion', 'lastLoginAt', 'displayName', 'photoURL'])
       ) || (
         // An activation. `role` is absent from the list on purpose: a client that could
         // write it could promote itself, and these rules are the only thing standing

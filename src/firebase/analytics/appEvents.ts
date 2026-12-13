@@ -1,7 +1,16 @@
-import { AppState } from 'react-native';
-import { doc, getFirestore, updateDoc } from '@react-native-firebase/firestore';
+import { AppState, Platform } from 'react-native';
+import {
+  doc,
+  getDoc,
+  getFirestore,
+  setDoc,
+  updateDoc,
+} from '@react-native-firebase/firestore';
+import { getAuth } from '@react-native-firebase/auth';
 import { logEvent, getAnalytics } from '@react-native-firebase/analytics';
 import { currentUserUid } from '@/src/firebase/init';
+import { getInstallationId } from '@/src/firebase/installation/installationId';
+import { getAppVersion } from '@/src/utils/appVersion';
 
 /**
  * App-level telemetry: a presence heartbeat in Firestore and a handful of Firebase
@@ -18,11 +27,45 @@ import { currentUserUid } from '@/src/firebase/init';
 const PRESENCE_INTERVAL_MS = 5 * 60_000;
 
 let lastPingAt = 0;
+let deviceSyncedUid: string | null = null;
+
+const deviceModelLabel = (): string => {
+  const c = Platform.constants as { Model?: string; Brand?: string } | undefined;
+  const model = [c?.Brand, c?.Model].filter(Boolean).join(' ').trim();
+  return model || Platform.OS;
+};
 
 /**
- * Writes `users/{uid}.lastActiveAt` and nothing else. That narrow field list is deliberate:
- * the rules permit exactly this one key to change, so a compromised telemetry path cannot
- * also flip a subscription status.
+ * Ensures pre-migration accounts or manually seeded admin users have a `/devices`
+ * document so the admin console reflects active devices & app versions accurately.
+ */
+const syncDeviceRegistrationIfMissing = async (uid: string): Promise<void> => {
+  if (deviceSyncedUid === uid) return;
+  try {
+    const installationId = await getInstallationId();
+    const db = getFirestore();
+    const ref = doc(db, 'devices', `${uid}__${installationId}`);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        installationId,
+        deviceModel: deviceModelLabel(),
+        appVersion: getAppVersion(),
+        activatedAt: Date.now(),
+        rotatedAt: null,
+      });
+    }
+    deviceSyncedUid = uid;
+  } catch {
+    // Advisory backfill — never disturb playback or sign-in.
+  }
+};
+
+/**
+ * Writes `users/{uid}.lastActiveAt` (plus benign telemetry fields `appVersion`,
+ * `displayName`, `photoURL` when allowed by rules, falling back to `lastActiveAt`
+ * alone against older deployed rule sets) and backfills missing device docs.
  */
 export const pingPresence = async (force = false): Promise<void> => {
   const uid = currentUserUid();
@@ -30,20 +73,50 @@ export const pingPresence = async (force = false): Promise<void> => {
   const now = Date.now();
   if (!force && now - lastPingAt < PRESENCE_INTERVAL_MS) return;
   lastPingAt = now;
+  const db = getFirestore();
+  const userRef = doc(db, 'users', uid);
+  const authUser = (() => {
+    try {
+      return getAuth().currentUser;
+    } catch {
+      return null;
+    }
+  })();
+  const extendedPayload: Record<string, unknown> = {
+    lastActiveAt: now,
+    appVersion: getAppVersion(),
+  };
+  if (authUser?.displayName) extendedPayload.displayName = authUser.displayName;
+  if (authUser?.photoURL) extendedPayload.photoURL = authUser.photoURL;
+
   try {
-    await updateDoc(doc(getFirestore(), 'users', uid), { lastActiveAt: now });
+    await updateDoc(userRef, extendedPayload);
   } catch {
-    // Presence is advisory. A refusal or an offline device is not an error a user can act on.
+    try {
+      await updateDoc(userRef, { lastActiveAt: now });
+    } catch {
+      // Presence is advisory. A refusal or an offline device is not an error a user can act on.
+    }
   }
+  void syncDeviceRegistrationIfMissing(uid);
 };
 
-/** Starts the heartbeat on mount and on every return to the foreground. */
+/**
+ * Starts the presence heartbeat immediately, on every return to foreground, and
+ * periodically every 5 minutes during long foreground viewing sessions.
+ */
 export const startPresenceHeartbeat = (): (() => void) => {
-  void pingPresence();
+  void pingPresence(true);
   const sub = AppState.addEventListener('change', (state) => {
     if (state === 'active') void pingPresence();
   });
-  return () => sub.remove();
+  const timer = setInterval(() => {
+    if (AppState.currentState === 'active') void pingPresence();
+  }, PRESENCE_INTERVAL_MS);
+  return () => {
+    sub.remove();
+    clearInterval(timer);
+  };
 };
 
 type EventParams = Record<string, string | number | boolean | null>;

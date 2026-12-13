@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BackHandler, StyleSheet, View, useWindowDimensions } from 'react-native';
 import Svg, {
-  Circle,
   Defs,
   LinearGradient as SvgLinearGradient,
   RadialGradient,
@@ -78,109 +77,53 @@ const checkPolicySafe = async (): Promise<UpdateDecision | null> => {
 const infoFromPolicy = (policy: ReleasePolicy, verdict: UpdateVerdict): UpdateInfo =>
   policyUpdateInfo(policy, verdict, installedReleaseVersion());
 
-const PROGRESS_TRACK_WIDTH = 160;
-const PROGRESS_BEAM_WIDTH = 76;
+const PROGRESS_TRACK_WIDTH = 148;
+const PROGRESS_BEAM_WIDTH = 68;
 
 /**
- * Slow counter-drifting architectural halo rings + soft studio spotlight
- * framing the splash emblem. Never mounted under reduce-motion.
+ * Calm anamorphic cinema projection backdrop + soft radial stage veil framing
+ * the ident without distracting spinning rings. Never mounted under reduce-motion.
  */
-const SplashStudioRings = () => {
+const SplashProjectionBackdrop = () => {
   const { width, height } = useWindowDimensions();
-  const outerSize = Math.round(Math.min(width, height) * 0.96);
-  const innerSize = Math.round(outerSize * 0.72);
-  const cw = useSharedValue(0);
-  const ccw = useSharedValue(0);
+  const stageHeight = Math.round(height * 0.72);
+  const pulse = useSharedValue(0.85);
 
   useEffect(() => {
-    cw.value = withRepeat(
-      withTiming(360, { duration: 16000, easing: Easing.linear }),
+    pulse.value = withRepeat(
+      withTiming(1, { duration: 3200, easing: Easing.inOut(Easing.sin) }),
       -1,
-      false,
+      true,
     );
-    ccw.value = withRepeat(
-      withTiming(-360, { duration: 24000, easing: Easing.linear }),
-      -1,
-      false,
-    );
-  }, [cw, ccw]);
+  }, [pulse]);
 
-  const outerStyle = useAnimatedStyle(() => ({
-    transform: [{ rotate: `${cw.value}deg` }],
+  const stageStyle = useAnimatedStyle(() => ({
+    opacity: pulse.value,
   }));
-  const innerStyle = useAnimatedStyle(() => ({
-    transform: [{ rotate: `${ccw.value}deg` }],
-  }));
-
-  const rOuter = outerSize / 2 - 2;
-  const cOuter = 2 * Math.PI * rOuter;
-  const rInner = innerSize / 2 - 2;
-  const cInner = 2 * Math.PI * rInner;
 
   return (
-    <View style={styles.ringsLayer} pointerEvents="none">
-      <Svg width={outerSize} height={outerSize} style={styles.centeredSvg} accessible={false}>
+    <Animated.View style={[styles.backdropLayer, stageStyle]} pointerEvents="none">
+      <Svg width={width} height={height} accessible={false}>
         <Defs>
-          <RadialGradient id="studioSpot" cx="0.5" cy="0.5" r="0.5">
+          <SvgLinearGradient id="cinemaProjectionBeam" x1="0.5" y1="0" x2="0.5" y2="1">
+            <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.11} />
+            <Stop offset="0.38" stopColor={BRAND_COLOR.primary} stopOpacity={0.05} />
+            <Stop offset="1" stopColor="#050505" stopOpacity={0} />
+          </SvgLinearGradient>
+          <RadialGradient id="cinemaStageAura" cx="0.5" cy="0.46" r="0.48">
             <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0.14} />
             <Stop offset="0.55" stopColor={MARK_RAMP.deep} stopOpacity={0.05} />
-            <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
+            <Stop offset="1" stopColor="#050505" stopOpacity={0} />
           </RadialGradient>
         </Defs>
-        <Circle cx={outerSize / 2} cy={outerSize / 2} r={outerSize / 2} fill="url(#studioSpot)" />
+        <Rect x={0} y={0} width={width} height={stageHeight} fill="url(#cinemaProjectionBeam)" />
+        <Rect x={0} y={0} width={width} height={height} fill="url(#cinemaStageAura)" />
       </Svg>
-
-      <Animated.View style={[styles.centeredSvg, outerStyle]}>
-        <Svg width={outerSize} height={outerSize} accessible={false}>
-          <Circle
-            cx={outerSize / 2}
-            cy={outerSize / 2}
-            r={rOuter}
-            stroke="rgba(255,255,255,0.045)"
-            strokeWidth={1}
-            fill="none"
-          />
-          <Circle
-            cx={outerSize / 2}
-            cy={outerSize / 2}
-            r={rOuter}
-            stroke="rgba(229,9,20,0.22)"
-            strokeWidth={1.25}
-            strokeLinecap="round"
-            strokeDasharray={`${cOuter * 0.16} ${cOuter * 0.84}`}
-            fill="none"
-          />
-        </Svg>
-      </Animated.View>
-
-      <Animated.View style={[styles.centeredSvg, innerStyle]}>
-        <Svg width={innerSize} height={innerSize} accessible={false}>
-          <Circle
-            cx={innerSize / 2}
-            cy={innerSize / 2}
-            r={rInner}
-            stroke="rgba(255,255,255,0.04)"
-            strokeWidth={1}
-            strokeDasharray="3 9"
-            fill="none"
-          />
-          <Circle
-            cx={innerSize / 2}
-            cy={innerSize / 2}
-            r={rInner}
-            stroke="rgba(255,59,82,0.18)"
-            strokeWidth={1.25}
-            strokeLinecap="round"
-            strokeDasharray={`${cInner * 0.12} ${cInner * 0.88}`}
-            fill="none"
-          />
-        </Svg>
-      </Animated.View>
-    </View>
+    </Animated.View>
   );
 };
 
-/** Smooth sweeping crimson light beam inside a subtle capsule track. */
+/** Smooth sweeping crimson light beam inside a razor-thin 2px horizon track. */
 const SplashProgressTrack = ({ reduced }: { reduced: boolean }) => {
   const sweep = useSharedValue(0);
 
@@ -190,7 +133,7 @@ const SplashProgressTrack = ({ reduced }: { reduced: boolean }) => {
       return;
     }
     sweep.value = withRepeat(
-      withTiming(1, { duration: 1450, easing: Easing.inOut(Easing.sin) }),
+      withTiming(1, { duration: 1550, easing: Easing.inOut(Easing.sin) }),
       -1,
       true,
     );
@@ -205,13 +148,13 @@ const SplashProgressTrack = ({ reduced }: { reduced: boolean }) => {
   return (
     <View style={styles.trackShell}>
       <Animated.View style={[styles.trackBeam, beamStyle]}>
-        <Svg width={PROGRESS_BEAM_WIDTH} height={4} accessible={false}>
+        <Svg width={PROGRESS_BEAM_WIDTH} height={2} accessible={false}>
           <Defs>
             <SvgLinearGradient id="splashTrackPulse" x1="0" y1="0.5" x2="1" y2="0.5">
               <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
-              <Stop offset="0.35" stopColor={BRAND_COLOR.primary} stopOpacity={0.95} />
-              <Stop offset="0.5" stopColor="#FFD2D8" stopOpacity={1} />
-              <Stop offset="0.65" stopColor={MARK_RAMP.bright} stopOpacity={0.95} />
+              <Stop offset="0.35" stopColor={BRAND_COLOR.primary} stopOpacity={0.92} />
+              <Stop offset="0.5" stopColor="#FFE6EA" stopOpacity={1} />
+              <Stop offset="0.65" stopColor={MARK_RAMP.bright} stopOpacity={0.92} />
               <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
             </SvgLinearGradient>
           </Defs>
@@ -219,8 +162,8 @@ const SplashProgressTrack = ({ reduced }: { reduced: boolean }) => {
             x={0}
             y={0}
             width={PROGRESS_BEAM_WIDTH}
-            height={4}
-            rx={2}
+            height={2}
+            rx={1}
             fill="url(#splashTrackPulse)"
           />
         </Svg>
@@ -419,8 +362,8 @@ export const SplashScreen = ({ navigation }: RootStackScreenProps<'Splash'>) => 
           not mounted at all — the ident and the copy are what carry the screen. */}
       {reduced ? null : (
         <Box className="absolute inset-0" pointerEvents="none">
-          <StreamZAmbient intensity={1.2} />
-          <SplashStudioRings />
+          <StreamZAmbient intensity={1.1} />
+          <SplashProjectionBackdrop />
         </Box>
       )}
 
@@ -470,19 +413,12 @@ export const SplashScreen = ({ navigation }: RootStackScreenProps<'Splash'>) => 
 };
 
 const styles = StyleSheet.create({
-  ringsLayer: {
+  backdropLayer: {
     position: 'absolute',
     top: 0,
     right: 0,
     bottom: 0,
     left: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  centeredSvg: {
-    position: 'absolute',
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   centerStage: {
     flex: 1,
@@ -494,27 +430,25 @@ const styles = StyleSheet.create({
     height: 76,
   },
   hudSlot: {
-    marginTop: 22,
+    marginTop: 20,
     height: 54,
     alignItems: 'center',
     justifyContent: 'flex-start',
   },
   trackShell: {
     width: PROGRESS_TRACK_WIDTH,
-    height: 4,
+    height: 2,
     borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
+    backgroundColor: 'rgba(255,255,255,0.06)',
     overflow: 'hidden',
   },
   trackBeam: {
     width: PROGRESS_BEAM_WIDTH,
-    height: 4,
+    height: 2,
   },
   reducedRule: {
     width: PROGRESS_TRACK_WIDTH,
-    height: 4,
+    height: 2,
     borderRadius: 999,
     backgroundColor: 'rgba(229,9,20,0.45)',
   },

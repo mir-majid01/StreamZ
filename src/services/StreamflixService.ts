@@ -2,7 +2,11 @@ import { cbc, gcm } from '@noble/ciphers/aes.js';
 import { bytesToUtf8, hexToBytes, utf8ToBytes } from '@noble/ciphers/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { isPartyStreamUri, partySourceKind } from '@/src/party/protocol';
-import { rankSources } from '@/src/utils/sourceRanking';
+import {
+  languageLabelFor,
+  normalizeLanguageTag,
+  rankSources,
+} from '@/src/utils/sourceRanking';
 import {
   CANDIDATE_CONCURRENCY,
   raceCandidateBatch,
@@ -97,6 +101,8 @@ export interface StreamflixSource {
     | 'vidzee'
     | 'flixquest';
   extractUrl?: string;
+  /** Additional dub/stream candidates discovered when extracting this entry. */
+  alternateSources?: StreamflixSource[];
 }
 
 export interface StreamflixResolvedStream {
@@ -274,6 +280,11 @@ const slugId = (name: string): string =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
 
+const inferLanguageClaim = (raw?: string | null): string | undefined => {
+  const code = normalizeLanguageTag(raw);
+  return code ? (languageLabelFor(code) ?? raw?.trim() ?? undefined) : undefined;
+};
+
 const listVidrock = async (
   req: StreamflixResolveRequest,
   signal?: AbortSignal,
@@ -324,7 +335,7 @@ const listVidrock = async (
           return null;
         }
       }
-      const language = data.language || undefined;
+      const language = data.language?.trim() || inferLanguageClaim(name);
       log('vidrock: source', name, language, kind, shortUrl(url));
       return {
         id: `vidrock-${slugId(name)}`,
@@ -452,32 +463,62 @@ const extractVideasy = async (
   const result =
     typeof decJson.result === 'string'
       ? (JSON.parse(decJson.result) as {
-          sources?: { url?: string }[];
+          sources?: {
+            url?: string;
+            quality?: string;
+            lang?: string;
+            language?: string;
+            label?: string;
+          }[];
           subtitles?: { lang?: string; url?: string }[];
         })
       : (decJson.result as {
-          sources?: { url?: string }[];
+          sources?: {
+            url?: string;
+            quality?: string;
+            lang?: string;
+            language?: string;
+            label?: string;
+          }[];
           subtitles?: { lang?: string; url?: string }[];
         });
-  const url = result?.sources?.[0]?.url;
-  if (!url || !/^https?:\/\//i.test(url)) {
+  const validSources = (result?.sources ?? []).filter(
+    (item): item is { url: string; quality?: string; lang?: string; language?: string; label?: string } =>
+      typeof item?.url === 'string' && /^https?:\/\//i.test(item.url.trim()),
+  );
+  if (!validSources.length) {
     log('videasy: no source', source.name);
     return null;
   }
   const subtitles = (result.subtitles ?? [])
     .filter((t) => t.url)
     .map((t) => ({ label: t.lang || 'Unknown', file: t.url as string }));
-  log('videasy: ok', source.name, shortUrl(url), 'subs', subtitles.length);
-  return {
-    ...source,
-    uri: url,
-    // Re-derive from the actual media URL. The list-time guess ("Cypher→file,
-    // else hls") is wrong for the many servers that hand back a direct .mp4,
-    // and a wrong 'hls' makes the downloader fetch a playlist, find no segments,
-    // and fail. The URL extension is authoritative.
-    kind: partySourceKind(url),
-    subtitles,
-  };
+  const built: StreamflixSource[] = validSources.map((entry, idx) => {
+    const uri = entry.url.trim();
+    const rawLang =
+      entry.language?.trim() ||
+      entry.lang?.trim() ||
+      inferLanguageClaim(entry.label) ||
+      inferLanguageClaim(entry.quality);
+    const suffix = entry.label || entry.language || entry.lang || entry.quality;
+    return {
+      ...source,
+      id: idx === 0 ? source.id : `${source.id}-${idx}`,
+      name:
+        idx === 0
+          ? source.name
+          : `${source.name.replace(/\s+\(Videasy\)$/, '')}${suffix ? ` ${suffix}` : ` #${idx + 1}`} (Videasy)`,
+      language: source.language || rawLang || undefined,
+      uri,
+      kind: partySourceKind(uri),
+      subtitles,
+    };
+  });
+  const primary = built[0];
+  log('videasy: ok', primary.name, shortUrl(primary.uri), 'variants', built.length, 'subs', subtitles.length);
+  return built.length > 1
+    ? { ...primary, alternateSources: built.slice(1) }
+    : primary;
 };
 
 /**
@@ -668,20 +709,46 @@ const extractVidzee = async (
     return null;
   }
   const json = (await res.json()) as {
-    url?: { link?: string }[];
+    url?: { link?: string; lang?: string; language?: string; name?: string }[];
     tracks?: { url?: string; lang?: string }[];
   };
-  const encrypted = json.url?.[0]?.link;
-  if (!encrypted) return null;
-  const url = decryptVidzeeLink(encrypted, masterKey);
-  if (!url) return null;
+  const validEntries = (json.url ?? [])
+    .map((entry) => {
+      if (!entry?.link) return null;
+      const decrypted = decryptVidzeeLink(entry.link, masterKey);
+      if (!decrypted) return null;
+      return {
+        uri: decrypted,
+        language:
+          entry.language?.trim() ||
+          entry.lang?.trim() ||
+          inferLanguageClaim(entry.name) ||
+          undefined,
+        label: entry.name?.trim() || undefined,
+      };
+    })
+    .filter((e): e is { uri: string; language: string | undefined; label: string | undefined } => e != null);
+  if (!validEntries.length) return null;
   const subtitles = (json.tracks ?? [])
     .filter((t) => t.url)
     .map((t) => ({ label: t.lang || 'Unknown', file: t.url as string }));
-  log('vidzee: ok', source.name, shortUrl(url), 'subs', subtitles.length);
-  // kind re-derived from the resolved URL — see extractVideasy for why the
-  // list-time guess can't be trusted.
-  return { ...source, uri: url, kind: partySourceKind(url), subtitles };
+  const built: StreamflixSource[] = validEntries.map((entry, idx) => ({
+    ...source,
+    id: idx === 0 ? source.id : `${source.id}-${idx}`,
+    name:
+      idx === 0
+        ? source.name
+        : `${source.name.replace(/\s+\(Vidzee\)$/, '')}${entry.label || entry.language ? ` · ${entry.label || entry.language}` : ` #${idx + 1}`} (Vidzee)`,
+    language: source.language || entry.language,
+    uri: entry.uri,
+    kind: partySourceKind(entry.uri),
+    subtitles,
+  }));
+  const primary = built[0];
+  log('vidzee: ok', primary.name, shortUrl(primary.uri), 'entries', built.length, 'subs', subtitles.length);
+  return built.length > 1
+    ? { ...primary, alternateSources: built.slice(1) }
+    : primary;
 };
 
 const capitalize = (text: string): string =>
@@ -865,7 +932,7 @@ const listHexa = async (
     out.push({
       id: `hexa-${slugId(server)}`,
       name: `${capitalize(server)} (Hexa)`,
-      language: s.language || undefined,
+      language: s.language?.trim() || inferLanguageClaim(server),
       kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
       uri: url,
       headers: {
@@ -949,6 +1016,7 @@ const listVidlinkApi = async (
     out.push({
       id: `vidlink-${slugId(body.sourceId || 'hls')}`,
       name: `${body.sourceId ? capitalize(body.sourceId) : 'HLS'} (VidLink)`,
+      language: inferLanguageClaim(body.sourceId),
       kind: 'hls',
       uri: playlistUrl,
       headers,
@@ -970,6 +1038,7 @@ const listVidlinkApi = async (
       out.push({
         id: `vidlink-${slugId(body.sourceId || 'direct')}-${quality}`,
         name: `${body.sourceId ? capitalize(body.sourceId) : 'Direct'} ${quality}p (VidLink)`,
+        language: inferLanguageClaim(body.sourceId),
         kind: partySourceKind(rawUrl),
         uri: rawUrl,
         headers,
@@ -1138,17 +1207,27 @@ const listSources = async (
   req: StreamflixResolveRequest,
   signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
   log(
     'list:',
     req.mediaType,
     req.tmdbId,
     req.mediaType === 'tv' ? `${req.season}x${req.episode}` : 'movie',
   );
-  const [vidrock, hexa, vidlink] = await Promise.all([
+  // Keep synchronous candidate sources intact even if one remote lister stalls;
+  // only honor an explicit caller abort before returning.
+  const settled = await Promise.allSettled([
     safeList('vidrock', () => listVidrock(req, signal), signal),
     safeList('hexa', () => listHexa(req, signal), signal),
     safeList('vidlink', () => listVidlinkApi(req, signal), signal),
   ]);
+  const [vidrock, hexa, vidlink] = settled.map((r) =>
+    r.status === 'fulfilled' ? r.value : [],
+  );
   if (signal?.aborted) {
     const err = new Error('Aborted');
     err.name = 'AbortError';
@@ -1164,6 +1243,87 @@ const listSources = async (
     sources.map((s) => s.name).join(', ') || '(none)',
   );
   return sources;
+};
+
+const flattenAlternates = (sources: StreamflixSource[]): StreamflixSource[] => {
+  const seen = new Set<string>();
+  const out: StreamflixSource[] = [];
+  for (const s of sources) {
+    if (!seen.has(s.id)) {
+      seen.add(s.id);
+      out.push(s);
+    }
+    if (s.alternateSources?.length) {
+      for (const alt of s.alternateSources) {
+        if (!seen.has(alt.id)) {
+          seen.add(alt.id);
+          out.push(alt);
+        }
+      }
+    }
+  }
+  return out;
+};
+
+/**
+ * Concurrently verifies declared-language dub sources (and unpacks multi-dub
+ * extractors like Videasy/Vidzee) so audio and download dub pickers show
+ * verified working language streams without dead links.
+ */
+const probeLanguageDubs = async (
+  sources: StreamflixSource[],
+  opts?: { signal?: AbortSignal; imdbId?: string | null; timeoutMs?: number },
+): Promise<StreamflixSource[]> => {
+  const signal = opts?.signal;
+  const timeoutMs = opts?.timeoutMs ?? 5500;
+  const candidates = sources.filter(
+    (s) => Boolean(s.language) || Boolean(s.alternateSources?.length),
+  );
+  if (!candidates.length || signal?.aborted) return [];
+
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const verified: StreamflixSource[] = [];
+  try {
+    const CONCURRENCY = 4;
+    for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+      if (controller.signal.aborted) break;
+      const batch = candidates.slice(i, i + CONCURRENCY);
+      const settled = await Promise.allSettled(
+        batch.map(async (candidate) => {
+          const resolved = candidate.uri
+            ? candidate
+            : await resolveSource(candidate, controller.signal, opts?.imdbId);
+          if (!resolved?.uri) return [] as StreamflixSource[];
+          const allVariants = flattenAlternates([resolved]);
+          const checked = await Promise.all(
+            allVariants.map(async (entry) => {
+              const status = await probeStreamUrl(
+                entry.uri,
+                entry.headers,
+                controller.signal,
+                2500,
+              );
+              return status === 'ok' || status === 'uncertain' ? entry : null;
+            }),
+          );
+          return checked.filter((c): c is StreamflixSource => c != null);
+        }),
+      );
+      for (const r of settled) {
+        if (r.status === 'fulfilled' && r.value.length) {
+          verified.push(...r.value);
+        }
+      }
+    }
+    return flattenAlternates(verified);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 };
 
 const resolveSource = async (
@@ -1251,5 +1411,7 @@ export const StreamflixService = {
   resolveSource,
   resolve,
   probeStreamUrl,
+  probeLanguageDubs,
+  flattenAlternates,
   resetTransientCaches,
 };

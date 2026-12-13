@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   ImageBackground,
+  Platform,
   Share,
   useWindowDimensions,
   type LayoutChangeEvent,
@@ -36,13 +37,26 @@ import {
   type DownloadQualityChoice,
 } from '@/src/components/DownloadQualitySheet';
 import { CastSheet } from '@/src/components/CastSheet';
+import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
-import { fetchHlsVariants, type Variant } from '@/src/utils/hlsVariants';
+import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
+import { rankSources } from '@/src/utils/sourceRanking';
+import {
+  raceCandidateBatch,
+  withinBudget,
+  type BatchCandidateOutcome,
+} from '@/src/utils/sourceResolution';
+import {
+  fetchHlsMasterInfo,
+  type HlsAudioRendition,
+  type Variant,
+} from '@/src/utils/hlsVariants';
 import { playbackHeadersFor, isRestResolverServer } from '@/src/services/playbackHeaders';
 import {
+  isStreamflixServer,
   StreamflixService,
   type StreamflixSource,
 } from '@/src/services/StreamflixService';
@@ -154,7 +168,17 @@ export const DetailScreen = ({
   const [downloadStreamflixSourceId, setDownloadStreamflixSourceId] = useState<
     string | null
   >(null);
+  const { settings: audioSettings } = useAudioSettings();
   const [downloadVariants, setDownloadVariants] = useState<Variant[]>([]);
+  const [downloadAudioRenditions, setDownloadAudioRenditions] = useState<
+    HlsAudioRendition[]
+  >([]);
+  const [selectedDownloadAudioKey, setSelectedDownloadAudioKey] = useState<
+    string | null
+  >(null);
+  const [verifiedDownloadSourceIds, setVerifiedDownloadSourceIds] = useState<
+    Set<string>
+  >(() => new Set());
   const [downloadStreamUrl, setDownloadStreamUrl] = useState<string | null>(
     null,
   );
@@ -167,6 +191,10 @@ export const DetailScreen = ({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [resolvingDownload, setResolvingDownload] = useState(false);
   const [imdbId, setImdbId] = useState<string | null>(null);
+  const imdbIdForDownloadRef = useRef<string | null>(null);
+  imdbIdForDownloadRef.current = imdbId;
+  const manualDownloadSourcePickRef = useRef(false);
+  const resolvedDownloadSourceIdRef = useRef<string | null>(null);
   /**
    * Which season/episode is currently being resolved (WebView scrape phase,
    * before the job actually lands in DownloadService). `null` for movies /
@@ -287,14 +315,22 @@ export const DetailScreen = ({
     servers.find((s) => s.id === (downloadServerId ?? activeServer.id)) ??
     activeServer;
 
+  const downloadStreamflixSourcesRef = useRef(downloadStreamflixSources);
+  downloadStreamflixSourcesRef.current = downloadStreamflixSources;
+
   const beginDownload = useCallback(
     async (opts: { season?: number; episode?: number; title: string }) => {
       if (downloadTarget) return;
       await ensureDownloadPermissions();
+      manualDownloadSourcePickRef.current = false;
+      resolvedDownloadSourceIdRef.current = null;
       setDownloadServerId(activeServer.id);
       setDownloadStreamflixSources([]);
       setDownloadStreamflixSourceId(null);
+      setVerifiedDownloadSourceIds(new Set());
       setDownloadVariants([]);
+      setDownloadAudioRenditions([]);
+      setSelectedDownloadAudioKey(null);
       setDownloadStreamUrl(null);
       setDownloadStreamKind(null);
       setDownloadStreamHeaders(null);
@@ -308,14 +344,25 @@ export const DetailScreen = ({
   );
 
   const onSelectDownloadServer = useCallback((id: string) => {
+    manualDownloadSourcePickRef.current = false;
+    resolvedDownloadSourceIdRef.current = null;
     setDownloadServerId(id);
     setDownloadStreamflixSources([]);
     setDownloadStreamflixSourceId(null);
+    setVerifiedDownloadSourceIds(new Set());
     setDownloadVariants([]);
+    setDownloadAudioRenditions([]);
+    setSelectedDownloadAudioKey(null);
     setDownloadStreamUrl(null);
     setDownloadStreamKind(null);
     setDownloadStreamHeaders(null);
     setDownloadError(null);
+  }, []);
+
+  const handleSelectDownloadStreamflixSource = useCallback((id: string) => {
+    manualDownloadSourcePickRef.current = true;
+    resolvedDownloadSourceIdRef.current = null;
+    setDownloadStreamflixSourceId(id);
   }, []);
 
   useEffect(() => {
@@ -323,64 +370,263 @@ export const DetailScreen = ({
       setResolvingEpisodeKey(null);
       setDownloadStreamflixSources([]);
       setDownloadStreamflixSourceId(null);
+      setVerifiedDownloadSourceIds(new Set());
+      setDownloadAudioRenditions([]);
+      setSelectedDownloadAudioKey(null);
       setDownloadStreamUrl(null);
       setDownloadStreamKind(null);
       setDownloadStreamHeaders(null);
+      resolvedDownloadSourceIdRef.current = null;
+      manualDownloadSourcePickRef.current = false;
       return;
     }
     const target = downloadTarget;
     const server = selectedDownloadServer;
+    const controller = new AbortController();
     let cancelled = false;
+
+    const applyResolved = (
+      resolved: {
+        id?: string;
+        uri: string;
+        kind?: 'hls' | 'file';
+        headers?: Record<string, string>;
+        alternateSources?: StreamflixSource[];
+      },
+      headers: Record<string, string>,
+      info: {
+        variants: Variant[];
+        audioRenditions: HlsAudioRendition[];
+      },
+    ) => {
+      if (cancelled) return;
+      if (resolved.id) {
+        resolvedDownloadSourceIdRef.current = resolved.id;
+        setDownloadStreamflixSourceId(resolved.id);
+      }
+      const unpacked = resolved.alternateSources?.length
+        ? [resolved as StreamflixSource, ...resolved.alternateSources]
+        : resolved.id
+          ? [resolved as StreamflixSource]
+          : [];
+      if (unpacked.length > 0) {
+        setVerifiedDownloadSourceIds((prev) => {
+          const next = new Set(prev);
+          for (const u of unpacked) {
+            if (u.uri) next.add(u.id);
+          }
+          return next;
+        });
+        setDownloadStreamflixSources((prev) => {
+          if (!prev.length) return prev;
+          const byId = new Map(prev.map((s) => [s.id, s]));
+          for (const u of unpacked) {
+            byId.set(u.id, { ...(byId.get(u.id) ?? {}), ...u });
+          }
+          return Array.from(byId.values());
+        });
+      }
+      setDownloadStreamUrl(resolved.uri);
+      setDownloadStreamKind(
+        resolved.kind === 'hls' ||
+          info.variants.length > 0 ||
+          info.audioRenditions.length > 0 ||
+          /\.m3u8/i.test(resolved.uri) ||
+          /[?&]type=m3u8\b/i.test(resolved.uri)
+          ? 'hls'
+          : resolved.kind ?? 'file',
+      );
+      setDownloadStreamHeaders(headers);
+      setDownloadVariants(info.variants);
+      setDownloadAudioRenditions(info.audioRenditions);
+      setSelectedDownloadAudioKey(null);
+      setDownloadError(null);
+      setResolvingDownload(false);
+    };
 
     if (isRestResolverServer(server)) {
       setResolvingDownload(true);
       setDownloadError(null);
       setDownloadVariants([]);
+      setDownloadAudioRenditions([]);
+      setSelectedDownloadAudioKey(null);
       setDownloadStreamUrl(null);
       setDownloadStreamKind(null);
       setDownloadStreamHeaders(null);
-      const listedPromise = isFlixQuestServer(server)
-        ? FlixQuestService.listSources({
-            providerId:
-              server.scraperProviderId ||
-              server.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
-            tmdbId: item.id,
-            mediaType: movie ? 'movie' : 'tv',
-            season: target.season,
-            episode: target.episode,
-            full: true,
-          })
-        : StreamflixService.listSources({
-            tmdbId: item.id,
-            mediaType: movie ? 'movie' : 'tv',
-            season: target.season,
-            episode: target.episode,
-            title: getTitle(item),
-            year: year ? String(year) : undefined,
-            imdbId,
-          });
-      void listedPromise
-        .then((listed) => {
-          if (cancelled) return;
-          setDownloadStreamflixSources(listed);
-          setDownloadStreamflixSourceId((prev) =>
-            listed.some((s) => s.id === prev) ? prev : (listed[0]?.id ?? null),
+
+      void (async () => {
+        try {
+          const isFlix = isFlixQuestServer(server);
+          const listed = await withinBudget(
+            (sig) =>
+              isFlix
+                ? FlixQuestService.listSources(
+                    {
+                      providerId:
+                        server.scraperProviderId ||
+                        server.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                      tmdbId: item.id,
+                      mediaType: movie ? 'movie' : 'tv',
+                      season: target.season,
+                      episode: target.episode,
+                      full: true,
+                    },
+                    sig,
+                  )
+                : StreamflixService.listSources(
+                    {
+                      tmdbId: item.id,
+                      mediaType: movie ? 'movie' : 'tv',
+                      season: target.season,
+                      episode: target.episode,
+                      title: getTitle(item),
+                      year: year ? String(year) : undefined,
+                      imdbId: imdbIdForDownloadRef.current,
+                    },
+                    sig,
+                  ),
+            7500,
+            controller.signal,
           );
-          if (!listed.length) {
-            setDownloadError('No sources found');
+          if (cancelled) return;
+          const ordered = isFlix
+            ? listed
+            : rankSources(listed, {
+                platform: Platform.OS,
+                preferredAudioLanguages: buildPreferredAudioOrder(
+                  audioSettings.preferredLanguage,
+                ),
+              }).map((r) => r.source);
+          setDownloadStreamflixSources(ordered);
+
+          if (!ordered.length) {
+            setDownloadError('No sources found on this server');
+            setResolvingDownload(false);
+            return;
+          }
+
+          // Background language/dub probing (never delays first candidate).
+          if (!isFlix) {
+            void StreamflixService.probeLanguageDubs(ordered, {
+              signal: controller.signal,
+              imdbId: imdbIdForDownloadRef.current,
+              timeoutMs: 6000,
+            })
+              .then((verified) => {
+                if (cancelled || !verified.length) return;
+                setVerifiedDownloadSourceIds((prev) => {
+                  const next = new Set(prev);
+                  for (const v of verified) next.add(v.id);
+                  return next;
+                });
+                setDownloadStreamflixSources((prev) => {
+                  const byId = new Map(prev.map((s) => [s.id, s]));
+                  for (const v of verified) {
+                    byId.set(v.id, { ...(byId.get(v.id) ?? {}), ...v });
+                  }
+                  return Array.from(byId.values());
+                });
+              })
+              .catch(() => {});
+          }
+
+          // Auto-race candidates until one genuinely resolves AND responds.
+          type VerifiedWinner = {
+            resolved: StreamflixSource;
+            headers: Record<string, string>;
+            info: { variants: Variant[]; audioRenditions: HlsAudioRendition[] };
+          };
+          for (let i = 0; i < ordered.length; i += 3) {
+            if (cancelled || manualDownloadSourcePickRef.current) return;
+            const batch = ordered.slice(i, i + 3);
+            const race = await raceCandidateBatch<StreamflixSource, VerifiedWinner>(
+              batch,
+              async (
+                candidate,
+                batchSignal,
+              ): Promise<BatchCandidateOutcome<VerifiedWinner>> => {
+                try {
+                  const resolved = isFlix
+                    ? candidate
+                    : await withinBudget(
+                        (s) =>
+                          StreamflixService.resolveSource(
+                            candidate,
+                            s,
+                            imdbIdForDownloadRef.current,
+                          ),
+                        6500,
+                        batchSignal,
+                      );
+                  if (!resolved?.uri) return { status: 'miss' };
+                  const headers = resolved.headers ?? playbackHeadersFor(server);
+                  const looksHls =
+                    resolved.kind === 'hls' ||
+                    /\.m3u8/i.test(resolved.uri) ||
+                    /[?&]type=m3u8\b/i.test(resolved.uri);
+                  if (looksHls) {
+                    const info = await fetchHlsMasterInfo(
+                      resolved.uri,
+                      headers,
+                      6500,
+                    );
+                    if (!info.ok) return { status: 'miss' };
+                    return {
+                      status: 'ok',
+                      value: {
+                        resolved,
+                        headers,
+                        info: {
+                          variants: info.variants,
+                          audioRenditions: info.audioRenditions,
+                        },
+                      },
+                    };
+                  }
+                  const status = await StreamflixService.probeStreamUrl(
+                    resolved.uri,
+                    headers,
+                    batchSignal,
+                    3500,
+                  );
+                  if (status === 'dead') return { status: 'miss' };
+                  return {
+                    status: 'ok',
+                    value: {
+                      resolved,
+                      headers,
+                      info: { variants: [], audioRenditions: [] },
+                    },
+                  };
+                } catch {
+                  return { status: 'miss' };
+                }
+              },
+              { parentSignal: controller.signal },
+            );
+            if (cancelled || manualDownloadSourcePickRef.current) return;
+            if (race.winner?.value) {
+              const { resolved, headers, info } = race.winner.value;
+              applyResolved(resolved, headers, info);
+              return;
+            }
+          }
+          if (!cancelled && !manualDownloadSourcePickRef.current) {
+            setDownloadStreamflixSourceId(ordered[0]?.id ?? null);
+            setDownloadError('No working source found — try another Source or Server');
             setResolvingDownload(false);
           }
-        })
-        .catch((e) => {
+        } catch (e) {
           if (cancelled) return;
-          setDownloadStreamflixSources([]);
           setDownloadError(
             e instanceof Error ? e.message : 'Unable to list sources',
           );
           setResolvingDownload(false);
-        });
+        }
+      })();
       return () => {
         cancelled = true;
+        controller.abort();
       };
     }
 
@@ -389,62 +635,83 @@ export const DetailScreen = ({
     setResolvingDownload(true);
     setDownloadError(null);
     setDownloadVariants([]);
+    setDownloadAudioRenditions([]);
+    setSelectedDownloadAudioKey(null);
     setDownloadStreamUrl(null);
     setDownloadStreamKind(null);
     setDownloadStreamHeaders(null);
     void (async () => {
       try {
-        const stream = await DownloadService.resolveStream({
-          server,
-          tmdbId: item.id,
-          type: movie ? 'movie' : 'tv',
-          season: target.season,
-          episode: target.episode,
-          title: getTitle(item),
-          imdbId,
-        });
-        const headers = playbackHeadersFor(server);
-        const variants =
-          /\.m3u8/i.test(stream.videoUrl) ||
-          /[?&]type=m3u8\b/i.test(stream.videoUrl)
-            ? await fetchHlsVariants(stream.videoUrl, headers)
-            : [];
-        if (cancelled) return;
-        setDownloadStreamUrl(stream.videoUrl);
-        setDownloadStreamKind(
-          variants.length ||
-            /\.m3u8/i.test(stream.videoUrl) ||
-            /[?&]type=m3u8\b/i.test(stream.videoUrl)
-            ? 'hls'
-            : 'file',
+        const stream = await withinBudget(
+          () =>
+            DownloadService.resolveStream({
+              server,
+              tmdbId: item.id,
+              type: movie ? 'movie' : 'tv',
+              season: target.season,
+              episode: target.episode,
+              title: getTitle(item),
+              imdbId: imdbIdForDownloadRef.current,
+            }),
+          22_000,
+          controller.signal,
         );
-        setDownloadStreamHeaders(headers);
-        setDownloadVariants(variants);
+        const headers = playbackHeadersFor(server);
+        const looksHls =
+          /\.m3u8/i.test(stream.videoUrl) ||
+          /[?&]type=m3u8\b/i.test(stream.videoUrl);
+        const info = looksHls
+          ? await fetchHlsMasterInfo(stream.videoUrl, headers, 6500)
+          : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
+        if (looksHls && !info.ok) {
+          throw new Error('Stream URL is not playable');
+        }
+        applyResolved(
+          { uri: stream.videoUrl, kind: looksHls ? 'hls' : 'file' },
+          headers,
+          { variants: info.variants, audioRenditions: info.audioRenditions },
+        );
       } catch (e) {
         if (cancelled) return;
+        const streamflixFallback = servers.find(isStreamflixServer);
+        if (streamflixFallback && streamflixFallback.id !== server.id) {
+          setDownloadServerId(streamflixFallback.id);
+          return;
+        }
         setDownloadError(
           e instanceof Error ? e.message : 'Unable to find stream',
         );
-      } finally {
-        if (!cancelled) setResolvingDownload(false);
+        setResolvingDownload(false);
       }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [
     downloadTarget,
     selectedDownloadServer,
     item,
     movie,
-    imdbId,
     year,
+    audioSettings.preferredLanguage,
+    servers,
   ]);
 
   useEffect(() => {
     if (!downloadTarget) return;
     if (!isRestResolverServer(selectedDownloadServer)) return;
-    const source = downloadStreamflixSources.find(
+    if (!downloadStreamflixSourceId) return;
+    if (
+      !manualDownloadSourcePickRef.current &&
+      resolvedDownloadSourceIdRef.current === downloadStreamflixSourceId
+    ) {
+      return;
+    }
+    if (resolvedDownloadSourceIdRef.current === downloadStreamflixSourceId) {
+      return;
+    }
+    const source = downloadStreamflixSourcesRef.current.find(
       (s) => s.id === downloadStreamflixSourceId,
     );
     if (!source) return;
@@ -452,12 +719,18 @@ export const DetailScreen = ({
     setResolvingDownload(true);
     setDownloadError(null);
     setDownloadVariants([]);
+    setDownloadAudioRenditions([]);
+    setSelectedDownloadAudioKey(null);
     setDownloadStreamUrl(null);
     setDownloadStreamKind(null);
     setDownloadStreamHeaders(null);
     void (isFlixQuestServer(selectedDownloadServer)
       ? Promise.resolve(source)
-      : StreamflixService.resolveSource(source)
+      : StreamflixService.resolveSource(
+          source,
+          undefined,
+          imdbIdForDownloadRef.current,
+        )
     )
       .then(async (resolved) => {
         if (cancelled) return;
@@ -466,22 +739,28 @@ export const DetailScreen = ({
           return;
         }
         const headers = resolved.headers ?? playbackHeadersFor(selectedDownloadServer);
-        const variants =
-          resolved.kind === 'hls' || resolved.uri.includes('.m3u8')
-            ? await fetchHlsVariants(resolved.uri, headers)
-            : [];
+        const looksHls =
+          resolved.kind === 'hls' ||
+          /\.m3u8/i.test(resolved.uri) ||
+          /[?&]type=m3u8\b/i.test(resolved.uri);
+        const info = looksHls
+          ? await fetchHlsMasterInfo(resolved.uri, headers, 6500)
+          : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
         if (cancelled) return;
+        if (looksHls && !info.ok) {
+          setDownloadError(`${source.name} stream did not respond`);
+          return;
+        }
+        resolvedDownloadSourceIdRef.current = resolved.id;
         setDownloadStreamUrl(resolved.uri);
         setDownloadStreamKind(
-          resolved.kind === 'hls' ||
-            variants.length ||
-            /\.m3u8/i.test(resolved.uri) ||
-            /[?&]type=m3u8\b/i.test(resolved.uri)
+          looksHls || info.variants.length > 0 || info.audioRenditions.length > 0
             ? 'hls'
             : resolved.kind,
         );
         setDownloadStreamHeaders(headers);
-        setDownloadVariants(variants);
+        setDownloadVariants(info.variants);
+        setDownloadAudioRenditions(info.audioRenditions);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -498,24 +777,31 @@ export const DetailScreen = ({
   }, [
     downloadTarget,
     selectedDownloadServer,
-    downloadStreamflixSources,
     downloadStreamflixSourceId,
   ]);
 
   const onPickDownloadQuality = useCallback(
     (choice: DownloadQualityChoice) => {
-      if (!downloadTarget) return;
+      if (!downloadTarget || !downloadStreamUrl) return;
       const chosenVariant = downloadVariants.find(
         (v) => v.height === choice.height,
       );
-      const streamUri = chosenVariant?.uri ?? downloadStreamUrl;
-      if (!streamUri) return;
+      const needsMasterAudio =
+        downloadAudioRenditions.length > 0 ||
+        Boolean(chosenVariant?.audioGroupId);
+      const streamUri = needsMasterAudio
+        ? downloadStreamUrl
+        : chosenVariant?.uri ?? downloadStreamUrl;
       const streamflixSource = downloadStreamflixSources.find(
         (s) => s.id === downloadStreamflixSourceId,
       );
       const serverName = streamflixSource
         ? `${selectedDownloadServer.name} · ${streamflixSource.name}`
         : selectedDownloadServer.name;
+      const resolvedAudioLanguage =
+        choice.audioLanguage?.trim() ||
+        streamflixSource?.language?.trim() ||
+        undefined;
       void enqueue(item, {
         server: selectedDownloadServer,
         qualityHeight: choice.height,
@@ -525,8 +811,11 @@ export const DetailScreen = ({
         title: downloadTarget.title,
         streamUri,
         kind: downloadStreamKind ?? undefined,
+        audioLanguage: resolvedAudioLanguage,
+        audioRenditionUri: choice.audioRenditionUri,
+        audioRenditionName: choice.audioRenditionName,
         subtitleLanguage: subtitleSettings.defaultLanguage || undefined,
-        imdbId,
+        imdbId: imdbIdForDownloadRef.current,
         headers: downloadStreamHeaders ?? undefined,
         serverName,
       });
@@ -536,6 +825,7 @@ export const DetailScreen = ({
     [
       downloadTarget,
       downloadVariants,
+      downloadAudioRenditions.length,
       downloadStreamUrl,
       downloadStreamKind,
       downloadStreamHeaders,
@@ -545,7 +835,6 @@ export const DetailScreen = ({
       item,
       selectedDownloadServer,
       subtitleSettings.defaultLanguage,
-      imdbId,
     ],
   );
 
@@ -829,8 +1118,13 @@ export const DetailScreen = ({
         onSelectServer={onSelectDownloadServer}
         streamflixSources={downloadStreamflixSources}
         selectedStreamflixSourceId={downloadStreamflixSourceId}
-        onSelectStreamflixSource={setDownloadStreamflixSourceId}
+        onSelectStreamflixSource={handleSelectDownloadStreamflixSource}
+        verifiedSourceIds={verifiedDownloadSourceIds}
         showStreamflixSourcePicker={isRestResolverServer(selectedDownloadServer)}
+        audioRenditions={downloadAudioRenditions}
+        selectedAudioRenditionKey={selectedDownloadAudioKey}
+        onSelectAudioRendition={setSelectedDownloadAudioKey}
+        preferredAudioLanguage={audioSettings.preferredLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
@@ -1213,8 +1507,13 @@ export const DetailScreen = ({
         onSelectServer={onSelectDownloadServer}
         streamflixSources={downloadStreamflixSources}
         selectedStreamflixSourceId={downloadStreamflixSourceId}
-        onSelectStreamflixSource={setDownloadStreamflixSourceId}
+        onSelectStreamflixSource={handleSelectDownloadStreamflixSource}
+        verifiedSourceIds={verifiedDownloadSourceIds}
         showStreamflixSourcePicker={isRestResolverServer(selectedDownloadServer)}
+        audioRenditions={downloadAudioRenditions}
+        selectedAudioRenditionKey={selectedDownloadAudioKey}
+        onSelectAudioRendition={setSelectedDownloadAudioKey}
+        preferredAudioLanguage={audioSettings.preferredLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}

@@ -31,3 +31,18 @@ export const contentIdentityFor = (
     contentType: isMovie(item) ? 'movie' : 'series',
   };
 };
+
+/**
+ * Identity for Live TV channels so live broadcasts contribute to watchSessions
+ * and daily stats without getting dropped by Admin's ContentType enum.
+ */
+export const liveChannelIdentityFor = (
+  channel: { id: string; name: string } | null | undefined,
+): ContentIdentity | null => {
+  if (!channel?.id || !channel.name?.trim()) return null;
+  return {
+    contentId: `live:${channel.id}`,
+    contentTitle: channel.name.trim(),
+    contentType: 'series',
+  };
+};

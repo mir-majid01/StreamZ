@@ -42,7 +42,7 @@ const LOGO_MAX_WIDTH = 340;
 
 export const splashLogoSize = (windowWidth: number) => {
   const width = Math.min(windowWidth * LOGO_WIDTH_RATIO, LOGO_MAX_WIDTH);
-  return { width, height: width * 0.56 };
+  return { width, height: Math.max(168, Math.round(width * 0.62)) };
 };
 
 export const StreamZSplashWordmark = ({
@@ -57,10 +57,10 @@ export const StreamZSplashWordmark = ({
   onDrawEnd?: () => void;
 }) => {
   const { width: windowWidth } = useWindowDimensions();
-  const { width, height } = splashLogoSize(windowWidth);
-  const logoSize = Math.round(Math.min(width * 0.145, 44));
-  const crestSize = Math.round(logoSize * 1.85);
-  const beamWidth = Math.round(width * 0.68);
+  const { width } = splashLogoSize(windowWidth);
+  const logoSize = Math.round(Math.min(width * 0.14, 38));
+  const crestSize = Math.round(Math.min(width * 0.28, 78));
+  const beamWidth = Math.round(width * 0.76);
   const timeline = useMemo(() => identTimeline(reduced), [reduced]);
 
   const enter = useSharedValue(reduced ? 1 : 0);
@@ -145,21 +145,26 @@ export const StreamZSplashWordmark = ({
   }));
 
   return (
-    <Box style={{ width, height }} className="items-center justify-center" accessible accessibilityLabel="StreamZ">
+    <Box
+      style={{ width }}
+      className="items-center justify-center py-2"
+      accessible
+      accessibilityLabel="StreamZ"
+    >
       <View style={styles.crestArea}>
         <Animated.View style={[styles.crestGlowWrap, crestHaloStyle]} pointerEvents="none">
-          <Svg width={crestSize + 56} height={crestSize + 56} accessible={false}>
+          <Svg width={crestSize + 72} height={crestSize + 72} accessible={false}>
             <Defs>
               <RadialGradient id="splashCrestGlow" cx="0.5" cy="0.5" r="0.5">
-                <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.34} />
-                <Stop offset="0.55" stopColor={BRAND_COLOR.primary} stopOpacity={0.12} />
+                <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.28} />
+                <Stop offset="0.52" stopColor={BRAND_COLOR.primary} stopOpacity={0.1} />
                 <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
               </RadialGradient>
             </Defs>
             <Circle
-              cx={(crestSize + 56) / 2}
-              cy={(crestSize + 56) / 2}
-              r={(crestSize + 56) / 2}
+              cx={(crestSize + 72) / 2}
+              cy={(crestSize + 72) / 2}
+              r={(crestSize + 72) / 2}
               fill="url(#splashCrestGlow)"
             />
           </Svg>
@@ -171,12 +176,13 @@ export const StreamZSplashWordmark = ({
             {
               width: crestSize,
               height: crestSize,
-              borderRadius: Math.round(crestSize * 0.3),
+              borderRadius: Math.round(crestSize * 0.28),
             },
           ]}
         >
+          <View style={styles.crestTopSpecular} pointerEvents="none" />
           <AnimatedStreamZZMark
-            size={Math.round(crestSize * 0.54)}
+            size={Math.round(crestSize * 0.56)}
             delay={reduced ? 0 : 80}
             reduced={reduced}
           />
@@ -185,27 +191,27 @@ export const StreamZSplashWordmark = ({
 
       <Animated.View style={[styles.wordmarkRow, logoStyle]}>
         <Box className="w-full items-center">
-          <StreamZLogo size={logoSize} />
+          <StreamZLogo size={logoSize} showMark={false} />
         </Box>
       </Animated.View>
 
       <Animated.View style={[styles.beamWrap, { width: beamWidth }, ruleStyle]} pointerEvents="none">
-        <Svg width={beamWidth} height={10} accessible={false}>
+        <Svg width={beamWidth} height={8} accessible={false}>
           <Defs>
             <LinearGradient id="splashBeam" x1="0" y1="0.5" x2="1" y2="0.5">
               <Stop offset="0" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
-              <Stop offset="0.22" stopColor={MARK_RAMP.deep} stopOpacity={0.65} />
-              <Stop offset="0.5" stopColor="#FFDDE2" stopOpacity={0.95} />
-              <Stop offset="0.78" stopColor={MARK_RAMP.bright} stopOpacity={0.65} />
+              <Stop offset="0.2" stopColor={MARK_RAMP.deep} stopOpacity={0.55} />
+              <Stop offset="0.5" stopColor="#FFE6EA" stopOpacity={0.95} />
+              <Stop offset="0.8" stopColor={MARK_RAMP.bright} stopOpacity={0.55} />
               <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
             </LinearGradient>
             <RadialGradient id="splashBeamBloom" cx="0.5" cy="0.5" r="0.5">
-              <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.36} />
+              <Stop offset="0" stopColor={MARK_RAMP.bright} stopOpacity={0.28} />
               <Stop offset="1" stopColor={BRAND_COLOR.primary} stopOpacity={0} />
             </RadialGradient>
           </Defs>
-          <Rect x={0} y={2} width={beamWidth} height={8} fill="url(#splashBeamBloom)" />
-          <Rect x={beamWidth * 0.08} y={3} width={beamWidth * 0.84} height={2} rx={1} fill="url(#splashBeam)" />
+          <Rect x={0} y={1} width={beamWidth} height={6} fill="url(#splashBeamBloom)" />
+          <Rect x={beamWidth * 0.06} y={3.25} width={beamWidth * 0.88} height={1.5} rx={0.75} fill="url(#splashBeam)" />
         </Svg>
       </Animated.View>
     </Box>
@@ -216,7 +222,7 @@ const styles = StyleSheet.create({
   crestArea: {
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 18,
+    marginBottom: 20,
   },
   crestGlowWrap: {
     position: 'absolute',
@@ -226,22 +232,31 @@ const styles = StyleSheet.create({
   crestBadge: {
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
     backgroundColor: SURFACE.low,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
     shadowColor: BRAND_COLOR.primary,
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.35,
-    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.28,
+    shadowRadius: 24,
     elevation: 10,
+  },
+  crestTopSpecular: {
+    position: 'absolute',
+    top: 0,
+    left: '16%',
+    right: '16%',
+    height: 1,
+    backgroundColor: 'rgba(255,255,255,0.28)',
   },
   wordmarkRow: {
     width: '100%',
     alignItems: 'center',
   },
   beamWrap: {
-    marginTop: 12,
-    height: 10,
+    marginTop: 14,
+    height: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },

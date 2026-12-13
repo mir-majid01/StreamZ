@@ -581,9 +581,21 @@ describe('activating a key', () => {
     await assertFails(updateDoc(doc(alice(), 'users', ALICE), { uid: BOB }));
   });
 
-  it('still allows the presence heartbeat alone', async () => {
+  it('still allows the presence heartbeat and benign telemetry fields without touching entitlements', async () => {
     await seed('users', ALICE, { uid: ALICE, email: ALICE_EMAIL, status: 'active', installationRotations: 0 });
     await assertSucceeds(updateDoc(doc(alice(), 'users', ALICE), { lastActiveAt: Date.now() }));
+    await assertSucceeds(
+      updateDoc(doc(alice(), 'users', ALICE), {
+        lastActiveAt: Date.now() + 1000,
+        appVersion: '2.3.13',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), {
+        lastActiveAt: Date.now(),
+        expiresAt: Date.now() + 999 * DAY,
+      }),
+    );
   });
 });
 

@@ -1,5 +1,6 @@
-import { FlatList, Pressable, StyleSheet } from 'react-native';
-import { X } from 'lucide-react-native';
+import { useEffect, useMemo, useState } from 'react';
+import { FlatList, Pressable, StyleSheet, TextInput } from 'react-native';
+import { Search, X } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { Heading } from '@/components/ui/heading';
@@ -60,6 +61,22 @@ export const LivePlayerChannelDrawer = ({
   onSelect,
   onClose,
 }: LivePlayerChannelDrawerProps) => {
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    if (!visible) setQuery('');
+  }, [visible]);
+
+  const filteredChannels = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        (c.nowPlaying && c.nowPlaying.toLowerCase().includes(q)),
+    );
+  }, [channels, query]);
+
   if (!visible) return null;
 
   const renderItem = ({ item }: { item: LiveChannel }) => (
@@ -89,6 +106,29 @@ export const LivePlayerChannelDrawer = ({
             <Icon as={X} className="text-foreground" />
           </Focusable>
         </HStack>
+        <Box className="mb-2 px-4">
+          <HStack
+            space="xs"
+            className="items-center rounded-lg border border-border/70 bg-background/60 px-3 py-1.5"
+          >
+            <Icon as={Search} size="xs" className="text-muted-foreground" />
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Search channels…"
+              placeholderTextColor="rgba(255,255,255,0.4)"
+              returnKeyType="search"
+              autoCorrect={false}
+              autoCapitalize="none"
+              style={{ flex: 1, color: '#FFFFFF', fontSize: 13, paddingVertical: 4 }}
+            />
+            {query.length > 0 ? (
+              <Pressable onPress={() => setQuery('')} hitSlop={8}>
+                <Icon as={X} size="xs" className="text-muted-foreground" />
+              </Pressable>
+            ) : null}
+          </HStack>
+        </Box>
         {/* Android's ReactViewGroup.drawChild asks BlendModeHelper.needsIsolatedLayer about
             every sibling of every child it draws, so one container of N realized children
             costs N^2 tag reads per frame. Rendering a window of the catalogue instead of all
@@ -96,9 +136,11 @@ export const LivePlayerChannelDrawer = ({
             without nowPlaying and two with it, so its height is not knowable here. */}
         <FlatList
           className="flex-1 px-4 pb-6"
-          data={channels}
+          data={filteredChannels}
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           initialNumToRender={10}
           maxToRenderPerBatch={10}
           windowSize={7}

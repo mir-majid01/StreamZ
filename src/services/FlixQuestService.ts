@@ -150,6 +150,31 @@ const kindOf = (link: Record<string, unknown>, url: string): 'hls' | 'file' => {
   return 'file';
 };
 
+const inferLanguageFromText = (raw: string): string | undefined => {
+  const lower = raw.toLowerCase();
+  const known: [string, string][] = [
+    ['english', 'English'],
+    ['hindi', 'Hindi'],
+    ['tamil', 'Tamil'],
+    ['telugu', 'Telugu'],
+    ['malayalam', 'Malayalam'],
+    ['bengali', 'Bengali'],
+    ['kannada', 'Kannada'],
+    ['marathi', 'Marathi'],
+    ['punjabi', 'Punjabi'],
+    ['spanish', 'Spanish'],
+    ['french', 'French'],
+    ['german', 'German'],
+    ['japanese', 'Japanese'],
+    ['korean', 'Korean'],
+    ['arabic', 'Arabic'],
+  ];
+  for (const [needle, label] of known) {
+    if (lower.includes(needle)) return label;
+  }
+  return undefined;
+};
+
 const mapLink = (
   link: Record<string, unknown>,
   index: number,
@@ -160,6 +185,12 @@ const mapLink = (
   const quality = typeof link.quality === 'string' ? link.quality : 'auto';
   const server = typeof link.server === 'string' ? link.server : '';
   const name = [server, quality].filter(Boolean).join(' · ') || quality;
+  const rawLang =
+    (typeof link.language === 'string' && link.language.trim()) ||
+    (typeof link.lang === 'string' && link.lang.trim()) ||
+    (typeof link.audio === 'string' && link.audio.trim()) ||
+    '';
+  const language = rawLang || inferLanguageFromText(`${server} ${name}`);
   const headers = parseHeaders(link.headers) ?? {};
   const subtitles: StreamflixSubtitle[] = [];
   const seen = new Set<string>();
@@ -182,6 +213,7 @@ const mapLink = (
   return {
     id: `${providerId}-${index}-${quality}`,
     name,
+    language,
     kind: kindOf(link, url),
     uri: url,
     headers,

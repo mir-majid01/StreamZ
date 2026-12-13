@@ -26,6 +26,8 @@ import { Focusable } from '@/src/components/Focusable';
 import { PlayerReactionPicker } from '@/src/components/party/PlayerReactionPicker';
 import { ProgressBar } from '@/src/components/player/ProgressBar';
 import { VerticalSlider } from '@/src/components/player/VerticalSlider';
+import type { ComposedGesture, GestureType } from 'react-native-gesture-handler';
+import { GestureDetector } from 'react-native-gesture-handler';
 import { isTV, TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import { formatTime } from '@/src/components/player/useTVRemote';
 
@@ -37,6 +39,8 @@ interface PlayerControlsProps {
   duration: number;
   /** Buffered fraction 0..1 rendered behind the played fill. */
   buffered?: number;
+  /** Optional RNGH gesture backing non-TV tap / hold-to-2x / double-tap seek. */
+  backdropGesture?: ComposedGesture | GestureType;
   onOverlayPress: () => void;
   onBack: () => void;
   onTogglePlay: () => void;
@@ -107,6 +111,7 @@ export const PlayerControls = ({
   currentTime,
   duration,
   buffered = 0,
+  backdropGesture,
   onOverlayPress,
   onBack,
   onTogglePlay,
@@ -135,12 +140,23 @@ export const PlayerControls = ({
 
   return (
     <Box className="absolute inset-0">
-      <Pressable style={StyleSheet.absoluteFill} onPress={onOverlayPress}>
-        <LinearGradient
-          colors={['rgba(0,0,0,0.7)', 'transparent', 'rgba(0,0,0,0.8)']}
-          style={StyleSheet.absoluteFill}
-        />
-      </Pressable>
+      {backdropGesture ? (
+        <GestureDetector gesture={backdropGesture}>
+          <Box style={StyleSheet.absoluteFill} collapsable={false}>
+            <LinearGradient
+              colors={['rgba(0,0,0,0.7)', 'transparent', 'rgba(0,0,0,0.8)']}
+              style={StyleSheet.absoluteFill}
+            />
+          </Box>
+        </GestureDetector>
+      ) : (
+        <Pressable style={StyleSheet.absoluteFill} onPress={onOverlayPress}>
+          <LinearGradient
+            colors={['rgba(0,0,0,0.7)', 'transparent', 'rgba(0,0,0,0.8)']}
+            style={StyleSheet.absoluteFill}
+          />
+        </Pressable>
+      )}
 
       <HStack space="md" className="items-center px-8 pt-6">
         <Focusable

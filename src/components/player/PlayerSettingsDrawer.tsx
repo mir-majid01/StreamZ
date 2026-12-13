@@ -96,6 +96,8 @@ export interface StreamflixSourceOption {
   name: string;
   /** The provider's own label for this server's audio language, if it claims one. */
   language?: string;
+  /** True when probe/extraction confirmed this stream resolves & responds. */
+  verified?: boolean;
 }
 
 interface PlayerSettingsDrawerProps {
@@ -110,6 +112,7 @@ interface PlayerSettingsDrawerProps {
   streamflixSources?: StreamflixSourceOption[];
   activeStreamflixSourceId?: string | null;
   onSelectStreamflixSource?: (id: string) => void;
+  dubsLoading?: boolean;
   audioTracks?: AudioTrackOption[];
   /** Shown in place of the track rows when there are none, saying which kind of
    * "none" this is. Computed by `PlayerCore` from what the player reported. */
@@ -168,6 +171,7 @@ export const PlayerSettingsDrawer = ({
   streamflixSources = [],
   activeStreamflixSourceId,
   onSelectStreamflixSource,
+  dubsLoading = false,
   audioTracks = [],
   audioTracksNotice,
   selectedAudioIndex,
@@ -221,14 +225,28 @@ export const PlayerSettingsDrawer = ({
   );
   const activeSourceName =
     activeSource?.name ?? streamflixSources[0]?.name ?? 'Auto';
+  const declaredDubSources = streamflixSources.filter((s) =>
+    Boolean(s.language?.trim()),
+  );
+  const dubOptions = declaredDubSources.length
+    ? activeSource && !activeSource.language?.trim()
+      ? [activeSource, ...declaredDubSources]
+      : declaredDubSources
+    : [];
+  const sortedDubOptions = [...dubOptions].sort((a, b) => {
+    if (a.id === activeStreamflixSourceId) return -1;
+    if (b.id === activeStreamflixSourceId) return 1;
+    if (Boolean(a.verified) !== Boolean(b.verified)) {
+      return a.verified ? -1 : 1;
+    }
+    return 0;
+  });
+  const activeAudioTrack =
+    selectedAudioIndex != null
+      ? audioTracks.find((t) => t.index === selectedAudioIndex)
+      : undefined;
   const rawAudioLabel =
-    selectedAudioIndex == null
-      ? activeSource?.language ||
-        (preferredAudioLanguage
-          ? `Default (${getAudioLanguageLabel(preferredAudioLanguage)})`
-          : 'Default')
-      : audioTracks.find((t) => t.index === selectedAudioIndex)?.label ??
-        'Default';
+    activeAudioTrack?.label ?? activeSource?.language ?? 'Default';
   const audioValue = formatAudioTrackLabel(rawAudioLabel);
 
   return (
@@ -308,7 +326,7 @@ export const PlayerSettingsDrawer = ({
               </SettingsSection>
 
               <SettingsSection title="Audio">
-                {onSelectAudio || streamflixSources.length > 0 ? (
+                {onSelectAudio || dubOptions.length > 0 || dubsLoading ? (
                   <SettingsMenuRow
                     icon={AudioLines}
                     label="Audio track"
@@ -412,20 +430,39 @@ export const PlayerSettingsDrawer = ({
                 ) : null}
               </VStack>
 
-              {onSelectStreamflixSource && streamflixSources.length > 1 ? (
+              {preferredAudioLanguage ? (
+                <Text size="xs" className="px-2 text-muted-foreground">
+                  Preferred audio: {getAudioLanguageLabel(preferredAudioLanguage)}
+                </Text>
+              ) : null}
+
+              {onSelectStreamflixSource &&
+              (sortedDubOptions.length > 0 ||
+                dubsLoading ||
+                streamflixSources.length > 1) ? (
                 <VStack space="xs" className="border-t border-border/50 pt-3">
                   <Text
                     size="2xs"
                     bold
                     className="px-2 uppercase tracking-wide text-muted-foreground"
                   >
-                    Switch audio stream / dub
+                    Available language dubs
                   </Text>
-                  {streamflixSources.map((s) => (
+                  {sortedDubOptions.map((s) => (
                     <OptionRow
                       key={s.id}
-                      label={s.language ? `${s.name} · ${s.language}` : s.name}
-                      hint={s.id === activeStreamflixSourceId ? 'Playing' : 'Switch'}
+                      label={
+                        s.language
+                          ? formatAudioTrackLabel(s.language)
+                          : s.name
+                      }
+                      hint={
+                        s.id === activeStreamflixSourceId
+                          ? `${s.name} · Playing`
+                          : s.verified
+                            ? `${s.name} · Ready`
+                            : s.name
+                      }
                       active={s.id === activeStreamflixSourceId}
                       onPress={() => {
                         onSelectStreamflixSource(s.id);
@@ -433,6 +470,16 @@ export const PlayerSettingsDrawer = ({
                       }}
                     />
                   ))}
+                  {dubsLoading ? (
+                    <Text size="xs" className="px-2 py-1 text-muted-foreground">
+                      Checking available language dubs…
+                    </Text>
+                  ) : null}
+                  {!dubsLoading && sortedDubOptions.length === 0 ? (
+                    <Text size="xs" className="px-2 py-1 text-muted-foreground">
+                      No separate dubbed streams advertised. You can switch servers under Source.
+                    </Text>
+                  ) : null}
                 </VStack>
               ) : null}
             </VStack>

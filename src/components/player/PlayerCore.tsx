@@ -28,8 +28,15 @@ import Video, {
   type TextTracks,
   type VideoRef,
 } from 'react-native-video';
+import {
+  Gesture,
+  GestureDetector,
+} from 'react-native-gesture-handler';
+import { FastForward, RotateCcw, RotateCw } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
+import { HStack } from '@/components/ui/hstack';
+import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { PlaybackOrb } from '@/src/components/player/PlaybackLoader';
 import { PlayerControls } from '@/src/components/player/PlayerControls';
@@ -51,6 +58,7 @@ import { partyContentFromItem } from '@/src/party/content';
 import {
   PlayerSettingsDrawer,
   type PlaybackSpeed,
+  type StreamflixSourceOption,
 } from '@/src/components/player/PlayerSettingsDrawer';
 import {
   PIP_SUBTITLE_FONT_SIZE,
@@ -66,10 +74,20 @@ import { useTVRemote } from '@/src/components/player/useTVRemote';
 import { isRtlLanguage } from '@/src/constants/languages';
 import {
   audioTracksNotice,
+  enrichAudioTrackOptions,
   findPreferredAudioTrackIndex,
+  normalizeAudioLanguageCode,
   resolveActiveAudioIndex,
-  toAudioTrackOptions,
 } from '@/src/utils/audioTracks';
+import {
+  DOUBLE_TAP_ACCUMULATE_WINDOW_MS,
+  DOUBLE_TAP_SEEK_SECONDS,
+  HOLD_TO_2X_MIN_DURATION_MS,
+  nextSeekFeedbackState,
+  resolveDoubleTapZone,
+  resolveEffectivePlaybackRate,
+  type SeekFeedbackState,
+} from '@/src/utils/playerGestures';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
@@ -96,7 +114,11 @@ import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { toResizeMode, useVideoAspect } from '@/src/hooks/useVideoAspect';
 import { useVideoQuality } from '@/src/hooks/useVideoQuality';
 import { File } from 'expo-file-system';
-import { fetchHlsVariants, type Variant } from '@/src/utils/hlsVariants';
+import {
+  fetchHlsMasterInfo,
+  type HlsAudioRendition,
+  type Variant,
+} from '@/src/utils/hlsVariants';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
 import type {
   StreamflixSource,
@@ -133,6 +155,8 @@ interface PlayerCoreProps {
   streamflixSources?: StreamflixSource[];
   activeStreamflixSourceId?: string | null;
   onSelectStreamflixSource?: (id: string, resumeFrom: number) => void;
+  verifiedDubIds?: ReadonlySet<string>;
+  dubsLoading?: boolean;
   extractorSubtitles?: StreamflixSubtitle[];
   /**
    * Called when the resolved stream fails to actually play (native
@@ -215,6 +239,8 @@ export const PlayerCore = ({
   streamflixSources = [],
   activeStreamflixSourceId,
   onSelectStreamflixSource,
+  verifiedDubIds,
+  dubsLoading = false,
   extractorSubtitles = [],
   onPlaybackFailed,
   onPlaybackConfirmed,
@@ -272,6 +298,15 @@ export const PlayerCore = ({
   // rather than persisting app-wide — see the flick-player-controls skill's
   // "session-only vs per-server vs persisted" table.
   const [playbackRate, setPlaybackRate] = useState<PlaybackSpeed>(1);
+  const [holding2x, setHolding2x] = useState(false);
+  const [seekFeedback, setSeekFeedback] = useState<SeekFeedbackState | null>(null);
+  const seekFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const effectivePlaybackRate = resolveEffectivePlaybackRate(
+    playbackRate,
+    holding2x,
+  );
   const {
     volume,
     setVolume,
@@ -305,6 +340,9 @@ export const PlayerCore = ({
   );
 
   const [audioTracks, setAudioTracks] = useState<AudioTrack[]>([]);
+  const [hlsAudioRenditions, setHlsAudioRenditions] = useState<
+    HlsAudioRendition[]
+  >([]);
   // Whether the player has answered at all. Without it an empty menu cannot tell
   // "this stream has no separable audio" from "tracks have not arrived yet".
   const [audioTracksReported, setAudioTracksReported] = useState(false);
@@ -335,6 +373,37 @@ export const PlayerCore = ({
     [audioSettings.preferredLanguage],
   );
 
+  // If the native player omitted ISO language tags on its reported audio tracks
+  // but the HLS master manifest (#EXT-X-MEDIA:TYPE=AUDIO) named them, resolve
+  // the user's preferred audio track as soon as both lists are available.
+  useEffect(() => {
+    if (
+      manualAudioPickRef.current ||
+      selectedAudioIndex != null ||
+      !audioSettings.preferredLanguage ||
+      !audioTracks.length ||
+      !hlsAudioRenditions.length
+    ) {
+      return;
+    }
+    const targetCode = normalizeAudioLanguageCode(
+      audioSettings.preferredLanguage,
+    );
+    if (!targetCode) return;
+    const enriched = enrichAudioTrackOptions(audioTracks, hlsAudioRenditions);
+    const match = enriched.find(
+      (opt) => normalizeAudioLanguageCode(opt.label) === targetCode,
+    );
+    if (match != null) {
+      setSelectedAudioIndex(match.index);
+    }
+  }, [
+    audioTracks,
+    hlsAudioRenditions,
+    audioSettings.preferredLanguage,
+    selectedAudioIndex,
+  ]);
+
   const handleSelectAudio = useCallback((index: number | null) => {
     manualAudioPickRef.current = true;
     setSelectedAudioIndex(index);
@@ -351,8 +420,19 @@ export const PlayerCore = ({
   );
 
   const audioTrackOptions = useMemo(
-    () => toAudioTrackOptions(audioTracks),
-    [audioTracks],
+    () => enrichAudioTrackOptions(audioTracks, hlsAudioRenditions),
+    [audioTracks, hlsAudioRenditions],
+  );
+
+  const drawerStreamflixSources = useMemo<StreamflixSourceOption[]>(
+    () =>
+      streamflixSources.map((s) => ({
+        id: s.id,
+        name: s.name,
+        language: s.language,
+        verified: Boolean(s.uri) || Boolean(verifiedDubIds?.has(s.id)),
+      })),
+    [streamflixSources, verifiedDubIds],
   );
 
   // Subtitle tracks the *stream itself* carries (embedded HLS/MP4 subtitle
@@ -939,11 +1019,15 @@ export const PlayerCore = ({
   useEffect(() => {
     if (!isHls || !masterUri || isOfflineSource) {
       setVariants([]);
+      setHlsAudioRenditions([]);
       return;
     }
     let cancelled = false;
-    fetchHlsVariants(masterUri, sourceObj?.headers).then((v) => {
-      if (!cancelled) setVariants(v);
+    fetchHlsMasterInfo(masterUri, sourceObj?.headers).then((info) => {
+      if (!cancelled) {
+        setVariants(info.variants);
+        setHlsAudioRenditions(info.audioRenditions);
+      }
     });
     return () => {
       cancelled = true;
@@ -1228,14 +1312,16 @@ export const PlayerCore = ({
   }, [show, partyRole, sendParty]);
 
   const seekBy = useCallback(
-    (seconds: number) => {
+    (seconds: number, opts?: { showControls?: boolean }) => {
       if (partyRole === 'guest') return;
       const next = Math.max(0, currentTimeRef.current + seconds);
       videoRef.current?.seek(next);
       if (partyRole === 'host') {
         sendParty({ type: 'seek', positionSeconds: next });
       }
-      show();
+      if (opts?.showControls !== false) {
+        show();
+      }
     },
     [show, partyRole, sendParty],
   );
@@ -1411,6 +1497,104 @@ export const PlayerCore = ({
   const displayTime =
     scrubPreview != null ? scrubPreview * duration : currentTime;
 
+  const canHold2x =
+    !isTV &&
+    isFocused &&
+    !paused &&
+    status === 'ready' &&
+    !locked &&
+    !pipActive &&
+    !overlayOpen &&
+    partyRole !== 'guest';
+
+  // Ensure hold-to-2x can never remain latched if the screen pauses, locks,
+  // enters PiP, or opens a modal drawer mid-press.
+  useEffect(() => {
+    if (!canHold2x) setHolding2x(false);
+  }, [canHold2x]);
+
+  useEffect(() => {
+    return () => {
+      if (seekFeedbackTimerRef.current) {
+        clearTimeout(seekFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerSeekFeedback = useCallback(
+    (direction: 'backward' | 'forward') => {
+      setSeekFeedback((prev) => nextSeekFeedbackState(prev, direction));
+      if (seekFeedbackTimerRef.current) {
+        clearTimeout(seekFeedbackTimerRef.current);
+      }
+      seekFeedbackTimerRef.current = setTimeout(() => {
+        setSeekFeedback(null);
+      }, DOUBLE_TAP_ACCUMULATE_WINDOW_MS);
+    },
+    [],
+  );
+
+  const handleSurfaceDoubleTap = useCallback(
+    (tapX: number) => {
+      if (overlayOpen || locked || pipActive) return;
+      const zone = resolveDoubleTapZone(tapX, windowWidth);
+      if (!zone) return;
+      if (zone === 'toggle') {
+        togglePlay();
+        return;
+      }
+      if (partyRole === 'guest') return;
+      const delta =
+        zone === 'backward'
+          ? -DOUBLE_TAP_SEEK_SECONDS
+          : DOUBLE_TAP_SEEK_SECONDS;
+      seekBy(delta, { showControls: false });
+      triggerSeekFeedback(zone);
+    },
+    [
+      overlayOpen,
+      locked,
+      pipActive,
+      windowWidth,
+      partyRole,
+      togglePlay,
+      seekBy,
+      triggerSeekFeedback,
+    ],
+  );
+
+  const surfaceGesture = useMemo(() => {
+    const longPress = Gesture.LongPress()
+      .minDuration(HOLD_TO_2X_MIN_DURATION_MS)
+      .maxDistance(30)
+      .runOnJS(true)
+      .onStart(() => {
+        if (canHold2x) setHolding2x(true);
+      })
+      .onFinalize(() => {
+        setHolding2x(false);
+      });
+
+    const doubleTap = Gesture.Tap()
+      .numberOfTaps(2)
+      .maxDelay(220)
+      .maxDuration(250)
+      .runOnJS(true)
+      .onEnd((e, success) => {
+        if (success) handleSurfaceDoubleTap(e.x);
+      });
+
+    const singleTap = Gesture.Tap()
+      .numberOfTaps(1)
+      .maxDuration(250)
+      .runOnJS(true)
+      .onEnd((_e, success) => {
+        if (success) toggle();
+      });
+
+    return Gesture.Exclusive(longPress, doubleTap, singleTap);
+  }, [canHold2x, handleSurfaceDoubleTap, toggle]);
+
   return (
     <Box className={`flex-1 bg-black ${isTV ? '' : 'overflow-hidden'}`}>
       <StatusBar hidden />
@@ -1427,7 +1611,7 @@ export const PlayerCore = ({
           resizeMode={toResizeMode(aspect)}
           pointerEvents="none"
           paused={paused}
-          rate={playbackRate}
+          rate={effectivePlaybackRate}
           volume={videoVolume}
           progressUpdateInterval={500}
           preferredForwardBufferDuration={
@@ -1562,6 +1746,7 @@ export const PlayerCore = ({
             currentTime={displayTime}
             duration={duration}
             buffered={buffered}
+            backdropGesture={isTV ? undefined : surfaceGesture}
             onOverlayPress={toggle}
             onBack={onBack}
             onTogglePlay={togglePlay}
@@ -1606,14 +1791,76 @@ export const PlayerCore = ({
             }
             onSelectReaction={partyRoom ? sendReaction : undefined}
           />
-        ) : overlayOpen ? null : (
+        ) : overlayOpen ? null : isTV ? (
           <Pressable
             style={StyleSheet.absoluteFill}
             onPress={show}
             focusable
             hasTVPreferredFocus
           />
+        ) : (
+          <GestureDetector gesture={surfaceGesture}>
+            <Box style={StyleSheet.absoluteFill} collapsable={false} />
+          </GestureDetector>
         ))}
+
+      {!pipActive && holding2x && (
+        <Box
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: 24,
+            alignSelf: 'center',
+            zIndex: 40,
+            backgroundColor: 'rgba(10, 10, 12, 0.86)',
+            borderColor: 'rgba(229, 9, 20, 0.55)',
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 14,
+            paddingVertical: 6,
+          }}
+        >
+          <HStack space="xs" className="items-center">
+            <Icon as={FastForward} size="xs" className="text-primary" />
+            <Text size="xs" bold className="text-white">
+              2× Speed
+            </Text>
+          </HStack>
+        </Box>
+      )}
+
+      {!pipActive && seekFeedback && (
+        <Box
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: '50%',
+            marginTop: -28,
+            ...(seekFeedback.direction === 'backward'
+              ? { left: '14%' }
+              : { right: '14%' }),
+            zIndex: 35,
+            backgroundColor: 'rgba(10, 10, 12, 0.78)',
+            borderColor: 'rgba(255, 255, 255, 0.14)',
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+          }}
+        >
+          <HStack space="xs" className="items-center">
+            <Icon
+              as={seekFeedback.direction === 'backward' ? RotateCcw : RotateCw}
+              size="sm"
+              className="text-white"
+            />
+            <Text size="sm" bold className="text-white">
+              {seekFeedback.direction === 'backward' ? '-' : '+'}
+              {seekFeedback.totalSeconds}s
+            </Text>
+          </HStack>
+        </Box>
+      )}
 
       <PlayerSettingsDrawer
         visible={settingsOpen}
@@ -1621,11 +1868,12 @@ export const PlayerCore = ({
         servers={servers}
         activeServerId={activeServer.id}
         onSelectServer={onSelectServer ? handleSelectServer : undefined}
-        streamflixSources={streamflixSources}
+        streamflixSources={drawerStreamflixSources}
         activeStreamflixSourceId={activeStreamflixSourceId}
         onSelectStreamflixSource={
           onSelectStreamflixSource ? handleSelectStreamflixSource : undefined
         }
+        dubsLoading={dubsLoading}
         audioTracks={audioTrackOptions}
         audioTracksNotice={audioTracksNotice(audioTracks.length, audioTracksReported)}
         selectedAudioIndex={activeAudioIndex}

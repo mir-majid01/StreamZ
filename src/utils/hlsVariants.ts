@@ -36,6 +36,24 @@ export interface Variant {
   label: string;
   /** Raw `CODECS=` list from `#EXT-X-STREAM-INF`, if present. */
   codecs?: string;
+  /** `AUDIO=` group id referenced by `#EXT-X-STREAM-INF`, if any. */
+  audioGroupId?: string;
+}
+
+export interface HlsAudioRendition {
+  groupId: string;
+  name: string;
+  language?: string;
+  uri?: string;
+  isDefault: boolean;
+  autoselect: boolean;
+}
+
+export interface HlsMasterInfo {
+  ok: boolean;
+  isMaster: boolean;
+  variants: Variant[];
+  audioRenditions: HlsAudioRendition[];
 }
 
 /**
@@ -121,6 +139,7 @@ export const parseMasterPlaylist = (
     }
 
     const codecs = attr(line, 'CODECS');
+    const audioGroupId = attr(line, 'AUDIO');
     const label = height > 0 ? `${height}p` : `${Math.round(bandwidth / 1000)}kbps`;
 
     variants.push({
@@ -130,6 +149,7 @@ export const parseMasterPlaylist = (
       bandwidth,
       label,
       codecs,
+      audioGroupId,
     });
   }
 
@@ -146,13 +166,71 @@ export const parseMasterPlaylist = (
   return Array.from(byHeight.values()).sort((a, b) => b.height - a.height);
 };
 
+export const parseMasterAudioRenditions = (
+  text: string,
+  masterUri: string,
+): HlsAudioRendition[] => {
+  if (!text.startsWith('#EXTM3U')) return [];
+  const renditions: HlsAudioRendition[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+    const attrs = line.slice(13);
+    if ((attr(attrs, 'TYPE') ?? '').toUpperCase() !== 'AUDIO') continue;
+
+    const groupId = attr(attrs, 'GROUP-ID') ?? 'default';
+    const rawUri = attr(attrs, 'URI');
+    let absUri: string | undefined;
+    if (rawUri) {
+      try {
+        absUri = new URL(rawUri, masterUri).toString();
+      } catch {
+        absUri = rawUri;
+      }
+    }
+    const language = attr(attrs, 'LANGUAGE')?.trim() || undefined;
+    const name = attr(attrs, 'NAME')?.trim() || language || `Audio ${renditions.length + 1}`;
+    const isDefault = (attr(attrs, 'DEFAULT') ?? '').toUpperCase() === 'YES';
+    const autoselect = (attr(attrs, 'AUTOSELECT') ?? '').toUpperCase() === 'YES';
+
+    const dedupeKey = `${groupId}|${(language ?? '').toLowerCase()}|${name.toLowerCase()}|${absUri ?? ''}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    renditions.push({
+      groupId,
+      name,
+      language,
+      uri: absUri,
+      isDefault,
+      autoselect,
+    });
+  }
+
+  return renditions;
+};
+
+export const parseMasterPlaylistFull = (
+  text: string,
+  masterUri: string,
+): Omit<HlsMasterInfo, 'ok'> => {
+  const variants = parseMasterPlaylist(text, masterUri);
+  const audioRenditions = parseMasterAudioRenditions(text, masterUri);
+  return {
+    isMaster: variants.length > 0,
+    variants,
+    audioRenditions,
+  };
+};
+
 /**
  * Wall-clock timeout for playlist fetches. React Native's `fetch` has no
- * default timeout, so we belt-and-brace with an `AbortController`.  Without
- * this, a hung CDN would leave a download job stuck at 100% forever waiting
- * on the rewrite step to complete.
+ * default timeout, so we belt-and-brace with an `AbortController`.
  */
-const PLAYLIST_FETCH_TIMEOUT_MS = 30_000;
+const PLAYLIST_PROBE_TIMEOUT_MS = 9_000;
+const PLAYLIST_FETCH_TIMEOUT_MS = 20_000;
 
 const fetchWithTimeout = async (
   uri: string,
@@ -168,6 +246,30 @@ const fetchWithTimeout = async (
   }
 };
 
+export const fetchHlsMasterInfo = async (
+  masterUri: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = PLAYLIST_PROBE_TIMEOUT_MS,
+): Promise<HlsMasterInfo> => {
+  try {
+    const res = await fetchWithTimeout(masterUri, { headers }, timeoutMs);
+    if (!res.ok) {
+      return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
+    }
+    const text = await res.text();
+    const trimmed = text.trimStart();
+    if (!trimmed.startsWith('#EXTM3U')) {
+      return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
+    }
+    return {
+      ok: true,
+      ...parseMasterPlaylistFull(trimmed, masterUri),
+    };
+  } catch {
+    return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
+  }
+};
+
 /**
  * Fetch the given master playlist URI and return the parsed variant list.
  * Returns an empty array on network errors, non-2xx responses, or if the
@@ -177,14 +279,8 @@ export const fetchHlsVariants = async (
   masterUri: string,
   headers?: Record<string, string>,
 ): Promise<Variant[]> => {
-  try {
-    const res = await fetchWithTimeout(masterUri, { headers });
-    if (!res.ok) return [];
-    const text = await res.text();
-    return parseMasterPlaylist(text, masterUri);
-  } catch {
-    return [];
-  }
+  const info = await fetchHlsMasterInfo(masterUri, headers);
+  return info.variants;
 };
 
 // -----------------------------------------------------------------------------
@@ -436,6 +532,43 @@ export const rewriteMediaPlaylist = (
   return { playlist: out.join('\n'), leftoverRemoteUris };
 };
 
+export const buildLocalMasterPlaylist = (opts: {
+  videoRelUri: string;
+  width?: number;
+  height?: number;
+  bandwidth?: number;
+  codecs?: string;
+  audioTracks: { relUri: string; name: string; language?: string; isDefault?: boolean }[];
+}): string => {
+  const groupId = 'aud';
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:4'];
+  opts.audioTracks.forEach((audio, index) => {
+    const safeName = audio.name.replace(/"/g, '');
+    const langAttr = audio.language
+      ? `,LANGUAGE="${audio.language.replace(/"/g, '')}"`
+      : '';
+    const isDefault = audio.isDefault ?? index === 0;
+    lines.push(
+      `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="${groupId}",NAME="${safeName}"${langAttr},DEFAULT=${isDefault ? 'YES' : 'NO'},AUTOSELECT=${isDefault ? 'YES' : 'NO'},URI="${audio.relUri}"`,
+    );
+  });
+  const streamAttrs: string[] = [
+    `BANDWIDTH=${Math.max(1000, Math.round(opts.bandwidth ?? 2_000_000))}`,
+  ];
+  if (opts.width && opts.height) {
+    streamAttrs.push(`RESOLUTION=${opts.width}x${opts.height}`);
+  }
+  if (opts.codecs) {
+    streamAttrs.push(`CODECS="${opts.codecs.replace(/"/g, '')}"`);
+  }
+  if (opts.audioTracks.length > 0) {
+    streamAttrs.push(`AUDIO="${groupId}"`);
+  }
+  lines.push(`#EXT-X-STREAM-INF:${streamAttrs.join(',')}`);
+  lines.push(opts.videoRelUri);
+  return lines.join('\n');
+};
+
 /**
  * Rewrite relative HLS paths (`segments/00000.ts`, `URI="segments/key-0.bin"`)
  * to absolute `file://` URIs next to `playlistFileUri`. ExoPlayer's
@@ -458,7 +591,11 @@ export const toAbsoluteFilePlaylist = (
     .split(/\r?\n/)
     .map((raw) => {
       const trimmed = raw.trim();
-      if (trimmed.startsWith('#EXT-X-KEY:') || trimmed.startsWith('#EXT-X-MAP:')) {
+      if (
+        trimmed.startsWith('#EXT-X-KEY:') ||
+        trimmed.startsWith('#EXT-X-MAP:') ||
+        trimmed.startsWith('#EXT-X-MEDIA:')
+      ) {
         return raw.replace(
           /URI=("([^"]*)"|([^,"\s]+))/i,
           (_m, _all: string, quoted?: string, unquoted?: string) => {

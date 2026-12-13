@@ -1,6 +1,7 @@
 import {
   cacheKey,
   fetchPlaylistText,
+  loadCachedPlaylistCatalogue,
   loadPlaylistCatalogue,
   type FetchLike,
   type TextStore,
@@ -184,6 +185,28 @@ describe('catalogue sources are contacted together', () => {
     const catalogue = await running;
     expect(catalogue.outcomes.map((o) => o.state)).toEqual(['fresh', 'fresh']);
     expect(catalogue.entries).toHaveLength(2);
+  });
+
+  it('loads previously cached playlists instantly without network calls', async () => {
+    const store = memoryStore({
+      [cacheKey('a')]: JSON.stringify({
+        fetchedAt: 123456,
+        entries: [
+          {
+            id: 'iptv:a:ch1',
+            name: 'Channel One',
+            streamUrl: 'https://cdn.example/ch1.m3u8',
+            categories: ['News'],
+            sourceIds: ['a'],
+          },
+        ],
+      }),
+    });
+    const res = await loadCachedPlaylistCatalogue([A, B], store);
+    expect(res).not.toBeNull();
+    expect(res!.oldestFetchedAt).toBe(123456);
+    expect(res!.catalogue.entries).toHaveLength(1);
+    expect(res!.catalogue.entries[0].id).toBe('iptv:a:ch1');
   });
 
 });

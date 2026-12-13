@@ -127,6 +127,68 @@ const readCache = async (
   }
 };
 
+export interface CachedCatalogueResult {
+  catalogue: PlaylistCatalogue;
+  oldestFetchedAt: number;
+}
+
+/**
+ * Reads previously cached playlist sources directly from local storage without
+ * touching the network, enabling sub-200ms cold starts on Live TV.
+ */
+export async function loadCachedPlaylistCatalogue(
+  sources: PlaylistSource[],
+  store: TextStore,
+): Promise<CachedCatalogueResult | null> {
+  const outcomes = await Promise.all(
+    sources.map(async (source): Promise<{ outcome: SourceOutcome; fetchedAt: number | null }> => {
+      const cached = await readCache(store, source.id);
+      if (!cached) {
+        return {
+          outcome: {
+            sourceId: source.id,
+            state: 'unavailable',
+            fetchedAt: null,
+            entries: [],
+            reason: 'no-cache',
+          },
+          fetchedAt: null,
+        };
+      }
+      return {
+        outcome: {
+          sourceId: source.id,
+          state: 'cached',
+          fetchedAt: cached.fetchedAt,
+          entries: cached.entries,
+          reason: 'no-cache',
+        },
+        fetchedAt: cached.fetchedAt,
+      };
+    }),
+  );
+
+  const nonEmpty = outcomes.filter((o) => o.outcome.entries.length > 0);
+  if (!nonEmpty.length) return null;
+
+  const settled = outcomes.map((o) => o.outcome);
+  const oldestFetchedAt = Math.min(
+    ...nonEmpty.map((o) => o.fetchedAt ?? Date.now()),
+  );
+  const merged = mergePlaylists(
+    settled.map((o) => ({ sourceId: o.sourceId, entries: o.entries })),
+  );
+  return {
+    catalogue: {
+      entries: merged.entries,
+      facets: buildFacets(merged.entries),
+      stats: merged.stats,
+      outcomes: settled,
+    },
+    oldestFetchedAt,
+  };
+}
+
 /**
  * Refreshes every source and merges the results.
  *

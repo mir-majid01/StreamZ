@@ -1,4 +1,5 @@
 import type { AudioTrack } from 'react-native-video';
+import type { HlsAudioRendition } from '@/src/utils/hlsVariants';
 
 export interface AudioTrackOption {
   /** The player's own index, what `selectedAudioTrack: {type:'index'}` expects. */
@@ -179,6 +180,74 @@ export const findPreferredAudioTrackIndex = (
     }
   }
   return null;
+};
+
+export const isGenericAudioLabel = (raw?: string | null): boolean => {
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  if (!cleaned) return true;
+  if (
+    cleaned === 'und' ||
+    cleaned === 'unknown' ||
+    cleaned === 'default' ||
+    cleaned === 'audio' ||
+    cleaned === 'aac'
+  ) {
+    return true;
+  }
+  return /^(?:track|audio)\s*\d+$/i.test(cleaned);
+};
+
+/**
+ * Enrich native `<Video onAudioTracks>` entries with HLS `#EXT-X-MEDIA:TYPE=AUDIO`
+ * rendition metadata when the native player only exposed a generic label
+ * ("Track 1", "und") or raw language code. Always preserves native `index`.
+ */
+export const enrichAudioTrackOptions = (
+  tracks: AudioTrack[],
+  renditions: HlsAudioRendition[] = [],
+): AudioTrackOption[] => {
+  const base = toAudioTrackOptions(tracks);
+  if (!renditions.length) return base;
+
+  return base.map((option, position) => {
+    const track = tracks[position];
+    const trackCode =
+      normalizeAudioLanguageCode(track?.language) ||
+      normalizeAudioLanguageCode(track?.title);
+    const matched =
+      (trackCode
+        ? renditions.find(
+            (r) =>
+              normalizeAudioLanguageCode(r.language) === trackCode ||
+              normalizeAudioLanguageCode(r.name) === trackCode,
+          )
+        : undefined) ??
+      (isGenericAudioLabel(option.label) &&
+      renditions.length === tracks.length
+        ? renditions[position]
+        : undefined);
+    if (!matched) return option;
+
+    const langLabel = matched.language
+      ? getAudioLanguageLabel(matched.language)
+      : '';
+    const rawName = matched.name.trim();
+    const formattedName = rawName ? formatAudioTrackLabel(rawName) : '';
+    const richLabel =
+      langLabel &&
+      formattedName &&
+      formattedName.toLowerCase() !== langLabel.toLowerCase()
+        ? `${langLabel} · ${formattedName}`
+        : formattedName || langLabel;
+    if (!richLabel) return option;
+    if (
+      isGenericAudioLabel(option.label) ||
+      ISO2_TO_ISO1[option.label.trim().toLowerCase()] != null
+    ) {
+      return { index: option.index, label: richLabel };
+    }
+    return option;
+  });
 };
 
 /** Preferred audio list for `rankSources`, falling back cleanly when unset. */

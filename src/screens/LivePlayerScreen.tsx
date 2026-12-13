@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StatusBar, StyleSheet, useWindowDimensions } from 'react-native';
-import Video, { type ReactVideoSource } from 'react-native-video';
+import { Platform, Pressable, StatusBar, StyleSheet, useWindowDimensions } from 'react-native';
+import Video, { ViewType, type ReactVideoSource } from 'react-native-video';
 import { useKeepAwake } from 'expo-keep-awake';
-import { ArrowLeft, VideoOff } from 'lucide-react-native';
+import { ArrowLeft, VideoOff, Volume2 } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
@@ -46,9 +46,13 @@ import {
   type LivePlaybackTelemetry,
 } from '@/src/services/liveTv/livePlaybackTuning';
 import { FONT } from '@/src/theme/tokens';
+import { toResizeMode, useVideoAspect } from '@/src/hooks/useVideoAspect';
+import { useLiveWatchSession } from '@/src/hooks/useWatchSession';
 import { isTV } from '@/src/utils/tv';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import type { RootStackScreenProps } from '@/src/navigation/types';
+
+const LIVE_STARTUP_WATCHDOG_MS = 12_000;
 
 const playbackDiagnosticSummary = (failure: PlaybackFailure | null): string | null => {
   if (!failure) return null;
@@ -111,8 +115,15 @@ export const LivePlayerScreen = ({
   /** "Retrying (1 of 2)…" while an automatic retry is queued or re-arming. */
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [firstFrameReceived, setFirstFrameReceived] = useState(false);
+  const [audioOnlyBroadcast, setAudioOnlyBroadcast] = useState(false);
   const [paused, setPaused] = useState(false);
   const [volume, setVolume] = useState(1);
+  const { aspect } = useVideoAspect();
+  useLiveWatchSession(
+    channel,
+    gateAuthorized && firstFrameReceived && !paused && !error && !loading,
+  );
   const [channelsOpen, setChannelsOpen] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const requestIdRef = useRef(0);
@@ -253,6 +264,8 @@ export const LivePlayerScreen = ({
     bufferingSinceRef.current = null;
     setTelemetry(EMPTY_LIVE_TELEMETRY);
     setChain(null);
+    setFirstFrameReceived(false);
+    setAudioOnlyBroadcast(false);
     setRetriesSpent(null);
     setRetryNotice(null);
     setPlaybackDiagnostics(null);
@@ -274,7 +287,8 @@ export const LivePlayerScreen = ({
   const primeContainer = useCallback(
     async (target: LiveStream): Promise<void> => {
       if (!target.url || urlDeclaresContainer(target.url)) return;
-      await askTheHost(target);
+      const probed = await askTheHost(target);
+      if (probed) setChain(probed);
     },
     [askTheHost],
   );
@@ -329,7 +343,7 @@ export const LivePlayerScreen = ({
       setLoading(false);
       void DaddyLiveService.pushRecent(initialChannel.id);
     })();
-  }, [initialChannel, initialStream, loadStream, primeContainer]);
+  }, [gateAuthorized, initialChannel, initialStream, loadStream, primeContainer]);
 
   const source = useMemo<ReactVideoSource | null>(() => {
     if (!stream?.url) return null;
@@ -490,12 +504,48 @@ export const LivePlayerScreen = ({
   }, []);
 
   const handleFirstFrame = useCallback(() => {
+    setFirstFrameReceived(true);
     const started = loadStartedAtRef.current;
     if (started === null) return;
     setTelemetry((t) =>
       t.firstFrameMs === null ? { ...t, firstFrameMs: Date.now() - started } : t,
     );
   }, []);
+
+  // Bound how long the player can sit on a black screen waiting for headers/frames
+  // when ExoPlayer neither produces a frame nor emits an error event.
+  useEffect(() => {
+    if (
+      !source ||
+      loading ||
+      error ||
+      firstFrameReceived ||
+      audioOnlyBroadcast ||
+      retryNotice ||
+      paused
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handlePlaybackError({
+        error: {
+          errorString: 'ExoPlaybackException: Stream startup timed out',
+          errorCode: '22001',
+        },
+      });
+    }, LIVE_STARTUP_WATCHDOG_MS);
+    return () => clearTimeout(timer);
+  }, [
+    source,
+    loading,
+    error,
+    firstFrameReceived,
+    audioOnlyBroadcast,
+    retryNotice,
+    paused,
+    attemptToken,
+    handlePlaybackError,
+  ]);
 
   /**
    * A buffer event before the first frame is the tune still filling, not a rebuffer. Only
@@ -535,7 +585,7 @@ export const LivePlayerScreen = ({
   return (
     <Box className="flex-1 bg-black">
       <StatusBar hidden />
-      {source && !loading ? (
+      {source && !loading && !error ? (
         <Video
           // Channel id alone is not enough: a retry of the same channel hands the player the same
           // URL, which react-native-video considers an unchanged source, so the token is what
@@ -547,8 +597,9 @@ export const LivePlayerScreen = ({
               ? StyleSheet.absoluteFill
               : { width: windowWidth, height: windowHeight }
           }
+          viewType={Platform.OS === 'android' ? ViewType.TEXTURE : undefined}
           controls={false}
-          resizeMode="contain"
+          resizeMode={toResizeMode(aspect)}
           pointerEvents="none"
           paused={paused}
           volume={volume}
@@ -567,6 +618,17 @@ export const LivePlayerScreen = ({
               audioFormats: audioFormatsOf(payload?.audioTracks ?? []),
               audioSelected: anyAudioTrackSelected(payload?.audioTracks ?? []),
             }));
+            const loadedAudioCount = payload?.audioTracks?.length ?? 0;
+            const noVideoSize =
+              !payload?.naturalSize?.width || !payload?.naturalSize?.height;
+            const videoTracks = (payload as { videoTracks?: unknown[] })
+              ?.videoTracks;
+            const noVideoTracks =
+              Array.isArray(videoTracks) && videoTracks.length === 0;
+            if (loadedAudioCount > 0 && (noVideoSize || noVideoTracks)) {
+              setAudioOnlyBroadcast(true);
+              setFirstFrameReceived(true);
+            }
             clearRetryTimer();
             setRetryNotice(null);
             setRetriesSpent(null);
@@ -592,6 +654,38 @@ export const LivePlayerScreen = ({
           title={`Tuning ${channel.name}…`}
           subtitle="Connecting to live broadcast…"
         />
+      ) : null}
+
+      {!loading &&
+      source &&
+      !firstFrameReceived &&
+      !audioOnlyBroadcast &&
+      !error &&
+      !retryNotice ? (
+        <Center
+          pointerEvents="none"
+          style={StyleSheet.absoluteFill}
+          className="bg-black/80 px-8"
+        >
+          <PlaybackOrb />
+          <Text size="sm" className="mt-4 text-center text-muted-foreground">
+            Buffering {channel.name}…
+          </Text>
+        </Center>
+      ) : null}
+
+      {audioOnlyBroadcast && !error && !loading ? (
+        <Center pointerEvents="none" style={StyleSheet.absoluteFill} className="px-8">
+          <Box className="items-center rounded-2xl border border-border bg-card/90 px-6 py-5">
+            <Icon as={Volume2} size="xl" className="mb-3 text-primary" />
+            <Text size="md" bold className="text-center text-foreground">
+              {channel.name}
+            </Text>
+            <Text size="xs" className="mt-1 text-center text-muted-foreground">
+              Audio broadcast playing
+            </Text>
+          </Box>
+        </Center>
       ) : null}
 
       {retryNotice && !loading && !error ? (

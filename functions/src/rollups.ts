@@ -36,9 +36,12 @@ export const onWatchSessionWritten = onDocumentWritten(
       content.set(
         {
           contentId: after.contentId,
+          title: after.contentTitle ?? null,
           contentTitle: after.contentTitle ?? null,
+          contentType: after.contentType ?? null,
           totalWatchMs: FieldValue.increment(clamped),
           sessions: FieldValue.increment(1),
+          lastWatchedAt: Number(after.endedAt ?? after.updatedAt ?? Date.now()),
         },
         { merge: true },
       ),

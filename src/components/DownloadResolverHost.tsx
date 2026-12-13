@@ -30,7 +30,9 @@ import {
  */
 export const DownloadResolverHost = () => {
   const [job, setJob] = useState<ResolveRequest | null>(null);
+  const requestSeqRef = useRef(0);
   const pendingRef = useRef<{
+    seq: number;
     resolve: (value: ResolvedStream) => void;
     reject: (reason: unknown) => void;
   } | null>(null);
@@ -43,9 +45,15 @@ export const DownloadResolverHost = () => {
           mediaType: req.type,
           season: req.season,
           episode: req.episode,
+          title: req.title,
+          imdbId: req.imdbId,
         }).then((resolved) => {
           if (!resolved) throw new Error('Streamflix: no stream found');
-          return { videoUrl: resolved.uri, isWebM: false };
+          return {
+            videoUrl: resolved.uri,
+            isWebM: false,
+            headers: resolved.headers,
+          };
         });
       }
       if (req.server.resolver === 'flixquest') {
@@ -60,16 +68,20 @@ export const DownloadResolverHost = () => {
           full: true,
         }).then((resolved) => {
           if (!resolved) throw new Error('FlixQuest: no stream found');
-          return { videoUrl: resolved.uri, isWebM: false };
+          return {
+            videoUrl: resolved.uri,
+            isWebM: false,
+            headers: resolved.headers,
+          };
         });
       }
       return new Promise<ResolvedStream>((resolve, reject) => {
-        // If a scrape is already in-flight, refuse a concurrent request.
         if (pendingRef.current) {
-          reject(new Error('Resolver busy'));
-          return;
+          pendingRef.current.reject(new Error('Superseded by new download request'));
+          pendingRef.current = null;
         }
-        pendingRef.current = { resolve, reject };
+        const seq = ++requestSeqRef.current;
+        pendingRef.current = { seq, resolve, reject };
         setJob(req);
       });
     };
@@ -89,23 +101,28 @@ export const DownloadResolverHost = () => {
 
   if (!job) return null;
 
+  const activeSeq = pendingRef.current?.seq ?? 0;
+
   const handleExtracted = (stream: ExtractedStream) => {
     const pending = pendingRef.current;
+    if (!pending || pending.seq !== activeSeq) return;
     pendingRef.current = null;
     setJob(null);
-    if (pending) pending.resolve(stream);
+    pending.resolve(stream);
   };
 
   const handleError = (message: string) => {
     const pending = pendingRef.current;
+    if (!pending || pending.seq !== activeSeq) return;
     pendingRef.current = null;
     setJob(null);
-    if (pending) pending.reject(new Error(message));
+    pending.reject(new Error(message));
   };
 
   return (
     <View style={styles.hidden} pointerEvents="none">
       <WebViewScraper
+        key={activeSeq}
         server={job.server}
         tmdbId={job.tmdbId}
         imdbId={job.imdbId}

@@ -38,6 +38,7 @@ import { TMDBService } from '@/src/services/TMDBService';
 import { buildEmbedUrl } from '@/src/utils/streamUrl';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
 import {
+  STREAMFLIX_SERVER_ID,
   StreamflixService,
   isStreamflixServer,
   type StreamflixSource,
@@ -504,6 +505,8 @@ export const PlayerScreen = ({
       setTryingStreamflixSource(null);
       setPreferredStreamflixSourceId(null);
       setStreamflixSources([]);
+      setFallbackDubSources([]);
+      setVerifiedDubIds(new Set());
       setSourceRanking([]);
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
@@ -577,6 +580,14 @@ export const PlayerScreen = ({
   const [streamflixSources, setStreamflixSources] = useState<StreamflixSource[]>(
     [],
   );
+  const [fallbackDubSources, setFallbackDubSources] = useState<
+    StreamflixSource[]
+  >([]);
+  const [verifiedDubIds, setVerifiedDubIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [dubsLoading, setDubsLoading] = useState(false);
+  const explicitDubAttemptRef = useRef<string | null>(null);
   /**
    * The scorer's per-candidate breakdown for the current listing, kept only so
    * the developer-only rail can say *why* a source sits where it does. Nothing
@@ -624,6 +635,25 @@ export const PlayerScreen = ({
 
   const playResolvedSource = useCallback(
     (resolved: StreamflixSource) => {
+      explicitDubAttemptRef.current = null;
+      const unpacked = StreamflixService.flattenAlternates([resolved]);
+      if (unpacked.length > 0) {
+        setVerifiedDubIds((prev) => {
+          const next = new Set(prev);
+          for (const u of unpacked) {
+            if (u.uri) next.add(u.id);
+          }
+          return next;
+        });
+        setStreamflixSources((prev) => {
+          if (!prev.length) return prev;
+          const byId = new Map(prev.map((s) => [s.id, s]));
+          for (const u of unpacked) {
+            byId.set(u.id, { ...(byId.get(u.id) ?? {}), ...u });
+          }
+          return Array.from(byId.values());
+        });
+      }
       finish({
         uri: resolved.uri,
         // The player-facing hint comes from the URL, not from `resolved.kind`.
@@ -915,6 +945,32 @@ export const PlayerScreen = ({
             continue;
           }
 
+          if (preferredStreamflixSourceId === current.id) {
+            const outcome = await tryCandidate(
+              current,
+              budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+              true,
+            );
+            if (outcome === 'stop') return;
+            if (explicitDubAttemptRef.current === current.id) {
+              explicitDubAttemptRef.current = null;
+              toast.show({
+                placement: 'top',
+                duration: 3200,
+                render: ({ id }) => (
+                  <Toast nativeID={id} action="warning" variant="solid">
+                    <ToastTitle>Selected audio dub unavailable</ToastTitle>
+                    <ToastDescription>
+                      Switching to another working stream.
+                    </ToastDescription>
+                  </Toast>
+                ),
+              });
+            }
+            cursor += 1;
+            continue;
+          }
+
           const batch: StreamflixSource[] = [];
           let end = cursor;
           while (
@@ -1064,16 +1120,145 @@ export const PlayerScreen = ({
 
   const handleSelectStreamflixSource = useCallback(
     (id: string, resumeFromSeconds: number, opts?: { failover?: boolean }) => {
-      if (id === activeStreamflixSourceId) return;
-      if (!opts?.failover) resetTriedStreamflix();
+      if (usingRestResolver && id === activeStreamflixSourceId) return;
+      if (!opts?.failover) {
+        resetTriedStreamflix();
+        explicitDubAttemptRef.current = id;
+      }
+      if (!usingStreamflix && !usingFlixquest) {
+        const streamflixServerId =
+          servers.find(isStreamflixServer)?.id ?? STREAMFLIX_SERVER_ID;
+        const dubTargetKey = `${streamflixServerId}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+        if (fallbackDubSources.length > 0) {
+          listedCacheRef.current = {
+            key: dubTargetKey,
+            sources: fallbackDubSources,
+          };
+          setStreamflixSources(fallbackDubSources);
+        }
+        setSessionServerId(streamflixServerId);
+      }
       setPreferredStreamflixSourceId(id);
       resolvedRef.current = false;
       setSource(null);
       setNoSource(false);
       setEffectiveResumeFrom(resumeFromSeconds);
     },
-    [activeStreamflixSourceId, resetTriedStreamflix],
+    [
+      usingRestResolver,
+      usingStreamflix,
+      usingFlixquest,
+      activeStreamflixSourceId,
+      resetTriedStreamflix,
+      servers,
+      item.id,
+      type,
+      season,
+      episode,
+      fallbackDubSources,
+    ],
   );
+
+  // Discover and verify available audio dubs in the background once playback is
+  // running — including when playback started on a WebView server so Audio
+  // settings can still surface real Hindi/English/other dubs.
+  useEffect(() => {
+    if (!gateAuthorized || playingDownloaded || !source || usingFlixquest) {
+      setDubsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    const discover = async () => {
+      setDubsLoading(true);
+      try {
+        let baseCandidates = streamflixSources;
+        if (!usingStreamflix || baseCandidates.length === 0) {
+          const req = {
+            tmdbId: item.id,
+            mediaType: type,
+            season,
+            episode,
+            title: getTitle(item),
+            year,
+            imdbId: imdbIdForListingRef.current,
+          };
+          const listed = await StreamflixService.listSources(
+            req,
+            controller.signal,
+          );
+          if (cancelled || controller.signal.aborted) return;
+          const ranked = rankSources(listed, {
+            platform: Platform.OS,
+            preferredAudioLanguages: buildPreferredAudioOrder(
+              audioSettings.preferredLanguage,
+            ),
+          }).map((r) => r.source);
+          baseCandidates = ranked;
+          if (!usingStreamflix) {
+            setFallbackDubSources(
+              ranked.filter((s) => Boolean(s.language?.trim())),
+            );
+          }
+        }
+        if (!baseCandidates.length || cancelled) return;
+
+        const verified = await StreamflixService.probeLanguageDubs(
+          baseCandidates,
+          {
+            signal: controller.signal,
+            imdbId: imdbIdForListingRef.current,
+            timeoutMs: 6500,
+          },
+        );
+        if (cancelled || controller.signal.aborted || !verified.length) return;
+
+        setVerifiedDubIds((prev) => {
+          const next = new Set(prev);
+          for (const v of verified) next.add(v.id);
+          return next;
+        });
+
+        const mergeInto = (prev: StreamflixSource[]) => {
+          const byId = new Map(prev.map((s) => [s.id, s]));
+          for (const v of verified) {
+            byId.set(v.id, { ...(byId.get(v.id) ?? {}), ...v });
+          }
+          return Array.from(byId.values());
+        };
+        if (usingStreamflix) {
+          setStreamflixSources((prev) => mergeInto(prev));
+        } else {
+          setFallbackDubSources((prev) =>
+            mergeInto(prev).filter((s) => Boolean(s.language?.trim())),
+          );
+        }
+      } catch {
+        // Background dub probing is best-effort.
+      } finally {
+        if (!cancelled) setDubsLoading(false);
+      }
+    };
+    void discover();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // Only re-run when a new stream starts playing (not when `streamflixSources`
+    // mutates from our own merge below).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    gateAuthorized,
+    playingDownloaded,
+    source,
+    usingStreamflix,
+    usingFlixquest,
+    item.id,
+    type,
+    season,
+    episode,
+    year,
+  ]);
 
   // A stream that DID resolve but then failed to actually play (403,
   // decoder/DRM issue, etc.) — reported by `PlayerCore`'s native `<Video>`
@@ -1218,6 +1403,8 @@ export const PlayerScreen = ({
     resetTriedStreamflix();
     setPreferredStreamflixSourceId(null);
     setStreamflixSources([]);
+    setFallbackDubSources([]);
+    setVerifiedDubIds(new Set());
     setSourceRanking([]);
     setActiveStreamflixSourceId(null);
     setExtractorSubtitles([]);
@@ -1241,6 +1428,8 @@ export const PlayerScreen = ({
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
       setStreamflixSources([]);
+      setFallbackDubSources([]);
+      setVerifiedDubIds(new Set());
       setSourceRanking([]);
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
@@ -1269,6 +1458,8 @@ export const PlayerScreen = ({
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
       setStreamflixSources([]);
+      setFallbackDubSources([]);
+      setVerifiedDubIds(new Set());
       setSourceRanking([]);
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
@@ -1292,6 +1483,8 @@ export const PlayerScreen = ({
     resetTriedStreamflix();
     setPreferredStreamflixSourceId(null);
     setStreamflixSources([]);
+    setFallbackDubSources([]);
+    setVerifiedDubIds(new Set());
     setSourceRanking([]);
     setActiveStreamflixSourceId(null);
     setExtractorSubtitles([]);
@@ -1530,13 +1723,19 @@ export const PlayerScreen = ({
           type === 'tv' && role !== 'guest' ? handleSelectEpisode : undefined
         }
         onSelectServer={playingDownloaded ? undefined : handleSelectServer}
-        streamflixSources={usingRestResolver ? streamflixSources : []}
+        streamflixSources={
+          playingDownloaded
+            ? []
+            : usingRestResolver
+              ? streamflixSources
+              : fallbackDubSources
+        }
         activeStreamflixSourceId={activeStreamflixSourceId}
         onSelectStreamflixSource={
-          playingDownloaded || !usingRestResolver
-            ? undefined
-            : handleSelectStreamflixSource
+          playingDownloaded ? undefined : handleSelectStreamflixSource
         }
+        verifiedDubIds={verifiedDubIds}
+        dubsLoading={dubsLoading}
         extractorSubtitles={extractorSubtitles}
         onPlaybackFailed={playingDownloaded ? undefined : handlePlaybackFailed}
         onPlaybackConfirmed={handlePlaybackConfirmed}

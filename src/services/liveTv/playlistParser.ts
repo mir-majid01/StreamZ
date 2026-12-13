@@ -51,6 +51,7 @@ const HEADER_ALLOWLIST: Record<string, string> = {
   'http-user-agent': 'User-Agent',
   'http-referrer': 'Referer',
   'http-referer': 'Referer',
+  'http-origin': 'Origin',
   'http-accept': 'Accept',
   'http-cookie': 'Cookie',
 };

@@ -162,27 +162,44 @@ export const StreamZLogo = ({
   size = 28,
   mono = false,
   color = '#FFFFFF',
+  showMark = true,
 }: {
   /** Cap height of the wordmark text; the Z scales to match. */
   size?: number;
   mono?: boolean;
   color?: string;
-}) => (
-  <HStack className="items-center" space="xs">
-    <StreamZText
-      style={{
-        fontFamily: FONT.display,
-        fontSize: size,
-        lineHeight: size * 1.1,
-        color,
-        letterSpacing: -0.5,
-      }}
-    >
-      Stream
-    </StreamZText>
-    <StreamZZMark size={size * 1.02} color={color} accent={!mono} />
-  </HStack>
-);
+  /** Set false when the icon crest is rendered above (e.g. splash ident). */
+  showMark?: boolean;
+}) => {
+  const wordStyle: TextStyle = {
+    fontFamily: FONT.display,
+    fontSize: size,
+    lineHeight: size * 1.15,
+    color,
+    letterSpacing: showMark ? -0.5 : size * 0.04,
+  };
+  return (
+    <HStack className="items-center" space="xs">
+      <StreamZText allowFontScaling={false} style={wordStyle}>
+        Stream
+        {!showMark ? (
+          <Text
+            allowFontScaling={false}
+            style={{
+              ...wordStyle,
+              color: mono ? color : MARK_RAMP.bright,
+            }}
+          >
+            Z
+          </Text>
+        ) : null}
+      </StreamZText>
+      {showMark ? (
+        <StreamZZMark size={size * 1.02} color={color} accent={!mono} />
+      ) : null}
+    </HStack>
+  );
+};
 
 /**
  * The horizontal lockup: mark beside the wordmark, with only the Z carrying the
