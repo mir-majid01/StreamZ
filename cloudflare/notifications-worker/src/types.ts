@@ -3,17 +3,20 @@ export interface Env {
   FIREBASE_CLIENT_EMAIL: string;
   FIREBASE_PRIVATE_KEY: string;
   WORKER_ADMIN_SECRET?: string;
+  TMDB_API_KEY?: string;
   KEYS_STOCK_THRESHOLD?: string;
   KEYS_STOCK_COOLDOWN_HOURS?: string;
   ABUSE_ROTATION_THRESHOLD?: string;
   ENABLE_RELEASE_BROADCAST?: string;
+  ENABLE_NEW_MOVIE_BROADCAST?: string;
 }
 
 export type NotificationTopic =
   | 'keys-stock'
   | 'expirations'
   | 'abuse-signals'
-  | 'streamz-users';
+  | 'streamz-users'
+  | `user-${string}`;
 
 export interface NotificationStateDoc {
   lastKeysStockAlertAt?: number;
@@ -22,6 +25,9 @@ export interface NotificationStateDoc {
   lastAbuseCheckAt?: number;
   lastAbuseAlertAt?: number;
   lastAnnouncedVersion?: string;
+  lastMovieDay?: string;
+  lastAnnouncedMovieId?: number;
+  userExpiryNotified?: Record<string, string>;
   lastCronRunAt?: number;
 }
 
@@ -42,6 +48,7 @@ export interface CheckRunResult {
     expiringToday: number;
     abuseRefusals: number;
     suspiciousRotationUids: number;
+    userExpiryAlerts: number;
     latestReleaseVersion: string | null;
   };
   sent: Array<{

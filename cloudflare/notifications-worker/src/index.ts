@@ -94,7 +94,19 @@ export default {
 
       try {
         const accessToken = await getGoogleAccessToken(env);
-        await subscribeTokenToTopic({ accessToken, topic, token: body.token });
+        const subs: Array<Promise<void>> = [
+          subscribeTokenToTopic({ accessToken, topic, token: body.token }),
+        ];
+        if (topic === 'streamz-users' && /^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
+          subs.push(
+            subscribeTokenToTopic({
+              accessToken,
+              topic: `user-${caller.uid}`,
+              token: body.token,
+            }),
+          );
+        }
+        await Promise.all(subs);
         return json({ ok: true, uid: caller.uid, topic });
       } catch (err) {
         return json(

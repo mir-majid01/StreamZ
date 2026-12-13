@@ -179,7 +179,31 @@ test('runScheduledChecks sends admin alerts and release notifications respecting
           { status: 200 },
         );
       }
+      if (coll === 'users') {
+        const filters = JSON.stringify(body.structuredQuery.where);
+        if (filters.includes('expiresAt')) {
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: 'projects/streamz-c98b9/databases/(default)/documents/users/user123',
+                  fields: { expiresAt: { integerValue: String(nowMs + 3600_000) } },
+                },
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+      }
       return new Response(JSON.stringify([{}]), { status: 200 });
+    }
+    if (u.startsWith('https://api.themoviedb.org/3/movie/now_playing')) {
+      return new Response(
+        JSON.stringify({
+          results: [{ id: 901, title: 'Midnight Horizon', overview: 'Action thriller now streaming.' }],
+        }),
+        { status: 200 },
+      );
     }
     if (u.endsWith('/messages:send')) {
       const payload = JSON.parse(init.body);
@@ -193,15 +217,27 @@ test('runScheduledChecks sends admin alerts and release notifications respecting
     throw new Error(`Unexpected fetch: ${init.method || 'GET'} ${u}`);
   };
 
-  const res = await runScheduledChecks(baseEnv, { nowMs, fetchFn: mockFetch });
+  const res = await runScheduledChecks(
+    { ...baseEnv, TMDB_API_KEY: 'tmdb-test-key' },
+    { nowMs, fetchFn: mockFetch },
+  );
   assert.equal(res.metrics.unusedKeys, 4);
   assert.equal(res.metrics.expiringToday, 2);
   assert.equal(res.metrics.abuseRefusals, 1);
+  assert.equal(res.metrics.userExpiryAlerts, 1);
   assert.equal(res.metrics.latestReleaseVersion, '2.3.14');
 
   const topics = fcmCalls.map((m) => m.topic).sort();
-  assert.deepEqual(topics, ['abuse-signals', 'expirations', 'keys-stock', 'streamz-users']);
+  assert.deepEqual(topics, [
+    'abuse-signals',
+    'expirations',
+    'keys-stock',
+    'streamz-users',
+    'streamz-users',
+    'user-user123',
+  ]);
   assert.ok(patchedState.fields.lastAnnouncedVersion.stringValue === '2.3.14');
+  assert.equal(patchedState.fields.lastAnnouncedMovieId.integerValue, '901');
 });
 
 test('Worker HTTP endpoints enforce auth and serve health & console', async () => {

@@ -9,7 +9,8 @@
     "KEYS_STOCK_THRESHOLD": "10",
     "KEYS_STOCK_COOLDOWN_HOURS": "12",
     "ABUSE_ROTATION_THRESHOLD": "2",
-    "ENABLE_RELEASE_BROADCAST": "true"
+    "ENABLE_RELEASE_BROADCAST": "true",
+    "ENABLE_NEW_MOVIE_BROADCAST": "true"
   },
   "triggers": {
     "crons": ["*/15 * * * *"]

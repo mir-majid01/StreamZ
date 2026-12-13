@@ -14,7 +14,9 @@ export interface FcmSendParams {
 }
 
 export const defaultChannelForTopic = (topic: NotificationTopic): string =>
-  topic === 'streamz-users' ? 'streamz-announcements' : 'admin_alerts';
+  topic === 'keys-stock' || topic === 'expirations' || topic === 'abuse-signals'
+    ? 'admin_alerts'
+    : 'streamz-announcements';
 
 export function buildFcmTopicPayload(params: {
   topic: NotificationTopic;
