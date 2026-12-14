@@ -1537,7 +1537,10 @@ export function renderFreeKeyClaimAutoMintHtml(opts: {
         msg.textContent = 'Tap Open & Activate in StreamZ below, or copy and paste it into the app.';
         keyText.textContent = data.key;
         keyMeta.textContent = 'Valid for ' + (data.durationHours || 24) + ' hours • Single account';
-        openAppLink.href = data.deepLink;
+        openAppLink.href =
+          typeof data.deepLink === 'string' && data.deepLink.indexOf('streamz://activate?key=') === 0
+            ? data.deepLink
+            : '#';
         resultWrap.classList.remove('hidden');
       }
 
@@ -1589,10 +1592,21 @@ export function renderFreeKeyClaimAutoMintHtml(opts: {
 
       copyBtn.onclick = function() {
         var val = keyText.textContent;
+        function fallback() {
+          var ta = document.createElement('textarea');
+          ta.value = val;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); copyOut.textContent = 'Copied! Return to StreamZ and paste it.'; }
+          catch(e) { copyOut.textContent = 'Select and copy the key manually above.'; }
+          document.body.removeChild(ta);
+        }
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(val).then(function() {
             copyOut.textContent = 'Copied! Return to StreamZ and paste it.';
-          });
+          }).catch(fallback);
+        } else {
+          fallback();
         }
       };
 

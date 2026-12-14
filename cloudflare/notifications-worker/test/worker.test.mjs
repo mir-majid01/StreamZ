@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 import worker from '../dist/index.js';
+import { renderConsoleHtml } from '../dist/consoleHtml.js';
 import { buildFcmTopicPayload, defaultChannelForTopic } from '../dist/fcm.js';
 import { compareSemver, runScheduledChecks, utcDayBounds } from '../dist/checks.js';
 import { timingSafeEqualSecret, verifyFirebaseIdToken } from '../dist/googleAuth.js';
@@ -33,6 +35,8 @@ import {
   handleFreeKeyClaimPage,
   handleFreeKeyGo,
   handleFreeKeyMint,
+  renderFreeKeyClaimAutoMintHtml,
+  renderFreeKeyPage,
   revokeFreeSubscriptionKey,
   shortenWithLinksterrApi,
   startFreeKeySession,
@@ -847,4 +851,34 @@ test('runScheduledChecks subtracts unused free keys from manual stock alert coun
   const res = await runScheduledChecks(baseEnv, { nowMs, fetchFn, dryRun: true });
   assert.equal(res.metrics.unusedKeys, 1);
   assert.equal(res.metrics.freeUnusedKeys, 2);
+});
+
+test('All inline HTML <script> blocks parse with zero JS syntax errors and /admin/status verifies secret', async () => {
+  const htmlPages = [
+    ['console', renderConsoleHtml('streamz-c98b9')],
+    ['console-xss', renderConsoleHtml('<script>alert(1)</script>')],
+    ['free-key-page', renderFreeKeyPage({ title: 'Key', heading: 'Ready', message: 'Ok', key: 'ABCD2-EFGH3-JKMN4-PQRS5', durationHours: 24 })],
+    ['free-key-auto-mint', renderFreeKeyClaimAutoMintHtml({ sessionId: 'a'.repeat(32), remainingWaitSec: 5 })],
+  ];
+  for (const [name, html] of htmlPages) {
+    const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scripts.length >= 1, `${name} should contain a script block`);
+    scripts.forEach((m, idx) => {
+      assert.doesNotThrow(() => new vm.Script(m[1], { filename: `${name}-${idx}.js` }));
+    });
+  }
+
+  const unauthStatus = await worker.fetch(new Request('https://w.test/admin/status'), baseEnv);
+  assert.equal(unauthStatus.status, 401);
+
+  const okStatus = await worker.fetch(
+    new Request('https://w.test/admin/status', {
+      headers: { 'X-Admin-Secret': baseEnv.WORKER_ADMIN_SECRET },
+    }),
+    baseEnv,
+  );
+  assert.equal(okStatus.status, 200);
+  const body = await okStatus.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.role, 'admin');
 });

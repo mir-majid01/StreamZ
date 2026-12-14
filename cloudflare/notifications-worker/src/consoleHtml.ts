@@ -1,10 +1,15 @@
 export function renderConsoleHtml(projectId: string): string {
+  const safeProjectId = String(projectId).replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c),
+  );
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>StreamZ Notifications Console</title>
+  <title>StreamZ Admin Console</title>
   <style>
     :root {
       color-scheme: dark;
@@ -15,6 +20,7 @@ export function renderConsoleHtml(projectId: string): string {
       --muted: #9898a6;
       --accent: #e50914;
       --ok: #22c55e;
+      --warn: #f59e0b;
       --err: #ef4444;
     }
     * { box-sizing: border-box; }
@@ -23,12 +29,21 @@ export function renderConsoleHtml(projectId: string): string {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: radial-gradient(circle at top, rgba(229,9,20,0.12), transparent 55%), var(--bg);
       color: var(--text);
-      padding: 20px 16px 48px;
+      padding: 20px 16px 56px;
     }
-    .wrap { max-width: 680px; margin: 0 auto; display: grid; gap: 16px; }
-    .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .wrap { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
+    .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
-    .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; }
+    .head-right { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .badge {
+      font-size: 12px;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .badge.locked { border-color: rgba(245,158,11,0.45); color: #fcd34d; background: rgba(245,158,11,0.08); }
+    .badge.unlocked { border-color: rgba(34,197,94,0.5); color: #86efac; background: rgba(34,197,94,0.1); }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -38,18 +53,45 @@ export function renderConsoleHtml(projectId: string): string {
       gap: 12px;
     }
     h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    h3 { margin: 4px 0 0; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
     label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+    .hint { font-size: 12px; line-height: 1.45; color: var(--muted); margin: 0; }
+    .readonly-box {
+      background: #0a0a0d;
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: grid;
+      gap: 8px;
+    }
+    .readonly-url {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: #d4d4d8;
+      word-break: break-all;
+      -webkit-user-select: all;
+      user-select: all;
+    }
     input, textarea, select {
       width: 100%;
       background: #0a0a0d;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 12px;
+      padding: 11px 12px;
       font: inherit;
+      -webkit-user-select: text;
+      user-select: text;
+    }
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: rgba(229,9,20,0.7);
+      box-shadow: 0 0 0 3px rgba(229,9,20,0.18);
     }
     textarea { min-height: 78px; resize: vertical; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .input-row { display: flex; gap: 8px; align-items: stretch; }
+    .input-row input { flex: 1; min-width: 0; }
     @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
     button {
       border: 0;
@@ -60,9 +102,10 @@ export function renderConsoleHtml(projectId: string): string {
       cursor: pointer;
       background: var(--accent);
       color: #fff;
+      white-space: nowrap;
     }
     button.secondary { background: #1d1d24; border: 1px solid var(--border); color: var(--text); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
     .actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .status {
       font-size: 13px;
@@ -80,25 +123,35 @@ export function renderConsoleHtml(projectId: string): string {
     .status.err { border-color: rgba(239,68,68,0.45); color: #fecaca; }
     .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; }
     .stat { background: #0a0a0d; border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
-    .stat small { color: var(--muted); display: block; font-size: 11px; }
-    .stat strong { font-size: 18px; display: block; margin-top: 2px; }
+    .stat small { color: var(--muted); display: block; font-size: 11px; line-height: 1.35; word-break: break-word; }
+    .stat strong { font-size: 18px; display: block; margin-top: 2px; word-break: break-word; }
+    .empty-note { font-size: 12px; color: var(--muted); }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="head">
       <h1>StreamZ Notifications</h1>
-      <span class="badge">${String(projectId).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))} · Cloudflare FCM</span>
+      <div class="head-right">
+        <span id="lockBadge" class="badge locked">Locked</span>
+        <span class="badge">${safeProjectId} · Cloudflare</span>
+      </div>
     </div>
 
     <div class="card">
       <h2>1. Admin Key</h2>
       <label>
         Worker Admin Secret
-        <input id="secret" type="password" placeholder="Paste WORKER_ADMIN_SECRET" autocomplete="current-password" />
+        <div class="input-row">
+          <input id="secret" type="password" placeholder="Paste WORKER_ADMIN_SECRET" autocomplete="current-password" />
+          <button id="toggleSecretBtn" type="button" class="secondary">Show</button>
+        </div>
       </label>
+      <p class="hint">
+        Forgot it? Set or reset <strong>WORKER_ADMIN_SECRET</strong> in Cloudflare Dashboard → Workers &amp; Pages → <strong>streamz-notifications-worker</strong> → Settings → Variables and Secrets.
+      </p>
       <div class="actions">
-        <button id="connectBtn" type="button">Unlock & Load Status</button>
+        <button id="connectBtn" type="button">Unlock &amp; Load All Panels</button>
         <button id="cronBtn" type="button" class="secondary">Run Admin Checks Now</button>
       </div>
       <div id="stats" class="grid-stats"></div>
@@ -106,7 +159,67 @@ export function renderConsoleHtml(projectId: string): string {
     </div>
 
     <div class="card">
-      <h2>2. Send Push Notification</h2>
+      <h2>2. Free 24h Key (Link$terr) &amp; User Monitor</h2>
+      <label>
+        Link$terr Short URL (paste your https://linksterr.com/r/... link here)
+        <input id="fkShortenerUrl" type="url" inputmode="url" placeholder="https://linksterr.com/r/0axpte/" autocomplete="off" />
+      </label>
+      <div class="row">
+        <label>
+          Free Key System Status
+          <select id="fkEnabled">
+            <option value="true">Enabled</option>
+            <option value="false">Paused</option>
+          </select>
+        </label>
+        <label>
+          Key Duration (hours, 1–24)
+          <input id="fkDurationHours" type="number" min="1" max="24" value="24" />
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Cooldown per User/IP (hours, 0–168)
+          <input id="fkCooldownHours" type="number" min="0" max="168" value="20" />
+        </label>
+        <label>
+          Min Wait Check (seconds, 0–300)
+          <input id="fkMinWaitSec" type="number" min="0" max="300" value="10" />
+        </label>
+      </div>
+      <label>
+        Optional Link$terr API Template (leave empty for static URL mode)
+        <input id="fkApiTemplate" type="text" placeholder="https://linksterr.com/api?api={apiKey}&amp;url={url}" autocomplete="off" />
+      </label>
+      <label>
+        Optional Link$terr API Key <span id="fkApiStatus"></span>
+        <input id="fkApiKey" type="password" placeholder="Leave blank to keep existing API key" autocomplete="off" />
+      </label>
+      <div class="actions">
+        <button id="fkSaveBtn" type="button">Save Link$terr Config</button>
+        <button id="fkRefreshBtn" type="button" class="secondary">Load Free Key Stats</button>
+        <button id="fkClearApiBtn" type="button" class="secondary">Clear API Key</button>
+      </div>
+      <div id="fkOut" class="status"></div>
+
+      <div class="readonly-box">
+        <h3>Destination URL (Copy-Only — Put This Inside Link$terr, Not Above)</h3>
+        <div class="readonly-url" id="fkDestUrlText"></div>
+        <div class="actions">
+          <button id="fkCopyDestBtn" type="button" class="secondary">Copy Destination URL</button>
+        </div>
+      </div>
+
+      <h3>Live Free Key &amp; User Metrics</h3>
+      <div id="fkStats" class="grid-stats"></div>
+      <h3>Recent Free Keys</h3>
+      <div id="fkKeysList" class="grid-stats"></div>
+      <h3>Recent Link$terr Sessions</h3>
+      <div id="fkSessionsList" class="grid-stats"></div>
+    </div>
+
+    <div class="card">
+      <h2>3. Send Push Notification</h2>
       <label>
         Target Audience
         <select id="target">
@@ -119,7 +232,7 @@ export function renderConsoleHtml(projectId: string): string {
       </label>
       <label>
         Title
-        <input id="title" type="text" placeholder="e.g. New Hindi & English Releases Added" maxlength="100" />
+        <input id="title" type="text" placeholder="e.g. New Hindi &amp; English Releases Added" maxlength="100" />
       </label>
       <label>
         Message
@@ -137,7 +250,7 @@ export function renderConsoleHtml(projectId: string): string {
           </select>
         </label>
         <label>
-          TMDB ID & Media Type (only if Open Movie/Series)
+          TMDB ID &amp; Media Type (only if Open Movie/Series)
           <div class="row">
             <input id="tmdbId" type="number" placeholder="TMDB ID" />
             <select id="mediaType">
@@ -155,7 +268,7 @@ export function renderConsoleHtml(projectId: string): string {
     </div>
 
     <div class="card">
-      <h2>3. 18+ VIP Keys & Adult Playlist</h2>
+      <h2>4. 18+ VIP Keys &amp; Adult Playlist</h2>
       <div class="row">
         <label>
           Count (1–50)
@@ -198,374 +311,506 @@ export function renderConsoleHtml(projectId: string): string {
       </div>
       <div id="vipKeysList" class="grid-stats"></div>
     </div>
-
-    <div class="card">
-      <h2>4. Free 24h Key (Link$terr) &amp; User Monitor</h2>
-      <label>
-        Destination URL (paste this inside Link$terr)
-        <div class="actions">
-          <input id="fkDestUrl" type="text" readonly placeholder="Click Load Free Key Stats" style="flex:1;min-width:220px" />
-          <button id="fkCopyDestBtn" type="button" class="secondary">Copy URL</button>
-        </div>
-      </label>
-      <div class="row">
-        <label>
-          Free Key System Status
-          <select id="fkEnabled">
-            <option value="true">Enabled</option>
-            <option value="false">Paused</option>
-          </select>
-        </label>
-        <label>
-          Key Duration (hours, 1–24)
-          <input id="fkDurationHours" type="number" min="1" max="24" value="24" />
-        </label>
-      </div>
-      <label>
-        Static Link$terr Short URL (recommended default)
-        <input id="fkShortenerUrl" type="url" placeholder="https://linksterr.com/your-code" />
-      </label>
-      <div class="row">
-        <label>
-          Cooldown per User/IP (hours)
-          <input id="fkCooldownHours" type="number" min="0" max="168" value="20" />
-        </label>
-        <label>
-          Min Wait Check (seconds)
-          <input id="fkMinWaitSec" type="number" min="0" max="300" value="10" />
-        </label>
-      </div>
-      <label>
-        Optional Link$terr API Template (leave empty for static URL mode)
-        <input id="fkApiTemplate" type="text" placeholder="https://linksterr.com/api?api={apiKey}&amp;url={url}" />
-      </label>
-      <label>
-        Optional Link$terr API Key <span id="fkApiStatus" style="color:#9898a6"></span>
-        <input id="fkApiKey" type="password" placeholder="Leave blank to keep existing API key" autocomplete="off" />
-      </label>
-      <div class="actions">
-        <button id="fkSaveBtn" type="button">Save Link$terr Config</button>
-        <button id="fkRefreshBtn" type="button" class="secondary">Load Free Key Stats</button>
-        <button id="fkClearApiBtn" type="button" class="secondary">Clear API Key</button>
-      </div>
-      <div id="fkOut" class="status"></div>
-      <div id="fkStats" class="grid-stats"></div>
-      <div id="fkKeysList" class="grid-stats"></div>
-    </div>
   </div>
 
   <script>
-    const secretEl = document.getElementById('secret');
-    const authOut = document.getElementById('authOut');
-    const sendOut = document.getElementById('sendOut');
-    const statsEl = document.getElementById('stats');
-    const saved = sessionStorage.getItem('sz_notify_secret');
-    if (saved) secretEl.value = saved;
+    (function () {
+      const secretEl = document.getElementById('secret');
+      const toggleSecretBtn = document.getElementById('toggleSecretBtn');
+      const lockBadge = document.getElementById('lockBadge');
+      const authOut = document.getElementById('authOut');
+      const sendOut = document.getElementById('sendOut');
+      const statsEl = document.getElementById('stats');
+      const vipOut = document.getElementById('vipOut');
+      const vipKeysList = document.getElementById('vipKeysList');
+      const fkOut = document.getElementById('fkOut');
+      const fkStats = document.getElementById('fkStats');
+      const fkKeysList = document.getElementById('fkKeysList');
+      const fkSessionsList = document.getElementById('fkSessionsList');
+      const fkDestUrlText = document.getElementById('fkDestUrlText');
+      const fkApiStatus = document.getElementById('fkApiStatus');
 
-    const show = (el, ok, msg) => {
-      el.className = 'status show ' + (ok ? 'ok' : 'err');
-      el.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
-    };
+      const defaultDestUrl = location.origin + '/free-key/claim';
+      fkDestUrlText.textContent = defaultDestUrl;
 
-    const headers = () => {
-      const s = secretEl.value.trim();
-      if (s) sessionStorage.setItem('sz_notify_secret', s);
-      return { 'Content-Type': 'application/json', 'X-Admin-Secret': s };
-    };
+      try {
+        const saved = sessionStorage.getItem('sz_notify_secret');
+        if (saved) secretEl.value = saved;
+      } catch (e) {
+        /* ignore restricted storage */
+      }
 
-    async function callApi(path, method = 'GET', body = null) {
-      const res = await fetch(path, {
-        method,
-        headers: headers(),
-        body: body ? JSON.stringify(body) : undefined,
+      function setLockedState(unlocked, label) {
+        lockBadge.className = 'badge ' + (unlocked ? 'unlocked' : 'locked');
+        lockBadge.textContent = label || (unlocked ? 'Unlocked' : 'Locked');
+      }
+
+      function show(el, ok, msg) {
+        el.className = 'status show ' + (ok ? 'ok' : 'err');
+        el.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
+      }
+
+      async function withBusy(btn, busyLabel, fn) {
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = busyLabel;
+        try {
+          await fn();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = prev;
+        }
+      }
+
+      function copyText(text, outEl, okMsg) {
+        function fallback() {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand('copy');
+            show(outEl, true, okMsg);
+          } catch (e) {
+            show(outEl, false, 'Could not auto-copy. Select and copy manually: ' + text);
+          }
+          document.body.removeChild(ta);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            show(outEl, true, okMsg);
+          }).catch(fallback);
+        } else {
+          fallback();
+        }
+      }
+
+      function requireSecret() {
+        const s = secretEl.value.trim();
+        if (!s) {
+          setLockedState(false, 'Locked');
+          throw new Error('Enter your WORKER_ADMIN_SECRET in Section 1 first.');
+        }
+        try {
+          sessionStorage.setItem('sz_notify_secret', s);
+        } catch (e) {
+          /* ignore restricted storage */
+        }
+        return s;
+      }
+
+      async function callApi(path, method, body) {
+        const s = requireSecret();
+        const res = await fetch(path, {
+          method: method || 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Secret': s,
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const text = await res.text();
+        let data;
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch (e) {
+          data = { raw: text };
+        }
+        if (res.status === 401 || res.status === 403) {
+          setLockedState(false, 'Invalid Secret');
+          throw new Error(data.error || 'Invalid WORKER_ADMIN_SECRET (HTTP ' + res.status + ').');
+        }
+        if (!res.ok) {
+          throw new Error(data.error || text || ('HTTP ' + res.status));
+        }
+        return data;
+      }
+
+      function renderStatCards(container, items) {
+        container.replaceChildren();
+        for (const pair of items) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const small = document.createElement('small');
+          small.textContent = String(pair[0]);
+          const strong = document.createElement('strong');
+          strong.textContent = String(pair[1]);
+          box.append(small, strong);
+          container.append(box);
+        }
+      }
+
+      function renderStats(data) {
+        const m = (data && data.metrics) || data || {};
+        renderStatCards(statsEl, [
+          ['Manual Unused Keys', m.unusedKeys ?? '—'],
+          ['Free Unused Keys', m.freeUnusedKeys ?? 0],
+          ['Expiring Today', m.expiringToday ?? '—'],
+          ['Refusals (window)', m.abuseRefusals ?? '—'],
+          ['Latest Release', m.latestReleaseVersion ?? '—'],
+        ]);
+      }
+
+      function renderFkStats(metrics) {
+        const m = metrics || {};
+        renderStatCards(fkStats, [
+          ['Total Free Keys', m.totalFreeKeys ?? 0],
+          ['Unused (Pending)', m.unusedFreeKeys ?? 0],
+          ['Active Free Keys', m.activeFreeKeys ?? 0],
+          ['Expired / Revoked', m.expiredOrRevokedFreeKeys ?? 0],
+          ['Minted (24h)', m.mintedLast24h ?? 0],
+          ['Activated (24h)', m.activatedLast24h ?? 0],
+          ['Link Starts (24h)', m.startedSessionsLast24h ?? 0],
+          ['Conversion (24h)', (m.conversionRatePct ?? 0) + '%'],
+          ['New Free Users (24h)', m.newFreeUsersLast24h ?? 0],
+          ['Active Free Users', m.activeFreeUsers ?? 0],
+        ]);
+      }
+
+      function renderFkKeys(keys) {
+        fkKeysList.replaceChildren();
+        const list = (keys || []).slice(0, 12);
+        if (!list.length) {
+          const note = document.createElement('p');
+          note.className = 'empty-note';
+          note.textContent = 'No free 24h keys minted yet.';
+          fkKeysList.append(note);
+          return;
+        }
+        for (const k of list) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = (k.status || 'UNUSED') + ' · ' + (k.email || (k.uid ? k.uid.slice(0, 10) : 'unbound'));
+          const idEl = document.createElement('strong');
+          idEl.style.fontSize = '12px';
+          idEl.textContent = (k.keyId || '').slice(0, 14) + '…';
+          box.append(top, idEl);
+          if (k.expiresAt) {
+            const exp = document.createElement('small');
+            exp.style.marginTop = '4px';
+            exp.textContent = 'Exp: ' + new Date(k.expiresAt).toLocaleString();
+            box.append(exp);
+          }
+          if (k.status !== 'REVOKED') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'secondary';
+            btn.style.marginTop = '8px';
+            btn.style.padding = '5px 8px';
+            btn.style.fontSize = '11px';
+            btn.textContent = 'Revoke';
+            btn.onclick = function () {
+              withBusy(btn, 'Revoking…', async function () {
+                try {
+                  await callApi('/free-key/admin/revoke', 'POST', { keyId: k.keyId });
+                  await loadFreeKeyOverview();
+                  show(fkOut, true, 'Key revoked and logged to adminAudit.');
+                } catch (err) {
+                  show(fkOut, false, err.message);
+                }
+              });
+            };
+            box.append(btn);
+          }
+          fkKeysList.append(box);
+        }
+      }
+
+      function renderFkSessions(sessions) {
+        fkSessionsList.replaceChildren();
+        const list = (sessions || []).slice(0, 12);
+        if (!list.length) {
+          const note = document.createElement('p');
+          note.className = 'empty-note';
+          note.textContent = 'No Link$terr sessions yet.';
+          fkSessionsList.append(note);
+          return;
+        }
+        for (const s of list) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = (s.status || 'PENDING') + ' · ' + (s.mode || 'static');
+          const who = document.createElement('strong');
+          who.style.fontSize = '12px';
+          who.textContent = s.email || (s.uid ? s.uid.slice(0, 14) : 'unknown');
+          box.append(top, who);
+          if (s.createdAt) {
+            const when = document.createElement('small');
+            when.style.marginTop = '4px';
+            when.textContent = new Date(s.createdAt).toLocaleString();
+            box.append(when);
+          }
+          fkSessionsList.append(box);
+        }
+      }
+
+      async function loadFreeKeyOverview() {
+        const res = await callApi('/free-key/admin/overview', 'GET');
+        fkDestUrlText.textContent = res.destinationUrl || defaultDestUrl;
+        if (res.config) {
+          document.getElementById('fkEnabled').value = res.config.enabled ? 'true' : 'false';
+          document.getElementById('fkShortenerUrl').value = res.config.shortenerUrl || '';
+          document.getElementById('fkApiTemplate').value = res.config.apiEndpointTemplate || '';
+          document.getElementById('fkDurationHours').value = String(res.config.durationHours ?? 24);
+          document.getElementById('fkCooldownHours').value = String(res.config.cooldownHours ?? 20);
+          document.getElementById('fkMinWaitSec').value = String(res.config.minWaitSeconds ?? 10);
+          fkApiStatus.textContent = res.config.apiKeyConfigured
+            ? '(configured: ' + (res.config.maskedApiKey || 'hidden') + ')'
+            : '(not set — using static URL)';
+        }
+        renderFkStats(res.metrics || {});
+        renderFkKeys(res.recentKeys || []);
+        renderFkSessions(res.recentSessions || []);
+      }
+
+      async function loadVipOverview() {
+        const res = await callApi('/vip/overview', 'GET');
+        if (res.catalog) {
+          document.getElementById('vipPlaylistUrl').value = res.catalog.playlistUrl || '';
+          document.getElementById('vipPlaylistTitle').value = res.catalog.title || 'VIP Streams';
+          document.getElementById('vipPlaylistEnabled').value = res.catalog.enabled ? 'true' : 'false';
+        }
+        vipKeysList.replaceChildren();
+        for (const k of (res.keys || []).slice(0, 12)) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = (k.status || 'UNUSED') + ' · ' + (k.durationDays || 30) + 'd';
+          const idEl = document.createElement('strong');
+          idEl.style.fontSize = '12px';
+          idEl.textContent = (k.keyId || '').slice(0, 14) + '…';
+          box.append(top, idEl);
+          if (k.status !== 'REVOKED') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'secondary';
+            btn.style.marginTop = '8px';
+            btn.style.padding = '5px 8px';
+            btn.style.fontSize = '11px';
+            btn.textContent = 'Revoke';
+            btn.onclick = function () {
+              withBusy(btn, 'Revoking…', async function () {
+                try {
+                  await callApi('/vip/keys/revoke', 'POST', { keyId: k.keyId });
+                  await loadVipOverview();
+                } catch (err) {
+                  show(vipOut, false, err.message);
+                }
+              });
+            };
+            box.append(btn);
+          }
+          vipKeysList.append(box);
+        }
+      }
+
+      function parseIntField(id, label, min, max) {
+        const raw = document.getElementById(id).value.trim();
+        if (raw === '') throw new Error(label + ' cannot be empty (' + min + '–' + max + ').');
+        const num = Number(raw);
+        if (!Number.isFinite(num) || !Number.isInteger(num) || num < min || num > max) {
+          throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+        }
+        return num;
+      }
+
+      toggleSecretBtn.onclick = function () {
+        const hidden = secretEl.type === 'password';
+        secretEl.type = hidden ? 'text' : 'password';
+        toggleSecretBtn.textContent = hidden ? 'Hide' : 'Show';
+      };
+
+      const connectBtn = document.getElementById('connectBtn');
+      connectBtn.onclick = function () {
+        withBusy(connectBtn, 'Unlocking…', async function () {
+          try {
+            const status = await callApi('/admin/status', 'GET');
+            setLockedState(true, 'Unlocked (' + (status.role || 'admin') + ')');
+            show(authOut, true, 'Admin secret verified. Loading live status and panels…');
+
+            const results = await Promise.allSettled([
+              loadFreeKeyOverview(),
+              loadVipOverview(),
+              callApi('/cron/run', 'POST', { dryRun: true }).then(renderStats),
+            ]);
+            const errors = results
+              .filter(function (r) { return r.status === 'rejected'; })
+              .map(function (r) { return r.reason && r.reason.message ? r.reason.message : String(r.reason); });
+            if (errors.length) {
+              show(authOut, false, 'Unlocked, but some panel reads failed:\\n' + errors.join('\\n'));
+            } else {
+              show(authOut, true, 'Unlocked and ready! All live panels loaded.');
+            }
+          } catch (e) {
+            show(authOut, false, e.message);
+          }
+        });
+      };
+
+      secretEl.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          connectBtn.click();
+        }
       });
-      const text = await res.text();
-      let data;
-      try { data = JSON.parse(text); } catch { data = { raw: text }; }
-      if (!res.ok) throw new Error(data.error || text || ('HTTP ' + res.status));
-      return data;
-    }
 
-    function renderStats(data) {
-      const m = data.metrics || data;
-      const items = [
-        ['Unused Keys', m.unusedKeys ?? '—'],
-        ['Expiring Today', m.expiringToday ?? '—'],
-        ['Refusals (window)', m.abuseRefusals ?? '—'],
-        ['Latest Release', m.latestReleaseVersion ?? '—'],
-      ];
-      statsEl.replaceChildren();
-      for (const [label, value] of items) {
-        const box = document.createElement('div');
-        box.className = 'stat';
-        const small = document.createElement('small');
-        small.textContent = String(label);
-        const strong = document.createElement('strong');
-        strong.textContent = String(value);
-        box.append(small, strong);
-        statsEl.append(box);
-      }
-    }
+      const cronBtn = document.getElementById('cronBtn');
+      cronBtn.onclick = function () {
+        withBusy(cronBtn, 'Running…', async function () {
+          try {
+            const res = await callApi('/cron/run', 'POST', { force: false, dryRun: false });
+            setLockedState(true, 'Unlocked');
+            renderStats(res);
+            show(authOut, true, res);
+          } catch (e) {
+            show(authOut, false, e.message);
+          }
+        });
+      };
 
-    document.getElementById('connectBtn').onclick = async () => {
-      try {
-        const res = await callApi('/cron/run', 'POST', { dryRun: true });
-        renderStats(res);
-        show(authOut, true, res);
-      } catch (e) {
-        show(authOut, false, e.message);
-      }
-    };
+      document.getElementById('fkCopyDestBtn').onclick = function () {
+        const val = fkDestUrlText.textContent.trim() || defaultDestUrl;
+        copyText(val, fkOut, 'Copied Destination URL: ' + val);
+      };
 
-    document.getElementById('cronBtn').onclick = async () => {
-      try {
-        const res = await callApi('/cron/run', 'POST', { force: false, dryRun: false });
-        renderStats(res);
-        show(authOut, true, res);
-      } catch (e) {
-        show(authOut, false, e.message);
-      }
-    };
+      const fkRefreshBtn = document.getElementById('fkRefreshBtn');
+      fkRefreshBtn.onclick = function () {
+        withBusy(fkRefreshBtn, 'Loading…', async function () {
+          try {
+            await loadFreeKeyOverview();
+            setLockedState(true, 'Unlocked');
+            show(fkOut, true, 'Loaded Link$terr config, keys, and live session stats.');
+          } catch (e) {
+            show(fkOut, false, e.message);
+          }
+        });
+      };
 
-    async function send(dryRun) {
-      const target = document.getElementById('target').value;
-      const title = document.getElementById('title').value.trim();
-      const body = document.getElementById('body').value.trim();
-      const screen = document.getElementById('screen').value;
-      const tmdbId = document.getElementById('tmdbId').value.trim();
-      const mediaType = document.getElementById('mediaType').value;
-      if (!title || !body) return show(sendOut, false, 'Title and Message are required.');
-      const data = target === 'streamz-users' ? { screen } : {};
-      if (target === 'streamz-users' && screen === 'Detail' && tmdbId) {
-        data.tmdbId = tmdbId;
-        data.mediaType = mediaType;
-      }
-      try {
-        const res = await callApi('/broadcast', 'POST', { target, title, body, data, dryRun });
-        show(sendOut, true, res);
-      } catch (e) {
-        show(sendOut, false, e.message);
-      }
-    }
-
-    document.getElementById('sendBtn').onclick = () => send(false);
-    document.getElementById('dryBtn').onclick = () => send(true);
-
-    const vipOut = document.getElementById('vipOut');
-    const vipKeysList = document.getElementById('vipKeysList');
-
-    async function loadVipOverview() {
-      const res = await callApi('/vip/overview', 'GET');
-      if (res.catalog) {
-        document.getElementById('vipPlaylistUrl').value = res.catalog.playlistUrl || '';
-        document.getElementById('vipPlaylistTitle').value = res.catalog.title || 'VIP Streams';
-        document.getElementById('vipPlaylistEnabled').value = res.catalog.enabled ? 'true' : 'false';
-      }
-      vipKeysList.replaceChildren();
-      for (const k of (res.keys || []).slice(0, 12)) {
-        const box = document.createElement('div');
-        box.className = 'stat';
-        const top = document.createElement('small');
-        top.textContent = (k.status || 'UNUSED') + ' · ' + (k.durationDays || 30) + 'd';
-        const idEl = document.createElement('strong');
-        idEl.style.fontSize = '12px';
-        idEl.textContent = (k.keyId || '').slice(0, 14) + '…';
-        box.append(top, idEl);
-        if (k.status !== 'REVOKED') {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'secondary';
-          btn.style.marginTop = '8px';
-          btn.style.padding = '5px 8px';
-          btn.style.fontSize = '11px';
-          btn.textContent = 'Revoke';
-          btn.onclick = async () => {
-            try {
-              await callApi('/vip/keys/revoke', 'POST', { keyId: k.keyId });
-              await loadVipOverview();
-            } catch (err) {
-              show(vipOut, false, err.message);
+      const fkSaveBtn = document.getElementById('fkSaveBtn');
+      fkSaveBtn.onclick = function () {
+        withBusy(fkSaveBtn, 'Saving…', async function () {
+          try {
+            const shortenerUrl = document.getElementById('fkShortenerUrl').value.trim();
+            if (shortenerUrl && shortenerUrl.indexOf('https://') !== 0) {
+              throw new Error('Link$terr Short URL must start with https://');
             }
-          };
-          box.append(btn);
-        }
-        vipKeysList.append(box);
-      }
-    }
-
-    document.getElementById('refreshVipBtn').onclick = async () => {
-      try {
-        await loadVipOverview();
-        show(vipOut, true, 'Loaded VIP keys and catalog config.');
-      } catch (e) {
-        show(vipOut, false, e.message);
-      }
-    };
-
-    document.getElementById('mintVipBtn').onclick = async () => {
-      try {
-        const count = Number(document.getElementById('vipCount').value) || 5;
-        const durationDays = Number(document.getElementById('vipDays').value) || 30;
-        const batchLabel = document.getElementById('vipBatch').value.trim();
-        const res = await callApi('/vip/keys/generate', 'POST', { count, durationDays, batchLabel });
-        show(vipOut, true, 'Save these one-time VIP keys now:\n\n' + (res.keys || []).join('\n'));
-        await loadVipOverview();
-      } catch (e) {
-        show(vipOut, false, e.message);
-      }
-    };
-
-    document.getElementById('saveCatalogBtn').onclick = async () => {
-      try {
-        const playlistUrl = document.getElementById('vipPlaylistUrl').value.trim();
-        const title = document.getElementById('vipPlaylistTitle').value.trim();
-        const enabled = document.getElementById('vipPlaylistEnabled').value === 'true';
-        const res = await callApi('/vip/catalog', 'PUT', { enabled, playlistUrl, title });
-        show(vipOut, true, res);
-      } catch (e) {
-        show(vipOut, false, e.message);
-      }
-    };
-
-    const fkOut = document.getElementById('fkOut');
-    const fkStats = document.getElementById('fkStats');
-    const fkKeysList = document.getElementById('fkKeysList');
-    const fkDestUrl = document.getElementById('fkDestUrl');
-    const fkApiStatus = document.getElementById('fkApiStatus');
-
-    function renderFkStats(metrics) {
-      const items = [
-        ['Total Free Keys', metrics.totalFreeKeys ?? 0],
-        ['Unused (Pending)', metrics.unusedFreeKeys ?? 0],
-        ['Active Free Keys', metrics.activeFreeKeys ?? 0],
-        ['Expired / Revoked', metrics.expiredOrRevokedFreeKeys ?? 0],
-        ['Minted (24h)', metrics.mintedLast24h ?? 0],
-        ['Activated (24h)', metrics.activatedLast24h ?? 0],
-        ['Link Starts (24h)', metrics.startedSessionsLast24h ?? 0],
-        ['Conversion (24h)', (metrics.conversionRatePct ?? 0) + '%'],
-        ['New Free Users (24h)', metrics.newFreeUsersLast24h ?? 0],
-        ['Active Free Users', metrics.activeFreeUsers ?? 0],
-      ];
-      fkStats.replaceChildren();
-      for (const [label, value] of items) {
-        const box = document.createElement('div');
-        box.className = 'stat';
-        const small = document.createElement('small');
-        small.textContent = String(label);
-        const strong = document.createElement('strong');
-        strong.textContent = String(value);
-        box.append(small, strong);
-        fkStats.append(box);
-      }
-    }
-
-    function renderFkKeys(keys) {
-      fkKeysList.replaceChildren();
-      for (const k of (keys || []).slice(0, 12)) {
-        const box = document.createElement('div');
-        box.className = 'stat';
-        const top = document.createElement('small');
-        top.textContent = (k.status || 'UNUSED') + ' · ' + (k.email || (k.uid ? k.uid.slice(0, 10) : 'unbound'));
-        const idEl = document.createElement('strong');
-        idEl.style.fontSize = '12px';
-        idEl.textContent = (k.keyId || '').slice(0, 14) + '…';
-        box.append(top, idEl);
-        if (k.expiresAt) {
-          const exp = document.createElement('small');
-          exp.style.marginTop = '4px';
-          exp.textContent = 'Exp: ' + new Date(k.expiresAt).toLocaleString();
-          box.append(exp);
-        }
-        if (k.status !== 'REVOKED') {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'secondary';
-          btn.style.marginTop = '8px';
-          btn.style.padding = '5px 8px';
-          btn.style.fontSize = '11px';
-          btn.textContent = 'Revoke';
-          btn.onclick = async () => {
-            try {
-              await callApi('/free-key/admin/revoke', 'POST', { keyId: k.keyId });
-              await loadFreeKeyOverview();
-            } catch (err) {
-              show(fkOut, false, err.message);
+            const apiEndpointTemplate = document.getElementById('fkApiTemplate').value.trim();
+            if (apiEndpointTemplate && apiEndpointTemplate.indexOf('https://') !== 0) {
+              throw new Error('API endpoint template must start with https://');
             }
-          };
-          box.append(btn);
-        }
-        fkKeysList.append(box);
-      }
-    }
+            const payload = {
+              enabled: document.getElementById('fkEnabled').value === 'true',
+              shortenerUrl: shortenerUrl,
+              apiEndpointTemplate: apiEndpointTemplate,
+              durationHours: parseIntField('fkDurationHours', 'Key Duration', 1, 24),
+              cooldownHours: parseIntField('fkCooldownHours', 'Cooldown', 0, 168),
+              minWaitSeconds: parseIntField('fkMinWaitSec', 'Min Wait Check', 0, 300),
+            };
+            const apiKeyVal = document.getElementById('fkApiKey').value.trim();
+            if (apiKeyVal) payload.apiKey = apiKeyVal;
+            const res = await callApi('/free-key/admin/config', 'PUT', payload);
+            document.getElementById('fkApiKey').value = '';
+            setLockedState(true, 'Unlocked');
+            show(fkOut, true, 'Saved Link$terr config!\\nActive shortener URL: ' + (shortenerUrl || '(not set)'));
+            await loadFreeKeyOverview();
+          } catch (e) {
+            show(fkOut, false, e.message);
+          }
+        });
+      };
 
-    async function loadFreeKeyOverview() {
-      const res = await callApi('/free-key/admin/overview', 'GET');
-      fkDestUrl.value = res.destinationUrl || (location.origin + '/free-key/claim');
-      if (res.config) {
-        document.getElementById('fkEnabled').value = res.config.enabled ? 'true' : 'false';
-        document.getElementById('fkShortenerUrl').value = res.config.shortenerUrl || '';
-        document.getElementById('fkApiTemplate').value = res.config.apiEndpointTemplate || '';
-        document.getElementById('fkDurationHours').value = String(res.config.durationHours ?? 24);
-        document.getElementById('fkCooldownHours').value = String(res.config.cooldownHours ?? 20);
-        document.getElementById('fkMinWaitSec').value = String(res.config.minWaitSeconds ?? 10);
-        fkApiStatus.textContent = res.config.apiKeyConfigured
-          ? '(configured: ' + (res.config.maskedApiKey || 'hidden') + ')'
-          : '(not set — using static URL)';
-      }
-      renderFkStats(res.metrics || {});
-      renderFkKeys(res.recentKeys || []);
-    }
+      const fkClearApiBtn = document.getElementById('fkClearApiBtn');
+      fkClearApiBtn.onclick = function () {
+        withBusy(fkClearApiBtn, 'Clearing…', async function () {
+          try {
+            await callApi('/free-key/admin/config', 'PUT', { clearApiKey: true });
+            document.getElementById('fkApiKey').value = '';
+            show(fkOut, true, 'Cleared Link$terr API key (switched to static URL mode).');
+            await loadFreeKeyOverview();
+          } catch (e) {
+            show(fkOut, false, e.message);
+          }
+        });
+      };
 
-    document.getElementById('fkCopyDestBtn').onclick = () => {
-      const val = fkDestUrl.value || (location.origin + '/free-key/claim');
-      fkDestUrl.value = val;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(val).then(() => show(fkOut, true, 'Copied destination URL: ' + val));
-      } else {
-        show(fkOut, true, 'Destination URL: ' + val);
+      function sendNotification(btn, dryRun) {
+        withBusy(btn, dryRun ? 'Checking…' : 'Sending…', async function () {
+          const target = document.getElementById('target').value;
+          const title = document.getElementById('title').value.trim();
+          const body = document.getElementById('body').value.trim();
+          const screen = document.getElementById('screen').value;
+          const tmdbId = document.getElementById('tmdbId').value.trim();
+          const mediaType = document.getElementById('mediaType').value;
+          if (!title || !body) {
+            show(sendOut, false, 'Title and Message are required.');
+            return;
+          }
+          const data = target === 'streamz-users' ? { screen: screen } : {};
+          if (target === 'streamz-users' && screen === 'Detail' && tmdbId) {
+            data.tmdbId = tmdbId;
+            data.mediaType = mediaType;
+          }
+          try {
+            const res = await callApi('/broadcast', 'POST', { target: target, title: title, body: body, data: data, dryRun: dryRun });
+            setLockedState(true, 'Unlocked');
+            show(sendOut, true, res);
+          } catch (e) {
+            show(sendOut, false, e.message);
+          }
+        });
       }
-    };
 
-    document.getElementById('fkRefreshBtn').onclick = async () => {
-      try {
-        await loadFreeKeyOverview();
-        show(fkOut, true, 'Loaded free key config and live metrics.');
-      } catch (e) {
-        show(fkOut, false, e.message);
-      }
-    };
+      const sendBtn = document.getElementById('sendBtn');
+      const dryBtn = document.getElementById('dryBtn');
+      sendBtn.onclick = function () { sendNotification(sendBtn, false); };
+      dryBtn.onclick = function () { sendNotification(dryBtn, true); };
 
-    document.getElementById('fkSaveBtn').onclick = async () => {
-      try {
-        const payload = {
-          enabled: document.getElementById('fkEnabled').value === 'true',
-          shortenerUrl: document.getElementById('fkShortenerUrl').value.trim(),
-          apiEndpointTemplate: document.getElementById('fkApiTemplate').value.trim(),
-          durationHours: Number(document.getElementById('fkDurationHours').value) || 24,
-          cooldownHours: Number(document.getElementById('fkCooldownHours').value),
-          minWaitSeconds: Number(document.getElementById('fkMinWaitSec').value),
-        };
-        const apiKeyVal = document.getElementById('fkApiKey').value.trim();
-        if (apiKeyVal) payload.apiKey = apiKeyVal;
-        const res = await callApi('/free-key/admin/config', 'PUT', payload);
-        document.getElementById('fkApiKey').value = '';
-        show(fkOut, true, 'Saved Link$terr config.\nDestination URL: ' + res.destinationUrl);
-        await loadFreeKeyOverview();
-      } catch (e) {
-        show(fkOut, false, e.message);
-      }
-    };
+      const refreshVipBtn = document.getElementById('refreshVipBtn');
+      refreshVipBtn.onclick = function () {
+        withBusy(refreshVipBtn, 'Loading…', async function () {
+          try {
+            await loadVipOverview();
+            setLockedState(true, 'Unlocked');
+            show(vipOut, true, 'Loaded VIP keys and catalog config.');
+          } catch (e) {
+            show(vipOut, false, e.message);
+          }
+        });
+      };
 
-    document.getElementById('fkClearApiBtn').onclick = async () => {
-      try {
-        await callApi('/free-key/admin/config', 'PUT', { clearApiKey: true });
-        document.getElementById('fkApiKey').value = '';
-        show(fkOut, true, 'Cleared Link$terr API key (switched to static URL mode).');
-        await loadFreeKeyOverview();
-      } catch (e) {
-        show(fkOut, false, e.message);
-      }
-    };
+      const mintVipBtn = document.getElementById('mintVipBtn');
+      mintVipBtn.onclick = function () {
+        withBusy(mintVipBtn, 'Generating…', async function () {
+          try {
+            const count = parseIntField('vipCount', 'Count', 1, 50);
+            const durationDays = parseIntField('vipDays', 'Validity', 1, 3650);
+            const batchLabel = document.getElementById('vipBatch').value.trim();
+            const res = await callApi('/vip/keys/generate', 'POST', { count: count, durationDays: durationDays, batchLabel: batchLabel });
+            show(vipOut, true, 'Save these one-time VIP keys now:\\n\\n' + (res.keys || []).join('\\n'));
+            await loadVipOverview();
+          } catch (e) {
+            show(vipOut, false, e.message);
+          }
+        });
+      };
+
+      const saveCatalogBtn = document.getElementById('saveCatalogBtn');
+      saveCatalogBtn.onclick = function () {
+        withBusy(saveCatalogBtn, 'Saving…', async function () {
+          try {
+            const playlistUrl = document.getElementById('vipPlaylistUrl').value.trim();
+            const title = document.getElementById('vipPlaylistTitle').value.trim();
+            const enabled = document.getElementById('vipPlaylistEnabled').value === 'true';
+            const res = await callApi('/vip/catalog', 'PUT', { enabled: enabled, playlistUrl: playlistUrl, title: title });
+            show(vipOut, true, res);
+          } catch (e) {
+            show(vipOut, false, e.message);
+          }
+        });
+      };
+    })();
   </script>
 </body>
 </html>`;

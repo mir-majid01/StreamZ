@@ -157,6 +157,19 @@ export default {
       });
     }
 
+    if (request.method === 'GET' && path === '/admin/status') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) {
+        return adminJson({ error: 'Invalid or missing admin secret' }, 401);
+      }
+      return adminJson({
+        ok: true,
+        actor: auth.actor,
+        role: auth.role,
+        projectId: env.FIREBASE_PROJECT_ID,
+      });
+    }
+
     if (request.method === 'POST' && path === '/devices/register') {
       const idToken = extractBearerToken(request);
       if (!idToken) return json({ error: 'Missing Firebase ID token' }, 401);
