@@ -92,7 +92,14 @@ rules_version = '2';
 //   devices/{deviceId}:
 //     - id == `${uid}__${installationId}`
 //     - uid, installationId (8..128), deviceModel (<= 120), appVersion (<= 40),
-//       activatedAt (int, +-5m on create), rotatedAt (null on create; int +-5m or returning-tx null)
+//       activatedAt (int, +-5m on create), rotatedAt (null on create; int +-5m or returning-tx null),
+//       isCurrent (optional bool, staff-only update)
+//   subscriptionKeys/{keyId}/lifecycle/{eventId}:
+//     - actor (matches auth actor), timestamp (int, +-5m), type | action (1..64),
+//       optional detail/note (<= 1000), status (<= 32), uid (<= 128)
+//   adminAudit/{id}:
+//     - actor (== token email), action (1..64), targetType (1..64), targetId (1..256),
+//       timestamp (int, +-5m), optional reason/note/detail (<= 1000), before/after (map <= 20 entries)
 //   watchSessions/{sessionId}:
 //     - sessionId == `${uid}__...`, uid, state ('open'|'finalized'), contentId (1..200),
 //       contentTitle (<= 200), contentType ('movie'|'series'|'episode'), optional providerId/tmdbId/
@@ -541,7 +548,8 @@ service cloud.firestore {
     // Domain validator for devices/{deviceId} (applied on both create and update).
     function isValidDevice(data, deviceId) {
       return data.keys().hasOnly([
-          'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt'
+          'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt',
+          'isCurrent'
         ])
         && data.keys().hasAll([
           'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt'
@@ -559,7 +567,8 @@ service cloud.firestore {
         && data.appVersion.size() <= 40
         && data.activatedAt is int
         && data.activatedAt >= 0
-        && (data.rotatedAt == null || (data.rotatedAt is int && data.rotatedAt >= 0));
+        && (data.rotatedAt == null || (data.rotatedAt is int && data.rotatedAt >= 0))
+        && (!('isCurrent' in data) || data.isCurrent is bool);
     }
 
     // Domain validator for watchSessions/{sessionId} (applied on both create and update).
@@ -835,7 +844,22 @@ service cloud.firestore {
           )
         )
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['status', 'expiresAt', 'installationId', 'lastActiveAt', 'appVersion'])
+             .hasOnly([
+               'status', 'expiresAt', 'installationId', 'lastActiveAt', 'appVersion',
+               'vipKeyId', 'vipExpiresAt'
+             ])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['vipKeyId', 'vipExpiresAt'])
+          || (
+            isAdmin()
+            && (
+              !('vipKeyId' in request.resource.data)
+              || request.resource.data.vipKeyId == null
+              || isHash(request.resource.data.vipKeyId)
+            )
+            && isValidOptionalEpochMs(request.resource.data, 'vipExpiresAt')
+          )
+        )
         && (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
           || request.resource.data.status in ['active', 'suspended', 'disabled']
@@ -943,10 +967,15 @@ service cloud.firestore {
         && isValidOptionalEpochMs(request.resource.data, 'expiresAt')
         && isValidOptionalEpochMs(request.resource.data, 'lastValidatedAt')
         // Admin may adjust expiresAt freely (including null lifetime); non-admin managers
-        // are capped at createdAt + 10 years when modifying expiresAt.
+        // may clear/delete expiresAt only when revoking/expiring, and are otherwise capped at
+        // createdAt + 10 years when modifying expiresAt.
         && (
           isAdmin()
           || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['expiresAt'])
+          || (
+            request.resource.data.status in ['REVOKED', 'EXPIRED']
+            && (!('expiresAt' in request.resource.data) || request.resource.data.expiresAt == null)
+          )
           || (
             resource.data.createdAt is int
             && request.resource.data.expiresAt is int
@@ -993,16 +1022,25 @@ service cloud.firestore {
         allow read: if isStaff();
         allow create: if isKeyStaff()
           && request.resource.data.keys().hasOnly([
-            'actor', 'action', 'status', 'uid', 'note', 'timestamp'
+            'type', 'detail', 'actor', 'action', 'status', 'uid', 'note', 'timestamp'
           ])
-          && request.resource.data.keys().hasAll(['actor', 'action', 'timestamp'])
+          && request.resource.data.keys().hasAll(['actor', 'timestamp'])
+          && ('type' in request.resource.data || 'action' in request.resource.data)
+          && (!('type' in request.resource.data) || (
+            request.resource.data.type is string
+            && request.resource.data.type.size() >= 1
+            && request.resource.data.type.size() <= 64
+          ))
+          && (!('action' in request.resource.data) || (
+            request.resource.data.action is string
+            && request.resource.data.action.size() >= 1
+            && request.resource.data.action.size() <= 64
+          ))
           && matchesAuthActor(request.resource.data.actor)
-          && request.resource.data.action is string
-          && request.resource.data.action.size() >= 1
-          && request.resource.data.action.size() <= 64
           && isValidOptionalStringMax(request.resource.data, 'status', 32)
           && isValidOptionalStringMax(request.resource.data, 'uid', 128)
-          && isValidOptionalStringMax(request.resource.data, 'note', 500)
+          && isValidOptionalStringMax(request.resource.data, 'detail', 1000)
+          && isValidOptionalStringMax(request.resource.data, 'note', 1000)
           && isRecentEpochMs(request.resource.data.timestamp);
         allow update, delete: if false;
       }
@@ -1133,6 +1171,7 @@ service cloud.firestore {
       allow create: if isOwner(deviceOwner())
         && userNotSuspended()
         && isValidDevice(request.resource.data, deviceId)
+        && !('isCurrent' in request.resource.data)
         && request.resource.data.uid == deviceOwner()
         && request.resource.data.rotatedAt == null
         && isRecentEpochMs(request.resource.data.activatedAt);
@@ -1177,10 +1216,15 @@ service cloud.firestore {
         )
       ) || (
         isKeyStaff()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rotatedAt'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rotatedAt', 'isCurrent'])
         && (
-          request.resource.data.rotatedAt == null
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['rotatedAt'])
+          || request.resource.data.rotatedAt == null
           || (request.resource.data.rotatedAt is int && request.resource.data.rotatedAt >= 0)
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isCurrent'])
+          || request.resource.data.isCurrent is bool
         )
       );
 
@@ -1345,7 +1389,8 @@ service cloud.firestore {
       allow read: if isStaff();
       allow create: if isKeyStaff()
         && request.resource.data.keys().hasOnly([
-          'actor', 'action', 'targetType', 'targetId', 'timestamp', 'reason', 'note', 'detail'
+          'actor', 'action', 'targetType', 'targetId', 'timestamp',
+          'reason', 'note', 'detail', 'before', 'after'
         ])
         && request.resource.data.keys().hasAll([
           'actor', 'action', 'targetType', 'targetId', 'timestamp'
@@ -1362,9 +1407,19 @@ service cloud.firestore {
         && request.resource.data.targetId.size() >= 1
         && request.resource.data.targetId.size() <= 256
         && isRecentEpochMs(request.resource.data.timestamp)
-        && isValidOptionalStringMax(request.resource.data, 'reason', 500)
-        && isValidOptionalStringMax(request.resource.data, 'note', 500)
-        && isValidOptionalStringMax(request.resource.data, 'detail', 500);
+        && isValidOptionalStringMax(request.resource.data, 'reason', 1000)
+        && isValidOptionalStringMax(request.resource.data, 'note', 1000)
+        && isValidOptionalStringMax(request.resource.data, 'detail', 1000)
+        && (
+          !('before' in request.resource.data)
+          || request.resource.data.before == null
+          || (request.resource.data.before is map && request.resource.data.before.size() <= 20)
+        )
+        && (
+          !('after' in request.resource.data)
+          || request.resource.data.after == null
+          || (request.resource.data.after is map && request.resource.data.after.size() <= 20)
+        );
       allow update, delete: if false;
     }
 

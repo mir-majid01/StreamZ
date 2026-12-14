@@ -13,6 +13,7 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -2892,6 +2893,245 @@ describe('hardened least-privilege & adversarial checks', () => {
         signingCertSha256: HASH_B,
         releaseNotes: 'n'.repeat(8001),
         apkSizeBytes: 43_565_205,
+      }),
+    );
+  });
+});
+
+describe('admin-z-app compatibility & audit/lifecycle flows', () => {
+  it('supports admin-z-app generateKeys() flow (subscriptionKeys + lifecycle + adminAudit) for admin and manager', async () => {
+    const now = Date.now();
+    for (const [role, hash, email] of [
+      ['admin', HASH_A, 'admin@example.com'],
+      ['manager', HASH_B, 'manager@example.com'],
+    ] as const) {
+      const db = staff(role);
+      await assertSucceeds(
+        setDoc(doc(db, 'subscriptionKeys', hash), {
+          keyHash: hash,
+          status: 'UNUSED',
+          durationDays: 30,
+          durationMs: 30 * DAY,
+          createdAt: now,
+          createdBy: email,
+          batchLabel: 'admin-z-batch',
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(db, 'subscriptionKeys', hash, 'lifecycle', `ev-${role}`), {
+          type: 'created',
+          timestamp: now,
+          actor: email,
+          detail: 'Minted 30d key in admin-z-app',
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(db, 'adminAudit', `audit-gen-${role}`), {
+          actor: email,
+          action: 'keys.generate',
+          targetType: 'subscriptionKey',
+          targetId: hash,
+          reason: 'Requested batch',
+          before: {},
+          after: { status: 'UNUSED', durationDays: '30' },
+          timestamp: now,
+        }),
+      );
+    }
+  });
+
+  it('supports admin-z-app generateVipKeys() flow for admin and denies manager', async () => {
+    const now = Date.now();
+    const VIP_HASH = 'e'.repeat(64);
+    await assertSucceeds(
+      setDoc(doc(staff('admin'), 'vipKeys', VIP_HASH), {
+        keyHash: VIP_HASH,
+        status: 'UNUSED',
+        durationDays: 30,
+        durationMs: 30 * DAY,
+        createdAt: now,
+        createdBy: 'admin@example.com',
+        batchLabel: 'vip-drop',
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-vip-gen'), {
+        actor: 'admin@example.com',
+        action: 'vipKeys.generate',
+        targetType: 'vipKey',
+        targetId: VIP_HASH,
+        reason: null,
+        before: null,
+        after: { status: 'UNUSED', durationDays: '30' },
+        timestamp: now,
+      }),
+    );
+
+    await assertFails(
+      setDoc(doc(staff('manager'), 'vipKeys', HASH_B), {
+        keyHash: HASH_B,
+        status: 'UNUSED',
+        durationDays: 30,
+        durationMs: 30 * DAY,
+        createdAt: now,
+        createdBy: 'manager@example.com',
+      }),
+    );
+  });
+
+  it('allows manager revokeKey() deleting expiresAt while blocking non-revoke clearing, and allows admin revokeVipKey() deleting vipKeyId/vipExpiresAt on users/{uid}', async () => {
+    const now = Date.now();
+    const VIP_HASH = 'e'.repeat(64);
+    await seed(
+      'subscriptionKeys',
+      HASH_A,
+      keyDoc({ status: 'ACTIVE', uid: ALICE, createdAt: now - DAY, expiresAt: now + 29 * DAY }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A), {
+        status: 'REVOKED',
+        expiresAt: deleteField(),
+      }),
+    );
+    // Non-revoke deletion of expiresAt by manager remains denied
+    await seed(
+      'subscriptionKeys',
+      HASH_B,
+      keyDoc({ keyHash: HASH_B, status: 'ACTIVE', uid: ALICE, createdAt: now - DAY, expiresAt: now + 29 * DAY }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', HASH_B), {
+        expiresAt: deleteField(),
+      }),
+    );
+
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY),
+      vipKeyId: VIP_HASH,
+      vipExpiresAt: now + 29 * DAY,
+    });
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'users', ALICE), {
+        vipKeyId: deleteField(),
+        vipExpiresAt: deleteField(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'users', ALICE), {
+        vipKeyId: HASH_B,
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(staff('admin'), 'users', ALICE), {
+        vipKeyId: deleteField(),
+        vipExpiresAt: deleteField(),
+      }),
+    );
+  });
+
+  it('allows isKeyStaff() resetDeviceBinding() updating isCurrent and rotatedAt on devices/{deviceId}', async () => {
+    const now = Date.now();
+    await seed('devices', `${ALICE}__inst-alice1`, {
+      uid: ALICE,
+      installationId: 'inst-alice1',
+      deviceModel: 'Pixel 7',
+      appVersion: '0.1.0',
+      activatedAt: now - DAY,
+      rotatedAt: null,
+    });
+
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'devices', `${ALICE}__inst-alice1`), {
+        isCurrent: false,
+        rotatedAt: now,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('support'), 'devices', `${ALICE}__inst-alice1`), {
+        isCurrent: false,
+        rotatedAt: now,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'devices', `${ALICE}__inst-alice1`), {
+        isCurrent: 'no',
+        rotatedAt: now,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'devices', `${ALICE}__inst-alice1`), {
+        isCurrent: true,
+      }),
+    );
+  });
+
+  it('rejects malformed lifecycle and adminAudit payloads', async () => {
+    const now = Date.now();
+    await seed('subscriptionKeys', HASH_A, keyDoc());
+
+    // lifecycle missing both type and action
+    await assertFails(
+      setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-missing'), {
+        actor: 'admin@example.com',
+        detail: 'Missing type and action',
+        timestamp: now,
+      }),
+    );
+    // lifecycle extra unknown field
+    await assertFails(
+      setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-extra'), {
+        type: 'created',
+        actor: 'admin@example.com',
+        extra: true,
+        timestamp: now,
+      }),
+    );
+    // lifecycle spoofed actor
+    await assertFails(
+      setDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-spoof'), {
+        type: 'revoked',
+        actor: 'admin@example.com',
+        timestamp: now,
+      }),
+    );
+
+    // adminAudit non-map before/after
+    await assertFails(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-bad-before'), {
+        actor: 'admin@example.com',
+        action: 'keys.generate',
+        targetType: 'subscriptionKey',
+        targetId: HASH_A,
+        before: 'not-a-map',
+        after: {},
+        timestamp: now,
+      }),
+    );
+    // adminAudit oversized after map (> 20 entries)
+    const oversizedMap: Record<string, string> = {};
+    for (let i = 0; i < 21; i += 1) oversizedMap[`k${i}`] = `v${i}`;
+    await assertFails(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-big-after'), {
+        actor: 'admin@example.com',
+        action: 'keys.generate',
+        targetType: 'subscriptionKey',
+        targetId: HASH_A,
+        before: {},
+        after: oversizedMap,
+        timestamp: now,
+      }),
+    );
+    // adminAudit extra unknown field
+    await assertFails(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-unknown'), {
+        actor: 'admin@example.com',
+        action: 'keys.generate',
+        targetType: 'subscriptionKey',
+        targetId: HASH_A,
+        before: {},
+        after: {},
+        unknownField: 'nope',
+        timestamp: now,
       }),
     );
   });
