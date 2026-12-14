@@ -1030,4 +1030,55 @@ test('Play Integrity nonce, cert digest conversion, monitor vs enforce, and repl
 
   assert.equal((await worker.fetch(new Request('https://w.test/integrity/nonce', { method: 'POST' }), baseEnv)).status, 401);
   assert.equal((await worker.fetch(new Request('https://w.test/integrity/admin/overview'), baseEnv)).status, 401);
+
+  // Padded/standard-base64 nonce and padded cert digest from Google Play Integrity still match cleanly.
+  const noncePadded = await issuePlayIntegrityNonce(baseEnv, { uid: 'u-pi-2', purpose: 'free-key' });
+  const padCount = (4 - (noncePadded.length % 4)) % 4;
+  const stdPaddedNonce = noncePadded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padCount);
+  const paddedCert = `${expectedB64Url}=`;
+  const { fetchFn: padFetch } = createInMemoryFirestoreFetch({}, async (u) => {
+    if (u.includes('playintegrity.googleapis.com/v1/stream.z:decodeIntegrityToken')) {
+      return new Response(
+        JSON.stringify({
+          tokenPayloadExternal: {
+            requestDetails: {
+              requestPackageName: 'stream.z',
+              nonce: stdPaddedNonce,
+              timestampMillis: String(Date.now()),
+            },
+            appIntegrity: {
+              appRecognitionVerdict: 'UNRECOGNIZED_VERSION',
+              certificateSha256Digest: [paddedCert],
+            },
+            deviceIntegrity: {
+              deviceRecognitionVerdict: ['MEETS_DEVICE_INTEGRITY'],
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return null;
+  });
+  await updatePlayIntegrityConfig(
+    baseEnv,
+    { mode: 'enforce', allowedCertSha256Hex: sampleHex, requireDeviceIntegrity: true, actor: 'admin@test' },
+    padFetch,
+  );
+  const padOk = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-2', purpose: 'free-key', nonce: noncePadded, token: 'tok-pad' },
+    padFetch,
+  );
+  assert.equal(padOk.allowed, true);
+  assert.equal(padOk.ok, true);
+
+  const nonceWrong = await issuePlayIntegrityNonce(baseEnv, { uid: 'u-pi-2', purpose: 'free-key' });
+  const padFail = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-2', purpose: 'free-key', nonce: nonceWrong, token: 'tok-pad' },
+    padFetch,
+  );
+  assert.equal(padFail.allowed, false);
+  assert.match(padFail.reason, /^NONCE_MISMATCH:r\d+_n\d+_p\d_s\d$/);
 });

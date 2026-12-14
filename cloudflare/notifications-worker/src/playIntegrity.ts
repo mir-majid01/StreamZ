@@ -81,6 +81,17 @@ async function hmacHex(secret: string, input: string): Promise<string> {
   return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+export function normalizeBase64UrlNoPad(raw: string): string {
+  return raw.trim().replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 export function normalizeHexFingerprint(raw: string): string {
   return raw.replace(/[:\s]/g, '').toLowerCase();
 }
@@ -451,15 +462,26 @@ export async function verifyPlayIntegritySubmission(
   if (reqPkg !== config.expectedPackageName) {
     return finalize(false, 'PACKAGE_MISMATCH', false, deviceVerdict, appVerdict);
   }
-  if (reqNonce !== nonce) {
-    return finalize(false, 'NONCE_MISMATCH', false, deviceVerdict, appVerdict);
+  const normReqNonce = normalizeBase64UrlNoPad(reqNonce);
+  const normExpectedNonce = normalizeBase64UrlNoPad(nonce);
+  if (!timingSafeEqualStrings(normReqNonce, normExpectedNonce)) {
+    const padFlag = reqNonce.endsWith('=') ? 1 : 0;
+    const stdFlag = /[+/]/.test(reqNonce) ? 1 : 0;
+    return finalize(
+      false,
+      `NONCE_MISMATCH:r${reqNonce.length}_n${nonce.length}_p${padFlag}_s${stdFlag}`,
+      false,
+      deviceVerdict,
+      appVerdict,
+    );
   }
   if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > NONCE_TTL_MS) {
     return finalize(false, 'TOKEN_STALE', false, deviceVerdict, appVerdict);
   }
 
-  const allowedDigests = parseAllowedCertDigests(config.allowedCertSha256Hex);
-  if (allowedDigests.length > 0 && !certDigests.some((d) => allowedDigests.includes(d))) {
+  const allowedDigests = parseAllowedCertDigests(config.allowedCertSha256Hex).map(normalizeBase64UrlNoPad);
+  const normalizedCertDigests = certDigests.map(normalizeBase64UrlNoPad);
+  if (allowedDigests.length > 0 && !normalizedCertDigests.some((d) => allowedDigests.includes(d))) {
     return finalize(false, 'CERT_MISMATCH', false, deviceVerdict, appVerdict);
   }
 
