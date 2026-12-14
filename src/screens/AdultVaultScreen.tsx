@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  AppState,
   FlatList,
   Image,
   Modal,
@@ -72,6 +72,17 @@ const formatBytes = (bytes: number): string => {
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
 };
 
+const isRequestCanceledError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && /cancel(?:ed|led)|abort/i.test(err);
+  }
+  const e = err as { name?: string; message?: string };
+  if (e.name === 'AbortError') return true;
+  return /request has been cancel(?:ed|led)|request was aborted|aborted|cancel(?:ed|led)/i.test(
+    e.message ?? '',
+  );
+};
+
 const syntheticMediaItem = (id: string, title: string, overview: string): MediaItem => ({
   id: Math.abs(id.split('').reduce((acc, c) => (acc * 31 + c.charCodeAt(0)) | 0, 991)),
   title,
@@ -122,11 +133,51 @@ export const AdultVaultScreen = ({
   const [favorites, setFavorites] = useState<VipFavoriteEntry[]>([]);
   const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [qualityPicker, setQualityPicker] = useState<{
     video: AdultVideoItem;
     qualities: AdultStreamQuality[];
     headers: Record<string, string>;
   } | null>(null);
+
+  const mountedRef = useRef(true);
+  const isFocusedRef = useRef(isFocused);
+  const appStateRef = useRef(AppState.currentState);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isFocusedRef.current = isFocused;
+  }, [isFocused]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      appStateRef.current = nextState;
+      if (nextState !== 'active') {
+        setResolvingId(null);
+        setActionNotice(null);
+      }
+    });
+    return () => {
+      mountedRef.current = false;
+      appSub.remove();
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showInlineNotice = useCallback((message: string) => {
+    if (!mountedRef.current || !isFocusedRef.current || appStateRef.current !== 'active') {
+      return;
+    }
+    setActionNotice(message);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setActionNotice(null);
+    }, 4500);
+  }, []);
 
   const loadVideosPage = useCallback(
     async (
@@ -148,6 +199,7 @@ export const AdultVaultScreen = ({
           order,
           page: targetPage,
         });
+        if (!mountedRef.current) return;
         setPage(res.page);
         setTotalPages(res.totalPages);
         setVideos((prev) => {
@@ -156,12 +208,17 @@ export const AdultVaultScreen = ({
           return [...prev, ...res.items.filter((v) => !seen.has(v.id))];
         });
       } catch (e) {
+        if (!mountedRef.current || isRequestCanceledError(e) || appStateRef.current !== 'active') {
+          return;
+        }
         if (!append) setVideos([]);
         setError(e instanceof Error ? e.message : 'Unable to load catalog.');
       } finally {
-        setLoadingVideos(false);
-        setRefreshing(false);
-        setLoadingMore(false);
+        if (mountedRef.current) {
+          setLoadingVideos(false);
+          setRefreshing(false);
+          setLoadingMore(false);
+        }
       }
     },
     [],
@@ -175,27 +232,36 @@ export const AdultVaultScreen = ({
         validateVipAccess(),
         getVipRequireKeyEachTime(),
       ]);
+      if (!mountedRef.current) return;
       if (!verdict.active) {
         await clearCachedVipSession();
-        navigation.goBack();
+        if (mountedRef.current && isFocusedRef.current) {
+          navigation.goBack();
+        }
         return;
       }
       setExpiresAt(verdict.expiresAt);
       setRequireKeyState(lockPref);
     } catch {
-      navigation.goBack();
+      if (mountedRef.current && isFocusedRef.current) {
+        navigation.goBack();
+      }
       return;
     } finally {
-      setVerifying(false);
+      if (mountedRef.current) {
+        setVerifying(false);
+      }
     }
 
     void loadVipCustomFeed()
       .then((feed) => {
+        if (!mountedRef.current) return;
         setStreams(feed.items);
         setStreamsTitle(feed.title);
         setStreamsConfigured(feed.configured);
       })
       .catch(() => {
+        if (!mountedRef.current) return;
         setStreams([]);
         setStreamsConfigured(false);
       });
@@ -229,9 +295,13 @@ export const AdultVaultScreen = ({
 
   const handlePlayVideo = async (video: AdultVideoItem) => {
     if (resolvingId) return;
+    setActionNotice(null);
     setResolvingId(video.id);
     try {
       const resolved = await resolveAdultVideoStreams(video.id);
+      if (!mountedRef.current || !isFocusedRef.current || appStateRef.current !== 'active') {
+        return;
+      }
       navigation.navigate('Player', {
         item: syntheticMediaItem(video.id, video.title, video.tags.join(' · ')),
         title: video.title,
@@ -241,19 +311,27 @@ export const AdultVaultScreen = ({
         privateVault: true,
       });
     } catch (e) {
-      Alert.alert('Playback unavailable', e instanceof Error ? e.message : 'Unable to load stream.');
+      if (isRequestCanceledError(e)) return;
+      const msg = e instanceof Error ? e.message.replace(/^fetch failed:\s*/i, '') : 'Unable to load stream.';
+      showInlineNotice(`Playback unavailable: ${msg}`);
     } finally {
-      setResolvingId(null);
+      if (mountedRef.current) {
+        setResolvingId(null);
+      }
     }
   };
 
   const handleRequestDownload = async (video: AdultVideoItem) => {
     if (resolvingId) return;
+    setActionNotice(null);
     setResolvingId(video.id);
     try {
       const resolved = await resolveAdultVideoStreams(video.id);
+      if (!mountedRef.current || !isFocusedRef.current || appStateRef.current !== 'active') {
+        return;
+      }
       if (resolved.mp4Qualities.length === 0) {
-        Alert.alert('Download unavailable', 'No downloadable MP4 source was found for this item.');
+        showInlineNotice('No downloadable MP4 source was found for this item.');
         return;
       }
       if (resolved.mp4Qualities.length === 1) {
@@ -267,9 +345,13 @@ export const AdultVaultScreen = ({
         headers: resolved.headers,
       });
     } catch (e) {
-      Alert.alert('Download unavailable', e instanceof Error ? e.message : 'Unable to fetch download link.');
+      if (isRequestCanceledError(e)) return;
+      const msg = e instanceof Error ? e.message.replace(/^fetch failed:\s*/i, '') : 'Unable to fetch download link.';
+      showInlineNotice(`Download unavailable: ${msg}`);
     } finally {
-      setResolvingId(null);
+      if (mountedRef.current) {
+        setResolvingId(null);
+      }
     }
   };
 
@@ -291,7 +373,9 @@ export const AdultVaultScreen = ({
         headers,
       });
     } catch (e) {
-      Alert.alert('Download failed', e instanceof Error ? e.message : 'Could not save video.');
+      if (isRequestCanceledError(e)) return;
+      const msg = e instanceof Error ? e.message.replace(/^fetch failed:\s*/i, '') : 'Could not save video.';
+      showInlineNotice(`Download failed: ${msg}`);
     }
   };
 
@@ -654,6 +738,17 @@ export const AdultVaultScreen = ({
           );
         })}
       </ScrollView>
+
+      {actionNotice ? (
+        <View style={styles.noticeBanner}>
+          <Text size="xs" style={{ color: '#FCA5A5', flex: 1 }}>
+            {actionNotice}
+          </Text>
+          <Pressable onPress={() => setActionNotice(null)} hitSlop={8}>
+            <X size={14} color="#FCA5A5" />
+          </Pressable>
+        </View>
+      ) : null}
 
       {tab === 'videos' ? (
         <View style={{ flex: 1 }}>
@@ -1292,5 +1387,18 @@ const styles = StyleSheet.create({
     marginTop: 14,
     alignItems: 'center',
     paddingVertical: 8,
+  },
+  noticeBanner: {
+    marginHorizontal: 16,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: 'rgba(229,9,20,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.35)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
 });

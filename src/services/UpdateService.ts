@@ -232,13 +232,13 @@ class UpdateService {
    */
   async openDownloadOrRelease(info: UpdateInfo): Promise<void> {
     const target = info.downloadUrl ?? info.releaseUrl;
-    if (!target) return;
+    if (!target || !/^https:\/\//i.test(target.trim())) return;
     const canOpen = await Linking.canOpenURL(target);
     if (canOpen) await Linking.openURL(target);
   }
 
   async openReleasePage(url: string): Promise<void> {
-    if (!url) return;
+    if (!url || !/^https:\/\//i.test(url.trim())) return;
     const canOpen = await Linking.canOpenURL(url);
     if (canOpen) await Linking.openURL(url);
   }
@@ -255,6 +255,9 @@ class UpdateService {
     onProgress?: (progress: DownloadProgress) => void,
     options?: { attempts?: number; retryDelayMs?: number; expectedBytes?: number | null },
   ): Promise<File> {
+    if (!/^https:\/\//i.test(url.trim())) {
+      throw new Error('APK download URL must use HTTPS.');
+    }
     const attempts = Math.max(1, options?.attempts ?? 2);
     const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 1500);
     const expectedBytes = options?.expectedBytes ?? null;

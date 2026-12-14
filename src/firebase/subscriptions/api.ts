@@ -179,19 +179,35 @@ export async function validate(): Promise<AccessResult> {
     const userExpiry = num(user.expiresAt, 0);
     if (!subscriptionId || userExpiry <= 0) return verdict('needsKey', null, 'unknown', nowMs);
 
+    const installationId = await getInstallationId();
+    const boundInstallationId =
+      typeof user.installationId === 'string' && user.installationId.length > 0
+        ? user.installationId
+        : null;
+    if (boundInstallationId && boundInstallationId !== installationId) {
+      return verdict('installationCeiling', null, 'unknown', nowMs);
+    }
+
     const keySnap = await withTimeout(
       getDoc(doc(db, 'subscriptionKeys', subscriptionId)),
       VALIDATE_TIMEOUT_MS,
     );
     if (!keySnap.exists()) {
-      // The account points at a key this device cannot see. Trust the lower of the two
-      // available answers rather than granting access on a document that may be gone.
-      // The only expiry left to honour is the account's own, so the verdict says so.
-      return userExpiry > nowMs
-        ? verdict('authorized', userExpiry, 'account', nowMs)
-        : verdict('expired', userExpiry, 'account', nowMs);
+      // Fail closed when the backing key document is missing or unreadable:
+      // already-expired accounts still report 'expired', while unexpired
+      // accounts pointing to a missing key are treated as 'revoked'.
+      return userExpiry <= nowMs
+        ? verdict('expired', userExpiry, 'account', nowMs)
+        : verdict('revoked', null, 'unknown', nowMs);
     }
     const key = asRecord(keySnap.data());
+    const keyInstallationId =
+      typeof key.installationId === 'string' && key.installationId.length > 0
+        ? key.installationId
+        : null;
+    if (keyInstallationId && keyInstallationId !== installationId) {
+      return verdict('installationCeiling', null, 'unknown', nowMs);
+    }
     const keyStatus = String(key.status ?? '').toUpperCase();
     const keyExpiry = maybeNum(key.expiresAt);
     if (keyStatus === 'REVOKED') return verdict('revoked', null, 'unknown', nowMs);

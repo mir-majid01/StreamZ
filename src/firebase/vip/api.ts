@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import { doc, getDoc, getFirestore, runTransaction } from '@react-native-firebase/firestore';
 import { DAY_MS } from '@/src/firebase/models';
 import { currentUserUid, ensureFirebase } from '@/src/firebase/init';
@@ -76,16 +77,25 @@ const maybeNum = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 
 async function saveCachedVip(record: CachedVipRecord): Promise<void> {
-  await AsyncStorage.setItem(VIP_CACHE_KEY, JSON.stringify(record)).catch(() => undefined);
+  try {
+    await SecureStore.setItemAsync(VIP_CACHE_KEY, JSON.stringify(record));
+    // Ensure no legacy plaintext copy remains in AsyncStorage.
+    await AsyncStorage.removeItem(VIP_CACHE_KEY).catch(() => undefined);
+  } catch {
+    // Do not downgrade to plaintext AsyncStorage on failure.
+  }
 }
 
 export async function clearCachedVipSession(): Promise<void> {
-  await AsyncStorage.removeItem(VIP_CACHE_KEY).catch(() => undefined);
+  await Promise.all([
+    SecureStore.deleteItemAsync(VIP_CACHE_KEY).catch(() => undefined),
+    AsyncStorage.removeItem(VIP_CACHE_KEY).catch(() => undefined),
+  ]);
 }
 
 async function loadCachedVip(uid: string, installationId: string): Promise<CachedVipRecord | null> {
   try {
-    const raw = await AsyncStorage.getItem(VIP_CACHE_KEY);
+    const raw = await SecureStore.getItemAsync(VIP_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedVipRecord>;
     if (
@@ -235,7 +245,13 @@ export async function validateVipAccess(): Promise<VipAccessVerdict> {
         ? Math.min(keyExpiry, userExpiry)
         : keyExpiry ?? userExpiry;
 
-    if (status === 'REVOKED' || key.uid !== uid) {
+    if (
+      status === 'REVOKED' ||
+      key.uid !== uid ||
+      (typeof key.installationId === 'string' &&
+        key.installationId.length > 0 &&
+        key.installationId !== installationId)
+    ) {
       await clearCachedVipSession();
       return { active: false, status: 'revoked', expiresAt: null };
     }
@@ -262,12 +278,15 @@ export async function validateVipAccess(): Promise<VipAccessVerdict> {
     }
     const cached = await loadCachedVip(uid, installationId);
     const nowSync = trustedNowSyncMs();
-    if (
-      cached &&
-      nowSync - cached.validatedAt <= VIP_OFFLINE_GRACE_MS &&
-      (cached.expiresAt === null || cached.expiresAt > nowSync)
-    ) {
-      return { active: true, status: 'offlineCached', expiresAt: cached.expiresAt };
+    if (cached) {
+      const age = nowSync - cached.validatedAt;
+      if (
+        age >= 0 &&
+        age <= VIP_OFFLINE_GRACE_MS &&
+        (cached.expiresAt === null || cached.expiresAt > nowSync)
+      ) {
+        return { active: true, status: 'offlineCached', expiresAt: cached.expiresAt };
+      }
     }
     return { active: false, status: 'none', expiresAt: null };
   }

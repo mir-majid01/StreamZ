@@ -134,6 +134,7 @@ export const VipUnlockModal = ({
               placeholderTextColor="#52525B"
               autoCapitalize="characters"
               autoCorrect={false}
+              secureTextEntry
               editable={!submitting}
               style={styles.input}
             />

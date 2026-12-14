@@ -1000,7 +1000,11 @@ export const WebViewScraper = ({
       }
 
       if (data.type === 'video' && data.responseURL) {
-        emitExtracted(data.responseURL, !!data.isWebM);
+        if (/^https?:\/\//i.test(data.responseURL)) {
+          emitExtracted(data.responseURL, !!data.isWebM);
+        } else {
+          log('blocked non-http(s) extracted URL');
+        }
       }
     },
     [emitExtracted, onError],
@@ -1084,6 +1088,7 @@ export const WebViewScraper = ({
         onNavigationStateChange={handleNavigationStateChange}
         onShouldStartLoadWithRequest={(req) => {
           log('navigation:', req.url);
+          if (!/^https?:\/\//i.test(req.url)) return false;
           if (!debug && NATIVE_AD_HOST_RE.test(req.url)) return false;
           // Native media loads (esp. iOS HLS) sometimes show up here
           // instead of going through the page's fetch/XHR hooks.
@@ -1092,6 +1097,8 @@ export const WebViewScraper = ({
         }}
         javaScriptEnabled
         domStorageEnabled
+        allowFileAccess={false}
+        allowUniversalAccessFromFileURLs={false}
         startInLoadingState={visible}
         allowsInlineMediaPlayback
         mediaPlaybackRequiresUserAction={false}
@@ -1101,7 +1108,7 @@ export const WebViewScraper = ({
         sharedCookiesEnabled
         // Let the interactive challenge open in the same view.
         setSupportMultipleWindows={false}
-        originWhitelist={['*']}
+        originWhitelist={['https://*', 'http://*']}
         style={
           visible
             ? StyleSheet.absoluteFill

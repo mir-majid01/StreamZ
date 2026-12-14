@@ -2,6 +2,7 @@ package stream.z
 
 import android.util.Log
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -75,10 +76,18 @@ class DohDns(
   }
 
   private fun queryDoH(hostname: String): List<InetAddress> {
+    if (hostname.isBlank() || hostname.any { it.isWhitespace() || it == '?' || it == '&' || it == '#' || it == '/' }) {
+      return emptyList()
+    }
     for ((url, accept) in endpoints) {
       try {
+        val baseUrl = url.toHttpUrlOrNull() ?: continue
+        val queryUrl = baseUrl.newBuilder()
+          .addQueryParameter("name", hostname)
+          .addQueryParameter("type", "A")
+          .build()
         val request = Request.Builder()
-          .url("$url?name=$hostname&type=A")
+          .url(queryUrl)
           .header("accept", accept)
           .build()
         client.newCall(request).execute().use { response ->
@@ -98,7 +107,9 @@ class DohDns(
           if (addresses.isNotEmpty()) return addresses
         }
       } catch (error: Exception) {
-        Log.w(TAG, "DoH lookup failed for $hostname via $url: ${error.javaClass.simpleName}")
+        if (BuildConfig.DEBUG) {
+          Log.w(TAG, "DoH lookup failed for $hostname via $url: ${error.javaClass.simpleName}")
+        }
       }
     }
     return emptyList()

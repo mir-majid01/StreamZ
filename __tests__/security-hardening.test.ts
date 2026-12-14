@@ -149,5 +149,29 @@ describe('runtime integrity & bypass gate checks', () => {
     const dlNotifier = read('src/services/DownloadNotifier.ts');
     expect(dlNotifier).toContain('streamz-downloads-complete');
     expect(dlNotifier).toContain('AndroidImportance.HIGH');
+
+    const webViewScraper = read('src/components/player/WebViewScraper.tsx');
+    expect(webViewScraper).toContain('allowFileAccess={false}');
+    expect(webViewScraper).toContain('allowUniversalAccessFromFileURLs={false}');
+    expect(webViewScraper).not.toContain("originWhitelist={['*']}");
+
+    const updateModal = read('src/components/UpdateModal.tsx');
+    expect(updateModal).toContain('verifyDownloadedApk');
+
+    const updateSvc = read('src/services/UpdateService.ts');
+    expect(updateSvc).toContain('APK download URL must use HTTPS.');
+    expect(updateSvc).toContain('!/^https:\\/\\//i.test');
+
+    const vipModal = read('src/components/VipUnlockModal.tsx');
+    expect(vipModal).toContain('secureTextEntry');
+
+    const vipScreen = read('src/screens/AdultVaultScreen.tsx');
+    expect(vipScreen).toContain('isRequestCanceledError');
+    expect(vipScreen).not.toContain("Alert.alert('Playback unavailable'");
+
+    const googleAuth = read('src/firebase/auth/googleAuth.ts');
+    expect(googleAuth).toContain('unregisterPushNotifications');
+    expect(googleAuth).toContain('clearPersonalNvidiaApiKey');
+    expect(googleAuth).toContain('clearCachedVipSession');
   });
 });

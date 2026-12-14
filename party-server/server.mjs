@@ -312,17 +312,53 @@ const applyHostClock = (room, patch) => {
 };
 
 const isBlockedPrivateHost = (hostname) => {
-  const host = hostname.toLowerCase();
-  return (
+  if (!hostname || typeof hostname !== 'string') return true;
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (!host) return true;
+  if (
     host === 'localhost' ||
+    host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host === '127.0.0.1' ||
+    host === '::' ||
     host === '::1' ||
     host === '0.0.0.0' ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('169.254.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fe8') ||
+    host.startsWith('fe9') ||
+    host.startsWith('fea') ||
+    host.startsWith('feb')
+  ) {
+    return true;
+  }
+  const mappedMatch = host.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  const ipv4 = mappedMatch ? mappedMatch[1] : host;
+  if (host.startsWith('::ffff:')) {
+    // Also block hex-form IPv4-mapped IPv6 such as ::ffff:7f00:1 or ::ffff:a9fe:a9fe
+    const hexMatch = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const a = (hi >> 8) & 255;
+      const b = hi & 255;
+      const c = (lo >> 8) & 255;
+      const d = lo & 255;
+      return isBlockedPrivateHost(`${a}.${b}.${c}.${d}`);
+    }
+    if (!mappedMatch) return true;
+  }
+  return (
+    ipv4.startsWith('127.') ||
+    ipv4.startsWith('10.') ||
+    ipv4.startsWith('192.168.') ||
+    ipv4.startsWith('169.254.') ||
+    ipv4.startsWith('0.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ipv4) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ipv4)
   );
 };
 
@@ -381,10 +417,9 @@ const rewriteHlsPlaylist = (text, playlistUrl, code, room) => {
     const abs = resolveAgainst(playlistUrl, raw);
     if (!abs) return raw;
     const host = hostnameOf(abs);
-    if (host) {
-      if (streamflix) allowStreamflixHost(room, host);
-      else allowMediaHost(room, host);
-    }
+    if (!host || isBlockedPrivateHost(host)) return '#blocked';
+    if (streamflix) allowStreamflixHost(room, host);
+    else allowMediaHost(room, host);
     return proxyMediaPath(code, abs);
   };
   return text
@@ -504,10 +539,26 @@ const serveMedia = async (code, req, res) => {
       method: req.method === 'HEAD' ? 'HEAD' : 'GET',
       headers: upstreamHeaders,
       signal: controller.signal,
-      redirect: 'follow',
+      redirect: 'manual',
     });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const loc = upstream.headers.get('location');
+      if (loc) {
+        const nextUrl = new URL(loc, parsed.href);
+        if ((nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') || isBlockedPrivateHost(nextUrl.hostname)) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Blocked redirect target' }));
+          return;
+        }
+        if (streamflix) allowStreamflixHost(room, nextUrl.hostname.toLowerCase());
+        else allowMediaHost(room, nextUrl.hostname.toLowerCase());
+      }
+      res.writeHead(upstream.status, { 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
     const finalHost = hostnameOf(upstream.url);
-    if (finalHost) {
+    if (finalHost && !isBlockedPrivateHost(finalHost)) {
       if (streamflix) allowStreamflixHost(room, finalHost);
       else allowMediaHost(room, finalHost);
     }
@@ -728,10 +779,10 @@ const publicSource = (source) => ({
 
 const seedSourceHosts = (room, source) => {
   const host = hostnameOf(source.url);
-  if (host) allowStreamflixHost(room, host);
+  if (host && !isBlockedPrivateHost(host)) allowStreamflixHost(room, host);
   for (const track of source.subtitles || []) {
     const subHost = hostnameOf(track.file);
-    if (subHost) allowStreamflixHost(room, subHost);
+    if (subHost && !isBlockedPrivateHost(subHost)) allowStreamflixHost(room, subHost);
   }
 };
 
@@ -1999,6 +2050,9 @@ const serveStatic = (req, res) => {
     };
     if (ext === '.html') {
       headers['permissions-policy'] = 'camera=(self), microphone=(self)';
+      headers['x-content-type-options'] = 'nosniff';
+      headers['x-frame-options'] = 'DENY';
+      headers['referrer-policy'] = 'no-referrer';
     }
     res.writeHead(200, headers);
     res.end(data);
@@ -2006,7 +2060,7 @@ const serveStatic = (req, res) => {
 };
 
 const httpServer = http.createServer(serveStatic);
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({ server: httpServer, maxPayload: 128 * 1024 });
 
 wss.on('connection', (ws) => {
   /** @type {string | null} */
@@ -2271,7 +2325,11 @@ const handleMessage = (ws, msg, getMemberId, setMemberId) => {
       };
       seedMediaHosts(room, uri);
       if (msg.embedUrl !== undefined) {
-        room.embedUrl = msg.embedUrl ? String(msg.embedUrl).slice(0, URI_MAX) : null;
+        const candidateEmbed = msg.embedUrl ? String(msg.embedUrl).slice(0, URI_MAX) : '';
+        room.embedUrl =
+          candidateEmbed && /^https:\/\//i.test(candidateEmbed) && !isBlockedPrivateHost(hostnameOf(candidateEmbed) || '')
+            ? candidateEmbed
+            : null;
       }
       touch(room);
       broadcast(room, { type: 'source', source: room.source, embedUrl: room.embedUrl });
@@ -2284,7 +2342,8 @@ const handleMessage = (ws, msg, getMemberId, setMemberId) => {
         room.subtitles = null;
       } else {
         const url = String(msg.subtitles.url || '').slice(0, URI_MAX);
-        if (!url) {
+        const subHost = url && /^https?:\/\//i.test(url) ? hostnameOf(url) : null;
+        if (!url || !subHost || isBlockedPrivateHost(subHost)) {
           room.subtitles = null;
         } else {
           room.subtitles = {
@@ -2295,8 +2354,7 @@ const handleMessage = (ws, msg, getMemberId, setMemberId) => {
               ? Number(msg.subtitles.offsetSeconds)
               : 0,
           };
-          const subHost = hostnameOf(url);
-          if (subHost) allowMediaHost(room, subHost);
+          allowMediaHost(room, subHost);
         }
       }
       touch(room);

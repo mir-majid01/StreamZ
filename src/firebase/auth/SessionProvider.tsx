@@ -163,19 +163,25 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     };
   }, [uid]);
 
+  const sealedCacheRef = useRef(sealedCache);
+  sealedCacheRef.current = sealedCache;
+  const inFlightUidRef = useRef<string | null>(null);
+
   const refresh = useCallback(async (): Promise<void> => {
     const intact = await verifyIntegrityNow();
     if (!intact) return;
     if (authInitFailedRef.current && !authHydratedRef.current && ensureFirebase()) {
       acceptAuthReport(getAuth().currentUser, 'retry');
     }
-    if (inFlight.current) return inFlight.current;
+    const target = uid;
+    if (inFlight.current && inFlightUidRef.current === target) return inFlight.current;
+    inFlightUidRef.current = target;
     const work = (async () => {
-      const target = uid;
       if (!target) {
         setLive(null);
         setLiveUid(null);
         await clearSealedAccessCache();
+        setSealedCache(null);
         return;
       }
       // Verify Firebase Auth ID token has not been remotely disabled/revoked.
@@ -186,8 +192,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (tokenErr) {
         const code = String((tokenErr as { code?: unknown })?.code ?? '');
-        if (code.includes('user-disabled') || code.includes('user-token-expired') || code.includes('user-not-found')) {
+        if (
+          code.includes('user-disabled') ||
+          code.includes('user-token-expired') ||
+          code.includes('user-token-revoked') ||
+          code.includes('invalid-user-token') ||
+          code.includes('user-not-found')
+        ) {
           await clearSealedAccessCache();
+          setSealedCache(null);
           setLive({ status: 'disabled', expiresAt: null, serverTimeMs: trustedNowSyncMs() });
           setLiveUid(target);
           return;
@@ -195,6 +208,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
       try {
         const result = await validate();
+        if (inFlightUidRef.current !== target) return;
         setNowMs(result.serverTimeMs);
         setLive(result);
         setLiveUid(target);
@@ -214,7 +228,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           setSealedCache(null);
         }
       } catch (e) {
-        setNowMs(effectiveOfflineNowMs(trustedNowSyncMs(), sealedCache, getMonotonicUptimeMs()));
+        if (inFlightUidRef.current !== target) return;
+        setNowMs(effectiveOfflineNowMs(trustedNowSyncMs(), sealedCacheRef.current, getMonotonicUptimeMs()));
         if (e instanceof TransportError) {
           setTransportFailed(true);
           mark('subscription-verdict:transport-error');
@@ -231,9 +246,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     try {
       await work;
     } finally {
-      inFlight.current = null;
+      if (inFlight.current === work) {
+        inFlight.current = null;
+        inFlightUidRef.current = null;
+      }
     }
-  }, [uid, acceptAuthReport, verifyIntegrityNow, sealedCache]);
+  }, [uid, acceptAuthReport, verifyIntegrityNow]);
 
   useEffect(() => {
     if (!ensureFirebase()) {

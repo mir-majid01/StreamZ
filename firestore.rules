@@ -15,17 +15,67 @@ rules_version = '2';
 //                 by hand in the Firebase console. Custom claims are not writable from any
 //                 client, which is the only reason a phone can be trusted to mint keys.
 //
-// Assumed Data Model (VIP 18+ extension):
-//   users/{uid} (VIP binding fields added on update):
+// Assumed Data Model:
+//   users/{uid}:
+//     - uid: string (required on create, immutable, == doc uid)
+//     - email: string (required on create, <= 254 chars, matches token email or '')
+//     - displayName: string | null (optional, <= 120 chars)
+//     - photoURL: string | null (optional, '' or https://..., <= 2048 chars)
+//     - status: string (required on create == 'active'; 'active' | 'suspended' | 'disabled')
+//     - subscriptionId: string (required on create, 64-char hex SHA-256)
+//     - installationId: string (required on create, 8..128 chars)
+//     - activatedAt: int (required on create, == keyDocAfter.activatedAt, +-5m)
+//     - expiresAt: int (required on create, > activatedAt, <= keyDocAfter.expiresAt)
+//     - lastLoginAt: int | null (required on create == createdAt; optional int on update)
+//     - lastActiveAt: int | null (required on create == createdAt; optional int on update)
+//     - appVersion: string (required on create, <= 40 chars)
+//     - installationRotations: int (required on create == 0; monotonic <= rotationCeiling)
+//     - createdAt: int (required on create, +-5m of request.time)
+//     - role: string (admin-only update, never writable by owner)
 //     - vipKeyId: string (optional, 64-char lowercase hex SHA-256 matching vipKeys/{keyId})
 //     - vipExpiresAt: int | null (optional, must match vipKeys/{vipKeyId}.expiresAt)
+//   users/{uid}/aiConversations/{convId}:
+//     - title: string (required, 1..120 chars)
+//     - createdAt: int | timestamp (required, immutable, bounded on create)
+//     - updatedAt: int | timestamp (required, bounded [-24h, +5m])
+//     - model: string (required, <= 120 chars)
+//     - messageCount: int (required, 0..500)
+//     - lastMessagePreview: string (required, <= 300 chars)
+//   users/{uid}/aiConversations/{convId}/messages/{msgId}:
+//     - role: string (required, immutable, 'user' | 'assistant')
+//     - content: string (required, <= 40000 chars)
+//     - createdAt: int | timestamp (required, immutable, bounded on create)
+//     - updatedAt: int | timestamp | null (optional, bounded [-24h, +5m])
+//     - status: string (required, 'complete' | 'streaming' | 'error' | 'cancelled')
+//     - model: string | null (optional, <= 120 chars)
+//     - reasoningSummary: string | null (optional, <= 4000 chars)
+//     - sources: list<map> | null (optional, <= 8 items; {title <=200, url https:// <=500, optional provider/snippet/verified})
+//     - matches: list<map> | null (optional, <= 5 items; {id int>=0, media_type 'movie'|'tv', optional title/name/poster_path/dates/vote_average})
+//     - hasImage: bool (optional)
+//     - imageLabel: string | null (optional, <= 200 chars)
+//     - errorCode: string | null (optional, <= 64 chars)
+//     - requestId: string | null (optional, <= 128 chars)
+//     - edited: bool (optional)
+//   subscriptionKeys/{keyId}:
+//     - keyHash: string (required, immutable, == keyId == ^[0-9a-f]{64}$)
+//     - status: string (required, 'UNUSED' | 'ACTIVE' | 'EXPIRED' | 'REVOKED')
+//     - durationDays: int (required, immutable, 1..3650)
+//     - durationMs: int | null (required on create, immutable, 60000..durationDays*86400000)
+//     - createdAt: int (required, immutable, epoch ms)
+//     - createdBy: string (required, immutable, 1..254 chars, matches caller email or uid)
+//     - batchId/batchLabel: string | null (optional, <= 128 chars)
+//     - uid: string | null (absent on create; set on activation)
+//     - installationId: string | null (null/absent on create; 8..128 chars on activation)
+//     - activatedAt: int | null (absent on create; +-5m of request.time on activation)
+//     - expiresAt: int | null (null/absent on create; activatedAt + durationMs on activation)
+//     - lastValidatedAt: int | null (null/absent on create; optional +-5m int on activation)
 //   vipKeys/{keyId}:
 //     - keyHash: string (required, immutable, == keyId == ^[0-9a-f]{64}$)
 //     - status: string (required, 'UNUSED' | 'ACTIVE' | 'EXPIRED' | 'REVOKED')
 //     - durationDays: int (required, immutable, 1..3650)
 //     - durationMs: int | null (optional, immutable when set, 60000..durationDays*86400000)
 //     - createdAt: int (required, immutable, epoch ms)
-//     - createdBy: string (required, immutable, 1..254 chars)
+//     - createdBy: string (required, immutable, 1..254 chars, matches caller email or uid)
 //     - batchId: string | null (optional, immutable to subscribers, <= 128 chars)
 //     - batchLabel: string | null (optional, immutable to subscribers, <= 128 chars)
 //     - uid: string | null (set on activation, <= 128 chars)
@@ -35,10 +85,30 @@ rules_version = '2';
 //     - lastValidatedAt: int | null (refreshable by owning (uid, installationId) within +-5m)
 //   vipConfig/{docId}:
 //     - enabled: bool (required)
-//     - playlistUrl: string | null (optional, '' or https?://..., <= 2048 chars)
+//     - playlistUrl: string | null (optional, '' or https://..., <= 2048 chars)
 //     - title: string | null (optional, <= 200 chars)
 //     - updatedAt: int | timestamp | null (optional)
 //     - updatedBy: string | null (optional, <= 254 chars)
+//   devices/{deviceId}:
+//     - id == `${uid}__${installationId}`
+//     - uid, installationId (8..128), deviceModel (<= 120), appVersion (<= 40),
+//       activatedAt (int, +-5m on create), rotatedAt (null on create; int +-5m or returning-tx null)
+//   watchSessions/{sessionId}:
+//     - sessionId == `${uid}__...`, uid, state ('open'|'finalized'), contentId (1..200),
+//       contentTitle (<= 200), contentType ('movie'|'series'|'episode'), optional providerId/tmdbId/
+//       season/episode, startedAt (int), endedAt (int|null), positionMs, durationMs (immutable on update),
+//       watchDurationMs (monotonic <= durationMs), completionPercentage (0..100), completed (bool),
+//       installationId (8..128), appVersion (<= 40), updatedAt (int)
+//   userDailyStats/{statId}:
+//     - id == `${uid}__${dateEpochDay}`, uid, dateEpochDay (int >= 0), watchMs (0..86400000),
+//       sessions (int 0..200); monotonic on update
+//   config/{docId}:
+//     - 'app' readable by signedIn(), writable by admin only (strict allowlist + bounds)
+//     - 'notificationState' readable by staff only
+//     - all other config docs (including 'ai') denied to all clients
+//   admins/{docId}, notificationState/{docId}, watchParties/{docId}, telemetry/{docId},
+//   users/{uid}/devices/*, users/{uid}/watchHistory/*, users/{uid}/favorites/*:
+//     - denied to all clients (server/Admin SDK only or local-only storage)
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -82,7 +152,39 @@ service cloud.firestore {
     }
 
     function isHash(id) {
-      return id.matches('^[0-9a-f]{64}$');
+      return id is string && id.matches('^[0-9a-f]{64}$');
+    }
+
+    function isValidOptionalStringMax(data, field, maxLen) {
+      let v = data.get(field, '');
+      return v == null || (v is string && v.size() <= maxLen);
+    }
+
+    function isValidOptionalEpochMs(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is int && data[field] >= 0);
+    }
+
+    function isRecentEpochMs(value) {
+      return value is int
+        && value >= request.time.toMillis() - 300000
+        && value <= request.time.toMillis() + 300000;
+    }
+
+    function matchesAuthActor(value) {
+      return value is string
+        && value.size() >= 1
+        && value.size() <= 254
+        && (
+          (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.size() > 0
+            && value == request.auth.token.email
+          )
+          || value == request.auth.uid
+        );
     }
 
     // Keys minted before sub-day durations existed carry only durationDays. Reading the
@@ -116,8 +218,11 @@ service cloud.firestore {
     // Checked against getAfter so an activation transaction, which writes both documents,
     // can be validated as a unit.
     function boundToMe(id) {
-      return keyExists(id)
+      return isHash(id)
+        && keyExists(id)
+        && 'uid' in keyDocAfter(id)
         && keyDocAfter(id).uid == request.auth.uid
+        && 'status' in keyDocAfter(id)
         && keyDocAfter(id).status == 'ACTIVE';
     }
 
@@ -131,14 +236,17 @@ service cloud.firestore {
       return existsAfter(/databases/$(database)/documents/vipKeys/$(id));
     }
 
-    // A caller with an existing user record must have status == 'active' (not suspended
-    // or disabled) to activate or refresh a VIP key.
+    // A caller with an existing user record must have status == 'active' (not suspended,
+    // disabled, or banned) to activate keys, refresh VIP keys, write telemetry, or access AI history.
+    function userDocIsActive(u) {
+      return 'status' in u
+        && u.status == 'active'
+        && (!('banned' in u) || u.banned != true);
+    }
+
     function userNotSuspended() {
       return !exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        || (
-          'status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
-        );
+        || userDocIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
     }
 
     function vipKeyIsActiveForUser(keyData, uid) {
@@ -156,6 +264,7 @@ service cloud.firestore {
     function userIsActiveVipHolder(userData) {
       return 'status' in userData
         && userData.status == 'active'
+        && (!('banned' in userData) || userData.banned != true)
         && 'vipKeyId' in userData
         && userData.vipKeyId is string
         && userData.vipKeyId.matches('^[a-zA-Z0-9_-]{1,128}$')
@@ -172,6 +281,196 @@ service cloud.firestore {
         && userIsActiveVipHolder(
              get(/databases/$(database)/documents/users/$(request.auth.uid)).data
            );
+    }
+
+    // ------------------------------------------------------------------ domain validators
+
+    // Domain validator for users/{uid} initial creation (excludes role, isAdmin, vipKeyId, vipExpiresAt).
+    function isValidUserCreate(data, uid) {
+      return data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'status', 'subscriptionId',
+          'installationId', 'activatedAt', 'expiresAt', 'lastLoginAt', 'lastActiveAt',
+          'appVersion', 'installationRotations', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'uid', 'email', 'status', 'subscriptionId', 'installationId', 'activatedAt',
+          'expiresAt', 'lastLoginAt', 'lastActiveAt', 'appVersion', 'installationRotations',
+          'createdAt'
+        ])
+        && data.uid is string
+        && data.uid == uid
+        && data.email is string
+        && data.email.size() <= 254
+        && data.email == (signedIn()
+              && 'email' in request.auth.token
+              && request.auth.token.email is string
+              ? request.auth.token.email
+              : '')
+        && isValidOptionalStringMax(data, 'displayName', 120)
+        && isValidOptionalStringMax(data, 'photoURL', 2048)
+        && (
+          !('photoURL' in data)
+          || data.photoURL == null
+          || data.photoURL == ''
+          || data.photoURL.matches('^https://.+$')
+        )
+        && data.status == 'active'
+        && data.installationId is string
+        && data.installationId.size() >= 8
+        && data.installationId.size() <= 128
+        && data.appVersion is string
+        && data.appVersion.size() <= 40
+        && data.installationRotations is int
+        && data.installationRotations == 0
+        && isRecentEpochMs(data.createdAt)
+        && data.lastLoginAt is int
+        && data.lastActiveAt is int
+        && data.createdAt == data.lastLoginAt
+        && data.createdAt == data.lastActiveAt
+        && isRecentEpochMs(data.activatedAt)
+        && data.expiresAt is int
+        && data.expiresAt > data.activatedAt
+        && data.activatedAt >= data.createdAt - 300000
+        && boundToMe(data.subscriptionId)
+        && 'activatedAt' in keyDocAfter(data.subscriptionId)
+        && keyDocAfter(data.subscriptionId).activatedAt is int
+        && data.activatedAt == keyDocAfter(data.subscriptionId).activatedAt
+        // The same cap the update branch applies, and it has to be here too. Without it
+        // the first activation of a fresh account was the one write that could state any
+        // expiry it liked, because the ceiling only existed for later updates.
+        && 'expiresAt' in keyDocAfter(data.subscriptionId)
+        && keyDocAfter(data.subscriptionId).expiresAt is int
+        && data.expiresAt <= keyDocAfter(data.subscriptionId).expiresAt;
+    }
+
+    function isValidUserHeartbeat(data, prev) {
+      return isValidOptionalStringMax(data, 'displayName', 120)
+        && isValidOptionalStringMax(data, 'photoURL', 2048)
+        && (
+          !('photoURL' in data)
+          || data.photoURL == null
+          || data.photoURL == ''
+          || data.photoURL.matches('^https://.+$')
+        )
+        && isValidOptionalStringMax(data, 'appVersion', 40)
+        && isValidOptionalEpochMs(data, 'lastActiveAt')
+        && isValidOptionalEpochMs(data, 'lastLoginAt')
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['lastActiveAt'])
+          || data.lastActiveAt == null
+          || isRecentEpochMs(data.lastActiveAt)
+        )
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['lastLoginAt'])
+          || data.lastLoginAt == null
+          || isRecentEpochMs(data.lastLoginAt)
+        );
+    }
+
+    function isValidUserActivationUpdate(data, prev, uid) {
+      return (!('uid' in prev) || prev.uid == uid)
+        && data.uid is string
+        && data.uid == uid
+        // Suspended, disabled, or banned accounts may never self-reactivate. If `status` is in
+        // affectedKeys it may only be added as 'active' when initially absent.
+        && (!('status' in prev) || prev.status == 'active')
+        && (!('banned' in prev) || prev.banned != true)
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['status'])
+          || (!('status' in prev) && data.status == 'active')
+        )
+        && data.diff(prev).affectedKeys().hasOnly([
+          'uid', 'status', 'subscriptionId', 'installationId', 'activatedAt', 'expiresAt',
+          'lastLoginAt', 'lastActiveAt', 'appVersion', 'installationRotations'
+        ])
+        && data.installationId is string
+        && data.installationId.size() >= 8
+        && data.installationId.size() <= 128
+        && isValidOptionalStringMax(data, 'appVersion', 40)
+        && isValidOptionalEpochMs(data, 'lastLoginAt')
+        && isValidOptionalEpochMs(data, 'lastActiveAt')
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['lastLoginAt'])
+          || data.lastLoginAt == null
+          || isRecentEpochMs(data.lastLoginAt)
+        )
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['lastActiveAt'])
+          || data.lastActiveAt == null
+          || isRecentEpochMs(data.lastActiveAt)
+        )
+        // The counter only ever steps by one, and only when the installation changed, so a
+        // device cannot quietly reset its way back to a fresh rotation budget.
+        && (!('installationRotations' in data) || data.installationRotations is int)
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['installationRotations'])
+          || ('installationRotations' in data && data.installationRotations is int)
+        )
+        && rotationsOf(data) >= rotationsOf(prev)
+        && rotationsOf(data) <= rotationCeiling()
+        && (
+          !('installationId' in prev)
+          || data.installationId == prev.installationId
+          || rotationsOf(data) == rotationsOf(prev) + 1
+        )
+        // The subscription a device claims must exist, be ACTIVE, and be bound to it.
+        && boundToMe(data.subscriptionId)
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['activatedAt'])
+          || (
+            isRecentEpochMs(data.activatedAt)
+            && 'activatedAt' in keyDocAfter(data.subscriptionId)
+            && keyDocAfter(data.subscriptionId).activatedAt is int
+            && data.activatedAt == keyDocAfter(data.subscriptionId).activatedAt
+          )
+        )
+        // Never more time than the key itself grants, and never raise expiresAt above
+        // the prior user doc value without a fresh activation timestamp.
+        && data.expiresAt is int
+        && data.expiresAt >= 0
+        && 'expiresAt' in keyDocAfter(data.subscriptionId)
+        && keyDocAfter(data.subscriptionId).expiresAt is int
+        && data.expiresAt <= keyDocAfter(data.subscriptionId).expiresAt
+        && (
+          !data.diff(prev).affectedKeys().hasAny(['expiresAt'])
+          || !('expiresAt' in prev)
+          || prev.expiresAt == null
+          || !(prev.expiresAt is int)
+          || data.expiresAt <= prev.expiresAt
+          || data.diff(prev).affectedKeys().hasAny(['activatedAt'])
+        );
+    }
+
+    // Domain validator for subscriptionKeys/{keyId} creation.
+    function isValidSubscriptionKeyCreate(data, keyId) {
+      return isHash(keyId)
+        && data.keys().hasOnly([
+          'keyHash', 'status', 'durationDays', 'durationMs', 'createdAt', 'createdBy',
+          'batchId', 'batchLabel', 'installationId', 'expiresAt', 'lastValidatedAt'
+        ])
+        && data.keys().hasAll([
+          'keyHash', 'status', 'durationDays', 'durationMs', 'createdAt', 'createdBy'
+        ])
+        && data.keyHash == keyId
+        && data.status == 'UNUSED'
+        && data.durationDays is int
+        && data.durationDays >= 1
+        && data.durationDays <= 3650
+        && data.durationMs is int
+        && data.durationMs >= 60000
+        && data.durationMs <= data.durationDays * 86400000
+        && data.durationMs > (data.durationDays - 1) * 86400000
+        && data.createdAt is int
+        && data.createdAt >= 0
+        && data.createdAt <= request.time.toMillis() + 300000
+        && matchesAuthActor(data.createdBy)
+        && isValidOptionalStringMax(data, 'batchId', 128)
+        && isValidOptionalStringMax(data, 'batchLabel', 128)
+        && !('uid' in data)
+        && !('activatedAt' in data)
+        && (!('installationId' in data) || data.installationId == null)
+        && (!('expiresAt' in data) || data.expiresAt == null)
+        && (!('lastValidatedAt' in data) || data.lastValidatedAt == null);
     }
 
     // Domain validator for vipKeys/{keyId} (applied on both create and update).
@@ -226,7 +525,7 @@ service cloud.firestore {
         && (!('playlistUrl' in data) || data.playlistUrl == null || (
           data.playlistUrl is string
           && data.playlistUrl.size() <= 2048
-          && (data.playlistUrl == '' || data.playlistUrl.matches('^https?://.+$'))
+          && (data.playlistUrl == '' || data.playlistUrl.matches('^https://.+$'))
         ))
         && (!('title' in data) || data.title == null || (
           data.title is string && data.title.size() <= 200
@@ -239,6 +538,232 @@ service cloud.firestore {
         ));
     }
 
+    // Domain validator for devices/{deviceId} (applied on both create and update).
+    function isValidDevice(data, deviceId) {
+      return data.keys().hasOnly([
+          'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt'
+        ])
+        && data.keys().hasAll([
+          'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.installationId is string
+        && data.installationId.size() >= 8
+        && data.installationId.size() <= 128
+        && deviceId == data.uid + '__' + data.installationId
+        && data.deviceModel is string
+        && data.deviceModel.size() <= 120
+        && data.appVersion is string
+        && data.appVersion.size() <= 40
+        && data.activatedAt is int
+        && data.activatedAt >= 0
+        && (data.rotatedAt == null || (data.rotatedAt is int && data.rotatedAt >= 0));
+    }
+
+    // Domain validator for watchSessions/{sessionId} (applied on both create and update).
+    function isValidWatchSession(data, sessionId) {
+      return data.keys().hasOnly([
+          'sessionId', 'uid', 'state', 'contentId', 'contentTitle', 'contentType',
+          'providerId', 'tmdbId', 'season', 'episode', 'startedAt', 'endedAt',
+          'positionMs', 'durationMs', 'watchDurationMs', 'completionPercentage',
+          'completed', 'installationId', 'appVersion', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'sessionId', 'uid', 'state', 'startedAt', 'contentId', 'durationMs',
+          'watchDurationMs'
+        ])
+        && data.sessionId is string
+        && data.sessionId == sessionId
+        && data.sessionId.size() <= 260
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && sessionId.split('__')[0] == data.uid
+        && data.state in ['open', 'finalized']
+        && data.contentId is string
+        && data.contentId.size() >= 1
+        && data.contentId.size() <= 200
+        && isValidOptionalStringMax(data, 'contentTitle', 200)
+        && (!('contentType' in data) || data.contentType in ['movie', 'series', 'episode'])
+        && isValidOptionalStringMax(data, 'providerId', 64)
+        && isValidOptionalStringMax(data, 'tmdbId', 64)
+        && (!('season' in data) || data.season == null || (data.season is int && data.season >= 0 && data.season <= 1000))
+        && (!('episode' in data) || data.episode == null || (data.episode is int && data.episode >= 0 && data.episode <= 10000))
+        && data.startedAt is int
+        && data.startedAt >= 0
+        && isValidOptionalEpochMs(data, 'endedAt')
+        && (data.durationMs is int || data.durationMs is float)
+        && data.durationMs > 0
+        && data.durationMs <= 86400000
+        && (!('positionMs' in data) || (
+          (data.positionMs is int || data.positionMs is float)
+          && data.positionMs >= 0
+          && data.positionMs <= 86400000
+        ))
+        && (data.watchDurationMs is int || data.watchDurationMs is float)
+        && data.watchDurationMs >= 0
+        && data.watchDurationMs <= data.durationMs
+        && (!('completionPercentage' in data) || (
+          (data.completionPercentage is int || data.completionPercentage is float)
+          && data.completionPercentage >= 0
+          && data.completionPercentage <= 100
+        ))
+        && (!('completed' in data) || data.completed is bool)
+        && (!('installationId' in data) || (
+          data.installationId is string
+          && data.installationId.size() >= 8
+          && data.installationId.size() <= 128
+        ))
+        && isValidOptionalStringMax(data, 'appVersion', 40)
+        && isValidOptionalEpochMs(data, 'updatedAt');
+    }
+
+    // Domain validator for userDailyStats/{statId} (applied on both create and update).
+    function isValidUserDailyStat(data, statId) {
+      return data.keys().hasOnly(['uid', 'dateEpochDay', 'watchMs', 'sessions'])
+        && data.keys().hasAll(['uid', 'dateEpochDay', 'watchMs', 'sessions'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == statId.split('__')[0]
+        && data.dateEpochDay is int
+        && data.dateEpochDay >= 0
+        && statId == data.uid + '__' + string(data.dateEpochDay)
+        && (data.watchMs is int || data.watchMs is float)
+        && data.watchMs >= 0
+        && data.watchMs <= 86400000
+        && data.sessions is int
+        && data.sessions >= 0
+        && data.sessions <= 200;
+    }
+
+    function isValidAiTimestamp(value, allowPast) {
+      return (
+        value is int
+        && value >= (allowPast ? 0 : request.time.toMillis() - 86400000)
+        && value <= request.time.toMillis() + 300000
+      ) || (
+        value is timestamp
+        && value <= request.time + duration.value(5, 'm')
+        && (allowPast || value >= request.time - duration.value(24, 'h'))
+      );
+    }
+
+    // Domain validator for users/{uid}/aiConversations/{convId}.
+    function isValidAiConversation(data, convId) {
+      return convId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && data.keys().hasOnly([
+          'title', 'createdAt', 'updatedAt', 'model', 'messageCount', 'lastMessagePreview'
+        ])
+        && data.keys().hasAll([
+          'title', 'createdAt', 'updatedAt', 'model', 'messageCount', 'lastMessagePreview'
+        ])
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && isValidAiTimestamp(data.createdAt, true)
+        && isValidAiTimestamp(data.updatedAt, false)
+        && data.model is string
+        && data.model.size() <= 120
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 500
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 300;
+    }
+
+    function isValidAiSourceItem(item) {
+      return item is map
+        && item.size() <= 5
+        && 'title' in item && item.title is string && item.title.size() <= 200
+        && 'url' in item && item.url is string && item.url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')
+        && (!('provider' in item) || item.provider in ['tmdb', 'tvmaze', 'wikipedia', null]);
+    }
+
+    function isValidAiSourcesList(list) {
+      return list is list
+        && list.size() <= 8
+        && (list.size() < 1 || isValidAiSourceItem(list[0]))
+        && (list.size() < 2 || (list[1] is map && list[1].url is string && list[1].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 3 || (list[2] is map && list[2].url is string && list[2].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 4 || (list[3] is map && list[3].url is string && list[3].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 5 || (list[4] is map && list[4].url is string && list[4].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 6 || (list[5] is map && list[5].url is string && list[5].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 7 || (list[6] is map && list[6].url is string && list[6].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')))
+        && (list.size() < 8 || (list[7] is map && list[7].url is string && list[7].url.matches('^[Hh][Tt][Tt][Pp][Ss]://.{1,492}$')));
+    }
+
+    function isValidAiMatchItem(item) {
+      return item is map
+        && item.size() <= 8
+        && 'id' in item && item.id is int && item.id >= 0
+        && 'media_type' in item && item.media_type in ['movie', 'tv'];
+    }
+
+    function isValidAiMatchesList(list) {
+      return list is list
+        && list.size() <= 5
+        && (list.size() < 1 || isValidAiMatchItem(list[0]))
+        && (list.size() < 2 || (list[1] is map && list[1].id is int && list[1].id >= 0 && list[1].media_type in ['movie', 'tv']))
+        && (list.size() < 3 || (list[2] is map && list[2].id is int && list[2].id >= 0 && list[2].media_type in ['movie', 'tv']))
+        && (list.size() < 4 || (list[3] is map && list[3].id is int && list[3].id >= 0 && list[3].media_type in ['movie', 'tv']))
+        && (list.size() < 5 || (list[4] is map && list[4].id is int && list[4].id >= 0 && list[4].media_type in ['movie', 'tv']));
+    }
+
+    // Domain validator for users/{uid}/aiConversations/{convId}/messages/{msgId}.
+    function isValidAiMessage(data, msgId, allowPastCreatedAt) {
+      return msgId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && data.keys().hasOnly([
+          'role', 'content', 'createdAt', 'updatedAt', 'status', 'model',
+          'reasoningSummary', 'sources', 'matches', 'hasImage', 'imageLabel',
+          'errorCode', 'requestId', 'edited'
+        ])
+        && data.keys().hasAll(['role', 'content', 'createdAt', 'status'])
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() <= 40000
+        && isValidAiTimestamp(data.createdAt, allowPastCreatedAt)
+        && (!('updatedAt' in data) || data.updatedAt == null || isValidAiTimestamp(data.updatedAt, false))
+        && data.status in ['complete', 'streaming', 'error', 'cancelled']
+        && isValidOptionalStringMax(data, 'model', 120)
+        && isValidOptionalStringMax(data, 'reasoningSummary', 4000)
+        && (!('sources' in data) || data.sources == null || isValidAiSourcesList(data.sources))
+        && (!('matches' in data) || data.matches == null || isValidAiMatchesList(data.matches))
+        && (!('hasImage' in data) || data.hasImage is bool)
+        && isValidOptionalStringMax(data, 'imageLabel', 200)
+        && isValidOptionalStringMax(data, 'errorCode', 64)
+        && isValidOptionalStringMax(data, 'requestId', 128)
+        && (!('edited' in data) || data.edited is bool);
+    }
+
+    // Domain validator for config/app (applied on both create and update).
+    function isValidAppConfig(data) {
+      return data.keys().hasOnly([
+          'offlineGraceMinutes', 'keyDurationDays', 'maxInstallationRotations',
+          'staleSessionMinutes', 'minAppVersion'
+        ])
+        && data.keys().hasAll([
+          'offlineGraceMinutes', 'keyDurationDays', 'maxInstallationRotations'
+        ])
+        && data.offlineGraceMinutes is int
+        && data.offlineGraceMinutes >= 0
+        && data.offlineGraceMinutes <= 10080
+        && data.keyDurationDays is int
+        && data.keyDurationDays >= 1
+        && data.keyDurationDays <= 3650
+        && data.maxInstallationRotations is int
+        && data.maxInstallationRotations >= 0
+        && data.maxInstallationRotations <= 100
+        && (!('staleSessionMinutes' in data) || (
+          data.staleSessionMinutes is int
+          && data.staleSessionMinutes >= 1
+          && data.staleSessionMinutes <= 1440
+        ))
+        && isValidOptionalStringMax(data, 'minAppVersion', 40);
+    }
+
     // ------------------------------------------------------------------ users/{uid}
 
     match /users/{uid} {
@@ -248,153 +773,191 @@ service cloud.firestore {
 
       // First activation creates the document. Identity fields come from the token so a
       // device cannot mint an account under somebody else's address.
-      allow create: if isOwner(uid)
-        && request.resource.data.uid == uid
-        && request.resource.data.email == (signedIn() && 'email' in request.auth.token
-              ? request.auth.token.email
-              : '')
-        && request.resource.data.status == 'active'
-        && request.resource.data.installationRotations == 0
-        && request.resource.data.createdAt == request.resource.data.lastLoginAt
-        && request.resource.data.createdAt == request.resource.data.lastActiveAt
-        && request.resource.data.expiresAt > request.resource.data.activatedAt
-        && request.resource.data.activatedAt >= request.resource.data.createdAt - 300000
-        && boundToMe(request.resource.data.subscriptionId)
-        // The same cap the update branch applies, and it has to be here too. Without it
-        // the first activation of a fresh account was the one write that could state any
-        // expiry it liked, because the ceiling only existed for later updates. The honest
-        // client writes the identical `activatedAt + durationMs` to both documents (see
-        // activate() in src/firebase/subscriptions/api.ts), so this only refuses the
-        // modified one — but validate() takes the lesser of the two expiries today, and a
-        // rule cannot be secured by a client remembering to double-check it.
-        && request.resource.data.expiresAt
-             <= keyDocAfter(request.resource.data.subscriptionId).expiresAt
-        && request.resource.data.keys().hasAll([
-          'uid', 'email', 'status', 'subscriptionId', 'installationId', 'activatedAt',
-          'expiresAt', 'lastLoginAt', 'lastActiveAt', 'appVersion', 'installationRotations',
-          'createdAt'
-        ]);
+      allow create: if isOwner(uid) && isValidUserCreate(request.resource.data, uid);
 
       allow update: if (
         // Presence heartbeat & benign profile/telemetry fields — nothing entitlement-related.
         isOwner(uid)
+        && (!('status' in resource.data) || resource.data.status == 'active')
+        && (!('banned' in resource.data) || resource.data.banned != true)
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['lastActiveAt', 'appVersion', 'lastLoginAt', 'displayName', 'photoURL'])
+        && isValidUserHeartbeat(request.resource.data, resource.data)
       ) || (
         // An activation. `role` is absent from the list on purpose: a client that could
-        // write it could promote itself, and these rules are the only thing standing
-        // between a phone and the admin console.
+        // write it could promote itself, and suspended accounts cannot self-reactivate.
         isOwner(uid)
-        // Staff accounts are seeded by hand with only createdAt/status/role/email, so the
-        // identity fields this branch reasons about can be absent. Reading an absent
-        // property is an evaluation error, which denies the activation outright — and
-        // isOwner plus the uid equality below pin the value this write may carry.
-        && (!('uid' in resource.data) || resource.data.uid == uid)
-        && request.resource.data.uid == uid
-        // `uid` is listed because a hand-made document gains it on first activation; a
-        // document that already has it leaves it untouched and out of the diff.
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'uid', 'status', 'subscriptionId', 'installationId', 'activatedAt', 'expiresAt',
-          'lastLoginAt', 'lastActiveAt', 'appVersion', 'installationRotations'
-        ])
-        // The counter only ever steps by one, and only when the installation changed, so a
-        // device cannot quietly reset its way back to a fresh rotation budget.
-        && rotationsOf(request.resource.data) >= rotationsOf(resource.data)
-        && rotationsOf(request.resource.data) <= rotationCeiling()
-        && (
-          !('installationId' in resource.data)
-          || request.resource.data.installationId == resource.data.installationId
-          || rotationsOf(request.resource.data) == rotationsOf(resource.data) + 1
-        )
-        // The subscription a device claims must exist, be ACTIVE, and be bound to it.
-        && boundToMe(request.resource.data.subscriptionId)
-        // Never more time than the key itself grants, so a stale user document cannot
-        // outlive a key the admin has shortened.
-        && request.resource.data.expiresAt <= keyDocAfter(request.resource.data.subscriptionId).expiresAt
+        && isValidUserActivationUpdate(request.resource.data, resource.data, uid)
       ) || (
         // Binding an activated VIP key onto an active account. Only the two VIP binding
         // fields may change, and both must match the post-write state of that key.
         isOwner(uid)
         && 'status' in resource.data
         && resource.data.status == 'active'
+        && (!('banned' in resource.data) || resource.data.banned != true)
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['vipKeyId', 'vipExpiresAt'])
-        && request.resource.data.vipKeyId is string
+        && 'vipKeyId' in request.resource.data
         && isHash(request.resource.data.vipKeyId)
         && vipKeyExistsAfter(request.resource.data.vipKeyId)
+        && 'uid' in vipKeyDocAfter(request.resource.data.vipKeyId)
         && vipKeyDocAfter(request.resource.data.vipKeyId).uid == uid
+        && 'status' in vipKeyDocAfter(request.resource.data.vipKeyId)
         && vipKeyDocAfter(request.resource.data.vipKeyId).status == 'ACTIVE'
         && 'vipExpiresAt' in request.resource.data
         && 'expiresAt' in vipKeyDocAfter(request.resource.data.vipKeyId)
+        && (
+          vipKeyDocAfter(request.resource.data.vipKeyId).expiresAt == null
+          || (
+            vipKeyDocAfter(request.resource.data.vipKeyId).expiresAt is int
+            && vipKeyDocAfter(request.resource.data.vipKeyId).expiresAt > request.time.toMillis()
+          )
+        )
         && request.resource.data.vipExpiresAt
              == vipKeyDocAfter(request.resource.data.vipKeyId).expiresAt
       ) || (
+        // Managers may not edit staff/admin user docs or extend expiresAt beyond 10 years.
         isKeyStaff()
+        && (
+          isAdmin()
+          || (
+            (!('role' in resource.data) || !(resource.data.role in ['admin', 'manager', 'support']))
+            && (!('isAdmin' in resource.data) || resource.data.isAdmin != true)
+            && (
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['expiresAt'])
+              || request.resource.data.expiresAt == null
+              || (
+                request.resource.data.expiresAt is int
+                && request.resource.data.expiresAt >= 0
+                && request.resource.data.expiresAt <= request.time.toMillis() + 3650 * 86400000
+              )
+            )
+          )
+        )
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['status', 'expiresAt', 'installationId', 'lastActiveAt', 'appVersion'])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+          || request.resource.data.status in ['active', 'suspended', 'disabled']
+        )
+        && isValidOptionalEpochMs(request.resource.data, 'expiresAt')
+        && isValidOptionalStringMax(request.resource.data, 'installationId', 128)
+        && isValidOptionalStringMax(request.resource.data, 'appVersion', 40)
+        && isValidOptionalEpochMs(request.resource.data, 'lastActiveAt')
       ) || (
         isAdmin()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role'])
+        && (
+          !('role' in request.resource.data)
+          || request.resource.data.role == null
+          || request.resource.data.role in ['admin', 'manager', 'support', 'user']
+        )
       );
 
       allow delete: if false;
+
+      // Persistent per-user StreamZ AI conversation history.
+      match /aiConversations/{convId} {
+        allow read, delete: if isOwner(uid) && userNotSuspended();
+        allow create: if isOwner(uid)
+          && userNotSuspended()
+          && isValidAiConversation(request.resource.data, convId)
+          && isValidAiTimestamp(request.resource.data.createdAt, false);
+        allow update: if isOwner(uid)
+          && userNotSuspended()
+          && isValidAiConversation(request.resource.data, convId)
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        match /messages/{msgId} {
+          allow read, delete: if isOwner(uid) && userNotSuspended();
+          allow create: if isOwner(uid)
+            && userNotSuspended()
+            && existsAfter(/databases/$(database)/documents/users/$(uid)/aiConversations/$(convId))
+            && isValidAiMessage(request.resource.data, msgId, false);
+          allow update: if isOwner(uid)
+            && userNotSuspended()
+            && isValidAiMessage(request.resource.data, msgId, true)
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.role == resource.data.role;
+        }
+      }
+
+      // Unused per-user subcollections stay strictly disabled (devices live at top-level
+      // `devices/{uid__installationId}`, watchHistory/favorites live in local storage).
+      match /devices/{deviceId} {
+        allow read, write: if false;
+      }
+      match /watchHistory/{itemId} {
+        allow read, write: if false;
+      }
+      match /favorites/{itemId} {
+        allow read, write: if false;
+      }
     }
 
     // ------------------------------------------------------------------ subscriptionKeys
 
     match /subscriptionKeys/{keyId} {
-      // Staff read the ledger. A subscriber may read a key only when it is still unbound
-      // (so it can be activated) or already theirs — and only by knowing the plaintext.
+      // Staff read the ledger. A non-suspended subscriber may read a key only when it is
+      // still unbound (so it can be activated) or already theirs — and only by knowing
+      // the plaintext hash.
       allow get: if isStaff()
-        || (signedIn() && (resource.data.status == 'UNUSED' || resource.data.uid == request.auth.uid));
+        || (
+          signedIn()
+          && userNotSuspended()
+          && (
+            resource.data.status == 'UNUSED'
+            || ('uid' in resource.data && resource.data.uid == request.auth.uid)
+          )
+        );
       allow list: if isStaff();
 
-      // Minting is staff-only, hashes-only, and always starts UNUSED.
-      //
-      // createdAt is the client's clock and request.time is the server's, so the two are
-      // only ever approximately ordered: a warm write stream can commit a mutation before
-      // the server clock reaches the instant the device stamped it. A strict comparison
-      // therefore refuses honest mints at random, so a bounded skew window is allowed.
-      // Five minutes matches the window the activation branch already grants.
-      //
-      // durationMs is the authoritative term and durationDays its whole-day ceiling. Keeping
-      // durationDays bounded and mutually consistent with durationMs means the legacy readers
-      // that only understand days still see a true upper bound, and a mint cannot claim a
-      // 30-day label around a 5-minute term.
-      //
-      // The one-minute floor is the same constant the generator enforces
-      // (admin-z-app SubscriptionKey.MIN_DURATION_MS), so a duration the admin UI accepts is
-      // always a duration the database will store. It is one minute rather than five because
-      // a short term is how a key gets tested, and a floor above the smallest unit the UI
-      // enters only produces a write that the rules then refuse.
+      // Minting is staff-only, hashes-only, always starts UNUSED, and pins createdBy.
       allow create: if isKeyStaff()
-        && isHash(keyId)
-        && request.resource.data.keyHash == keyId
-        && request.resource.data.status == 'UNUSED'
-        && request.resource.data.durationDays >= 1
-        && request.resource.data.durationDays <= 3650
-        && request.resource.data.durationMs >= 60000
-        && request.resource.data.durationMs <= request.resource.data.durationDays * 86400000
-        && request.resource.data.durationMs > (request.resource.data.durationDays - 1) * 86400000
-        && request.resource.data.createdAt <= request.time.toMillis() + 300000
-        && !('uid' in request.resource.data)
-        && !('activatedAt' in request.resource.data)
-        && request.resource.data.keys().hasAll([
-          'keyHash', 'status', 'durationDays', 'durationMs', 'createdAt', 'createdBy'
-        ]);
+        && isValidSubscriptionKeyCreate(request.resource.data, keyId);
 
       // Two very different writes share this path and must not be confused:
       allow update: if (
         // ... a staff correction: revoke, expire, extend, rebind.
         isKeyStaff()
+        && request.resource.data.keys().hasOnly([
+          'keyHash', 'status', 'durationDays', 'durationMs', 'createdAt', 'createdBy',
+          'batchId', 'batchLabel', 'uid', 'installationId', 'activatedAt', 'expiresAt',
+          'lastValidatedAt'
+        ])
         && request.resource.data.keyHash == resource.data.keyHash
         && request.resource.data.durationDays == resource.data.durationDays
         && keyDurationMs(request.resource.data) == keyDurationMs(resource.data)
         && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          !('createdBy' in resource.data)
+            ? (!('createdBy' in request.resource.data) || matchesAuthActor(request.resource.data.createdBy))
+            : ('createdBy' in request.resource.data && request.resource.data.createdBy == resource.data.createdBy)
+        )
         && request.resource.data.status in ['UNUSED', 'ACTIVE', 'EXPIRED', 'REVOKED']
+        && isValidOptionalStringMax(request.resource.data, 'batchId', 128)
+        && isValidOptionalStringMax(request.resource.data, 'batchLabel', 128)
+        && isValidOptionalStringMax(request.resource.data, 'uid', 128)
+        && isValidOptionalStringMax(request.resource.data, 'installationId', 128)
+        && isValidOptionalEpochMs(request.resource.data, 'activatedAt')
+        && isValidOptionalEpochMs(request.resource.data, 'expiresAt')
+        && isValidOptionalEpochMs(request.resource.data, 'lastValidatedAt')
+        // Admin may adjust expiresAt freely (including null lifetime); non-admin managers
+        // are capped at createdAt + 10 years when modifying expiresAt.
+        && (
+          isAdmin()
+          || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['expiresAt'])
+          || (
+            resource.data.createdAt is int
+            && request.resource.data.expiresAt is int
+            && request.resource.data.expiresAt >= 0
+            && request.resource.data.expiresAt <= resource.data.createdAt + 3650 * 86400000
+          )
+        )
       ) || (
-        // ... or the subscriber's activation, and the ONLY transition it may make.
+        // ... or the non-suspended subscriber's activation, and the ONLY transition it may make.
         signedIn()
+        && userNotSuspended()
         && resource.data.status == 'UNUSED'
         && request.resource.data.status == 'ACTIVE'
         && request.resource.data.uid == request.auth.uid
@@ -404,15 +967,19 @@ service cloud.firestore {
         && keyDurationMs(request.resource.data) == keyDurationMs(resource.data)
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.createdBy == resource.data.createdBy
-        // Duration arithmetic is checked in the database's own units. activatedAt comes
-        // from the phone, so it is pinned to a five-minute window around this write's
-        // server timestamp rather than to the timestamp itself — a strict upper bound
-        // would refuse an activation the moment the device clock ran ahead.
-        && request.resource.data.activatedAt <= request.time.toMillis() + 300000
-        && request.resource.data.activatedAt >= request.time.toMillis() - 300000
+        // Duration arithmetic is checked in the database's own units with +-5m clock tolerance.
+        && isRecentEpochMs(request.resource.data.activatedAt)
+        && request.resource.data.expiresAt is int
         && request.resource.data.expiresAt
              == request.resource.data.activatedAt + keyDurationMs(resource.data)
+        && request.resource.data.installationId is string
         && request.resource.data.installationId.size() >= 8
+        && request.resource.data.installationId.size() <= 128
+        && (
+          !('lastValidatedAt' in request.resource.data)
+          || request.resource.data.lastValidatedAt == null
+          || isRecentEpochMs(request.resource.data.lastValidatedAt)
+        )
         // Everything else the minting side wrote has to survive the merge.
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'uid', 'installationId', 'activatedAt', 'expiresAt', 'lastValidatedAt'
@@ -424,7 +991,19 @@ service cloud.firestore {
       // Per-key lifecycle trail, written by staff only.
       match /lifecycle/{eventId} {
         allow read: if isStaff();
-        allow create: if isKeyStaff();
+        allow create: if isKeyStaff()
+          && request.resource.data.keys().hasOnly([
+            'actor', 'action', 'status', 'uid', 'note', 'timestamp'
+          ])
+          && request.resource.data.keys().hasAll(['actor', 'action', 'timestamp'])
+          && matchesAuthActor(request.resource.data.actor)
+          && request.resource.data.action is string
+          && request.resource.data.action.size() >= 1
+          && request.resource.data.action.size() <= 64
+          && isValidOptionalStringMax(request.resource.data, 'status', 32)
+          && isValidOptionalStringMax(request.resource.data, 'uid', 128)
+          && isValidOptionalStringMax(request.resource.data, 'note', 500)
+          && isRecentEpochMs(request.resource.data.timestamp);
         allow update, delete: if false;
       }
     }
@@ -432,39 +1011,51 @@ service cloud.firestore {
     // ------------------------------------------------------------------ vipKeys
 
     match /vipKeys/{keyId} {
-      // Signed-in devices may fetch a single VIP key by hash during activation/validation;
-      // collection listing stays restricted to staff so the keyspace cannot be enumerated.
-      allow get: if signedIn();
+      // Mirrors subscriptionKeys (plus userNotSuspended): prevents cross-user metadata
+      // leakage and existence probing over the VIP keyspace.
+      allow get: if isStaff()
+        || (
+          signedIn()
+          && userNotSuspended()
+          && (
+            resource.data.status == 'UNUSED'
+            || ('uid' in resource.data && resource.data.uid == request.auth.uid)
+          )
+        );
       allow list: if isStaff();
 
       // Only admins may mint or delete VIP keys; every minted key starts UNUSED and hashed.
       allow create: if isAdmin()
         && isValidVipKey(request.resource.data, keyId)
+        && matchesAuthActor(request.resource.data.createdBy)
         && request.resource.data.status == 'UNUSED'
         && request.resource.data.createdAt <= request.time.toMillis() + 300000
         && (!('uid' in request.resource.data) || request.resource.data.uid == null)
         && (!('installationId' in request.resource.data) || request.resource.data.installationId == null)
         && (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null)
-        && (!('expiresAt' in request.resource.data) || request.resource.data.expiresAt == null);
+        && (!('expiresAt' in request.resource.data) || request.resource.data.expiresAt == null)
+        && (!('lastValidatedAt' in request.resource.data) || request.resource.data.lastValidatedAt == null);
 
       allow delete: if isAdmin();
 
       // Three disjoint write paths:
-      allow update: if (
+      allow update: if isValidVipKey(request.resource.data, keyId) && ((
         // ... an admin management change (revoke, expire, extend, rebind, label).
         isAdmin()
-        && isValidVipKey(request.resource.data, keyId)
         && request.resource.data.keyHash == resource.data.keyHash
         && request.resource.data.durationDays == resource.data.durationDays
         && keyDurationMs(request.resource.data) == keyDurationMs(resource.data)
         && request.resource.data.createdAt == resource.data.createdAt
-        && (!('createdBy' in resource.data) || request.resource.data.createdBy == resource.data.createdBy)
+        && (
+          !('createdBy' in resource.data)
+            ? (!('createdBy' in request.resource.data) || matchesAuthActor(request.resource.data.createdBy))
+            : ('createdBy' in request.resource.data && request.resource.data.createdBy == resource.data.createdBy)
+        )
       ) || (
         // ... or a signed-in non-suspended user activating an UNUSED VIP key onto their
         // own (uid, installationId).
         signedIn()
         && userNotSuspended()
-        && isValidVipKey(request.resource.data, keyId)
         && resource.data.status == 'UNUSED'
         && request.resource.data.status == 'ACTIVE'
         && request.resource.data.uid == request.auth.uid
@@ -480,20 +1071,14 @@ service cloud.firestore {
         && request.resource.data.installationId is string
         && request.resource.data.installationId.size() >= 8
         && request.resource.data.installationId.size() <= 128
-        && request.resource.data.activatedAt is int
-        && request.resource.data.activatedAt <= request.time.toMillis() + 300000
-        && request.resource.data.activatedAt >= request.time.toMillis() - 300000
+        && isRecentEpochMs(request.resource.data.activatedAt)
         && request.resource.data.expiresAt is int
         && request.resource.data.expiresAt
              == request.resource.data.activatedAt + keyDurationMs(resource.data)
         && (
           !('lastValidatedAt' in request.resource.data)
           || request.resource.data.lastValidatedAt == null
-          || (
-            request.resource.data.lastValidatedAt is int
-            && request.resource.data.lastValidatedAt <= request.time.toMillis() + 300000
-            && request.resource.data.lastValidatedAt >= request.time.toMillis() - 300000
-          )
+          || isRecentEpochMs(request.resource.data.lastValidatedAt)
         )
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'uid', 'installationId', 'activatedAt', 'expiresAt', 'lastValidatedAt'
@@ -502,7 +1087,6 @@ service cloud.firestore {
         // ... or an idempotent validation heartbeat by the owning (uid, installationId).
         signedIn()
         && userNotSuspended()
-        && isValidVipKey(request.resource.data, keyId)
         && resource.data.status == 'ACTIVE'
         && request.resource.data.status == 'ACTIVE'
         && 'uid' in resource.data
@@ -512,11 +1096,14 @@ service cloud.firestore {
         && resource.data.installationId is string
         && resource.data.installationId.size() >= 1
         && request.resource.data.installationId == resource.data.installationId
-        && request.resource.data.lastValidatedAt is int
-        && request.resource.data.lastValidatedAt <= request.time.toMillis() + 300000
-        && request.resource.data.lastValidatedAt >= request.time.toMillis() - 300000
+        && (
+          !('expiresAt' in resource.data)
+          || resource.data.expiresAt == null
+          || (resource.data.expiresAt is int && resource.data.expiresAt > request.time.toMillis())
+        )
+        && isRecentEpochMs(request.resource.data.lastValidatedAt)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastValidatedAt'])
-      );
+      ));
     }
 
     // ------------------------------------------------------------------ vipConfig
@@ -544,22 +1131,57 @@ service cloud.firestore {
       // The activation transaction creates the record for the installation it just bound
       // and stamps rotatedAt on the one it replaced.
       allow create: if isOwner(deviceOwner())
+        && userNotSuspended()
+        && isValidDevice(request.resource.data, deviceId)
         && request.resource.data.uid == deviceOwner()
         && request.resource.data.rotatedAt == null
-        && request.resource.data.keys().hasAll([
-          'uid', 'installationId', 'deviceModel', 'appVersion', 'activatedAt', 'rotatedAt'
-        ]);
+        && isRecentEpochMs(request.resource.data.activatedAt);
 
       allow update: if (
         isOwner(deviceOwner())
+        && userNotSuspended()
+        && isValidDevice(request.resource.data, deviceId)
         && resource.data.uid == deviceOwner()
-        && request.resource.data.uid == resource.data.uid
-        && request.resource.data.installationId == resource.data.installationId
         // Closing out an old installation is the only edit a device may make to history.
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rotatedAt'])
+        && (
+          // Closing out (or monotonically advancing) rotatedAt with a recent timestamp.
+          (
+            (
+              !('rotatedAt' in resource.data)
+              || resource.data.rotatedAt == null
+              || (
+                request.resource.data.rotatedAt is int
+                && request.resource.data.rotatedAt >= resource.data.rotatedAt
+              )
+            )
+            && isRecentEpochMs(request.resource.data.rotatedAt)
+          )
+          // Legitimate returning-device flow (see src/firebase/subscriptions/api.ts:354 and
+          // __tests__/phase1a-api.test.ts:278-293): a device that previously rotated away
+          // clears rotatedAt back to null only inside an activation transaction switching
+          // users/{uid}.installationId from another installation back to this device.
+          // Standalone clearing (to evade abuse alerts in checks.ts) is refused.
+          || (
+            request.resource.data.rotatedAt == null
+            && existsAfter(/databases/$(database)/documents/users/$(deviceOwner()))
+            && getAfter(/databases/$(database)/documents/users/$(deviceOwner())).data.status == 'active'
+            && getAfter(/databases/$(database)/documents/users/$(deviceOwner())).data.installationId == resource.data.installationId
+            && isRecentEpochMs(getAfter(/databases/$(database)/documents/users/$(deviceOwner())).data.activatedAt)
+            && (
+              !exists(/databases/$(database)/documents/users/$(deviceOwner()))
+              || !('installationId' in get(/databases/$(database)/documents/users/$(deviceOwner())).data)
+              || get(/databases/$(database)/documents/users/$(deviceOwner())).data.installationId != resource.data.installationId
+            )
+          )
+        )
       ) || (
         isKeyStaff()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rotatedAt'])
+        && (
+          request.resource.data.rotatedAt == null
+          || (request.resource.data.rotatedAt is int && request.resource.data.rotatedAt >= 0)
+        )
       );
 
       allow delete: if false;
@@ -570,31 +1192,39 @@ service cloud.firestore {
     // Append-and-finalize. A document becomes immutable the moment it is finalized,
     // because updates are only permitted while the stored state is 'open'.
     match /watchSessions/{sessionId} {
-      allow get: if isOwner(sessionId.split('__')[0]) || isStaff();
+      allow get: if isStaff()
+        || (
+          isOwner(sessionId.split('__')[0])
+          && 'uid' in resource.data
+          && resource.data.uid == request.auth.uid
+        );
       allow list: if isStaff()
-        || (signedIn() && request.query.limit <= 50 && sessionId.split('__')[0] == request.auth.uid);
+        || (
+          signedIn()
+          && request.query.limit <= 50
+          && sessionId.split('__')[0] == request.auth.uid
+          && 'uid' in resource.data
+          && resource.data.uid == request.auth.uid
+        );
 
       allow create: if signedIn()
+        && userNotSuspended()
+        && isValidWatchSession(request.resource.data, sessionId)
         && request.resource.data.uid == request.auth.uid
-        && request.resource.data.state == 'open'
-        && request.resource.data.sessionId == sessionId
-        && sessionId.split('__')[0] == request.auth.uid
-        && request.resource.data.watchDurationMs >= 0
-        && request.resource.data.watchDurationMs <= request.resource.data.durationMs
-        && request.resource.data.keys().hasAll([
-          'sessionId', 'uid', 'state', 'startedAt', 'contentId', 'durationMs',
-          'watchDurationMs'
-        ]);
+        && request.resource.data.state == 'open';
 
       allow update: if signedIn()
+        && userNotSuspended()
+        && isValidWatchSession(request.resource.data, sessionId)
         && resource.data.uid == request.auth.uid
         && resource.data.state == 'open'
-        && request.resource.data.uid == resource.data.uid
-        && request.resource.data.sessionId == resource.data.sessionId
-        && request.resource.data.startedAt == resource.data.startedAt
-        && request.resource.data.state in ['open', 'finalized']
-        && request.resource.data.watchDurationMs >= resource.data.watchDurationMs
-        && request.resource.data.watchDurationMs <= request.resource.data.durationMs;
+        // Keeps durationMs, contentId, contentTitle, contentType, uid, startedAt, sessionId,
+        // providerId, tmdbId, season, and episode immutable on update.
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'state', 'endedAt', 'positionMs', 'watchDurationMs', 'completionPercentage',
+          'completed', 'updatedAt', 'appVersion', 'installationId'
+        ])
+        && request.resource.data.watchDurationMs >= resource.data.watchDurationMs;
 
       allow delete: if false;
     }
@@ -614,19 +1244,17 @@ service cloud.firestore {
         || (signedIn() && request.query.limit <= 31 && statOwner() == request.auth.uid);
 
       allow create: if isOwner(statOwner())
-        && request.resource.data.uid == statOwner()
-        && request.resource.data.watchMs >= 0
-        && request.resource.data.watchMs <= 86400000
-        && request.resource.data.sessions >= 0
-        && request.resource.data.sessions <= 200;
+        && userNotSuspended()
+        && isValidUserDailyStat(request.resource.data, statId);
 
       allow update: if isOwner(statOwner())
+        && userNotSuspended()
+        && isValidUserDailyStat(request.resource.data, statId)
         && resource.data.uid == statOwner()
         && request.resource.data.uid == resource.data.uid
+        && request.resource.data.dateEpochDay == resource.data.dateEpochDay
         && request.resource.data.watchMs >= resource.data.watchMs
-        && request.resource.data.watchMs <= 86400000
-        && request.resource.data.sessions >= resource.data.sessions
-        && request.resource.data.sessions <= 200;
+        && request.resource.data.sessions >= resource.data.sessions;
 
       allow delete: if false;
     }
@@ -652,24 +1280,44 @@ service cloud.firestore {
     // enforced twice outside the rules: by the publishing job that writes this document and
     // by parseReleasePolicy on the device, which refuses such a policy outright.
     match /releasePolicy/{docId} {
-      allow read: if docId == 'latest';
+      allow get: if docId == 'latest';
+      allow list: if false;
 
       // Shape is checked, not trusted: a document that would make a device download an
       // unidentifiable APK is refused at the write, so the bad state never reaches a phone.
       allow create, update: if isAdmin()
         && docId == 'latest'
+        && request.resource.data.keys().hasOnly([
+          'minimumSupportedVersion', 'latestVersion', 'apkUrl', 'apkSha256',
+          'signingCertSha256', 'releaseNotes', 'apkSizeBytes',
+          'publishedAt', 'latestVersionCode', 'minimumSupportedVersionCode'
+        ])
+        && request.resource.data.keys().hasAll([
+          'minimumSupportedVersion', 'latestVersion', 'apkUrl', 'apkSha256',
+          'signingCertSha256', 'releaseNotes', 'apkSizeBytes'
+        ])
+        && request.resource.data.minimumSupportedVersion is string
+        && request.resource.data.minimumSupportedVersion.size() <= 32
         && request.resource.data.minimumSupportedVersion.matches('^[0-9]+[.][0-9]+[.][0-9]+$')
+        && request.resource.data.latestVersion is string
+        && request.resource.data.latestVersion.size() <= 32
         && request.resource.data.latestVersion.matches('^[0-9]+[.][0-9]+[.][0-9]+$')
+        && request.resource.data.apkUrl is string
+        && request.resource.data.apkUrl.size() <= 2048
         && request.resource.data.apkUrl.matches('^https://.+$')
         && isHash(request.resource.data.apkSha256)
         && isHash(request.resource.data.signingCertSha256)
         && request.resource.data.releaseNotes is string
+        && request.resource.data.releaseNotes.size() <= 8000
         && request.resource.data.apkSizeBytes is int
         && request.resource.data.apkSizeBytes > 0
-        && request.resource.data.keys().hasAll([
-          'minimumSupportedVersion', 'latestVersion', 'apkUrl', 'apkSha256',
-          'signingCertSha256', 'releaseNotes', 'apkSizeBytes'
-        ]);
+        && isValidOptionalStringMax(request.resource.data, 'publishedAt', 64)
+        && (!('latestVersionCode' in request.resource.data) || request.resource.data.latestVersionCode == null || (
+          request.resource.data.latestVersionCode is int && request.resource.data.latestVersionCode > 0
+        ))
+        && (!('minimumSupportedVersionCode' in request.resource.data) || request.resource.data.minimumSupportedVersionCode == null || (
+          request.resource.data.minimumSupportedVersionCode is int && request.resource.data.minimumSupportedVersionCode > 0
+        ));
 
       // Withdrawing a release is a legitimate admin action, and the client reads an absent
       // document as 'missing' — which never blocks a device and never claims currency.
@@ -679,15 +1327,16 @@ service cloud.firestore {
     // ------------------------------------------------------------------ config + audit
 
     match /config/{docId} {
-      allow read: if signedIn();
-      allow write: if isAdmin()
+      // Allowlist only: `config/app` is readable by signed-in clients, and
+      // `config/notificationState` is staff-readable only. All other documents (including
+      // `config/ai` and internal secrets) are strictly denied to all clients.
+      allow get: if (docId == 'app' && signedIn())
+        || (docId == 'notificationState' && isStaff());
+      allow list: if false;
+      allow create, update: if isAdmin()
         && docId == 'app'
-        && request.resource.data.offlineGraceMinutes >= 0
-        && request.resource.data.offlineGraceMinutes <= 10080
-        && request.resource.data.keyDurationDays >= 1
-        && request.resource.data.keyDurationDays <= 3650
-        && request.resource.data.maxInstallationRotations >= 0
-        && request.resource.data.maxInstallationRotations <= 100;
+        && isValidAppConfig(request.resource.data);
+      allow delete: if false;
     }
 
     // Append-only. Every privileged action in the admin app lands here, and nobody gets to
@@ -695,9 +1344,49 @@ service cloud.firestore {
     match /adminAudit/{id} {
       allow read: if isStaff();
       allow create: if isKeyStaff()
+        && request.resource.data.keys().hasOnly([
+          'actor', 'action', 'targetType', 'targetId', 'timestamp', 'reason', 'note', 'detail'
+        ])
+        && request.resource.data.keys().hasAll([
+          'actor', 'action', 'targetType', 'targetId', 'timestamp'
+        ])
+        && matchesAuthActor(request.resource.data.actor)
         && request.resource.data.actor == request.auth.token.email
-        && request.resource.data.keys().hasAll(['actor', 'action', 'targetType', 'targetId', 'timestamp']);
+        && request.resource.data.action is string
+        && request.resource.data.action.size() >= 1
+        && request.resource.data.action.size() <= 64
+        && request.resource.data.targetType is string
+        && request.resource.data.targetType.size() >= 1
+        && request.resource.data.targetType.size() <= 64
+        && request.resource.data.targetId is string
+        && request.resource.data.targetId.size() >= 1
+        && request.resource.data.targetId.size() <= 256
+        && isRecentEpochMs(request.resource.data.timestamp)
+        && isValidOptionalStringMax(request.resource.data, 'reason', 500)
+        && isValidOptionalStringMax(request.resource.data, 'note', 500)
+        && isValidOptionalStringMax(request.resource.data, 'detail', 500);
       allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------ non-client / internal collections
+
+    // Roles live exclusively in Firebase Auth custom claims; no client-accessible `admins` table.
+    match /admins/{docId} {
+      allow read, write: if false;
+    }
+
+    // Holds server-only secrets such as `notificationState/aiConfig` (accessed via Worker OAuth).
+    match /notificationState/{docId} {
+      allow read, write: if false;
+    }
+
+    // Watch parties and raw client telemetry collections are not client-accessible in Firestore.
+    match /watchParties/{docId} {
+      allow read, write: if false;
+    }
+
+    match /telemetry/{docId} {
+      allow read, write: if false;
     }
 
     // ------------------------------------------------------------------ default deny

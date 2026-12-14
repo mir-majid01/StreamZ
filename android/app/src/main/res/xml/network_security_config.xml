@@ -32,4 +32,12 @@
     <domain includeSubdomains="true">github.com</domain>
     <domain includeSubdomains="true">githubusercontent.com</domain>
   </domain-config>
+
+  <!-- Backend notification/AI worker, NVIDIA NIM AI provider, and public research APIs. -->
+  <domain-config cleartextTrafficPermitted="false">
+    <domain includeSubdomains="true">workers.dev</domain>
+    <domain includeSubdomains="true">nvidia.com</domain>
+    <domain includeSubdomains="true">tvmaze.com</domain>
+    <domain includeSubdomains="true">wikipedia.org</domain>
+  </domain-config>
 </network-security-config>

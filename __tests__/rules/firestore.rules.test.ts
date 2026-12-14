@@ -17,6 +17,9 @@ import {
   getDoc,
   getDocs,
   collection,
+  limit,
+  orderBy,
+  query,
   runTransaction,
   setDoc,
   updateDoc,
@@ -26,6 +29,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 const PROJECT_ID = 'streamz-rules-test';
+jest.setTimeout(60_000);
 const ALICE = 'uid-alice';
 const BOB = 'uid-bob';
 const ALICE_EMAIL = 'alice@example.com';
@@ -152,7 +156,25 @@ describe('minting keys', () => {
 
   it('lets a manager mint an unused key whose id is its own hash', async () => {
     await assertSucceeds(
-      setDoc(doc(staff('manager'), 'subscriptionKeys', HASH_B), keyDoc({ keyHash: HASH_B })),
+      setDoc(
+        doc(staff('manager'), 'subscriptionKeys', HASH_B),
+        keyDoc({ keyHash: HASH_B, createdBy: 'manager@example.com' }),
+      ),
+    );
+  });
+
+  it('refuses a key minted with a spoofed createdBy or extra fields', async () => {
+    await assertFails(
+      setDoc(
+        doc(staff('manager'), 'subscriptionKeys', HASH_B),
+        keyDoc({ keyHash: HASH_B, createdBy: 'owner@example.com' }),
+      ),
+    );
+    await assertFails(
+      setDoc(
+        doc(staff('admin'), 'subscriptionKeys', HASH_B),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', extra: true }),
+      ),
     );
   });
 
@@ -164,7 +186,7 @@ describe('minting keys', () => {
     await assertSucceeds(
       setDoc(
         doc(staff('admin'), 'subscriptionKeys', HASH_B),
-        keyDoc({ keyHash: HASH_B, createdAt: Date.now() + 60_000 }),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', createdAt: Date.now() + 60_000 }),
       ),
     );
   });
@@ -175,25 +197,36 @@ describe('minting keys', () => {
     await assertFails(
       setDoc(
         doc(staff('admin'), 'subscriptionKeys', HASH_B),
-        keyDoc({ keyHash: HASH_B, createdAt: Date.now() + 3_600_000 }),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', createdAt: Date.now() + 3_600_000 }),
       ),
     );
   });
 
   it('refuses a document id that is not the stored hash', async () => {
     // The whole addressing scheme rests on this, so it is enforced rather than assumed.
-    await assertFails(setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_B), keyDoc()));
     await assertFails(
-      setDoc(doc(staff('admin'), 'subscriptionKeys', 'key_not_a_hash'), keyDoc({ keyHash: 'key_not_a_hash' })),
+      setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_B), keyDoc({ createdBy: 'admin@example.com' })),
+    );
+    await assertFails(
+      setDoc(
+        doc(staff('admin'), 'subscriptionKeys', 'key_not_a_hash'),
+        keyDoc({ keyHash: 'key_not_a_hash', createdBy: 'admin@example.com' }),
+      ),
     );
   });
 
   it('refuses a key minted already bound or already active', async () => {
     await assertFails(
-      setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_B), keyDoc({ keyHash: HASH_B, status: 'ACTIVE', uid: ALICE })),
+      setDoc(
+        doc(staff('admin'), 'subscriptionKeys', HASH_B),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', status: 'ACTIVE', uid: ALICE }),
+      ),
     );
     await assertFails(
-      setDoc(doc(staff('admin'), 'subscriptionKeys', HASH_B), keyDoc({ keyHash: HASH_B, durationDays: 0 })),
+      setDoc(
+        doc(staff('admin'), 'subscriptionKeys', HASH_B),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', durationDays: 0 }),
+      ),
     );
   });
 
@@ -203,7 +236,7 @@ describe('minting keys', () => {
     await assertSucceeds(
       setDoc(
         doc(staff('admin'), 'subscriptionKeys', HASH_B),
-        keyDoc({ keyHash: HASH_B, durationDays: 1, durationMs: 90 * 60 * 1000 }),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', durationDays: 1, durationMs: 90 * 60 * 1000 }),
       ),
     );
   });
@@ -213,14 +246,14 @@ describe('minting keys', () => {
     await assertFails(
       setDoc(
         doc(staff('admin'), 'subscriptionKeys', HASH_B),
-        keyDoc({ keyHash: HASH_B, durationDays: 30, durationMs: 90 * 60 * 1000 }),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', durationDays: 30, durationMs: 90 * 60 * 1000 }),
       ),
     );
     // Under the one-minute floor the generator enforces.
     await assertFails(
       setDoc(
         doc(staff('admin'), 'subscriptionKeys', HASH_B),
-        keyDoc({ keyHash: HASH_B, durationDays: 1, durationMs: 30 * 1000 }),
+        keyDoc({ keyHash: HASH_B, createdBy: 'admin@example.com', durationDays: 1, durationMs: 30 * 1000 }),
       ),
     );
   });
@@ -236,7 +269,7 @@ describe('minting keys', () => {
       await assertSucceeds(
         setDoc(
           doc(staff('admin'), 'subscriptionKeys', hash),
-          keyDoc({ keyHash: hash, durationDays: 1, durationMs }),
+          keyDoc({ keyHash: hash, createdBy: 'admin@example.com', durationDays: 1, durationMs }),
         ),
       );
     }
@@ -249,7 +282,7 @@ describe('minting keys', () => {
         status: 'UNUSED',
         durationDays: 30,
         createdAt: Date.now() - DAY,
-        createdBy: 'owner@example.com',
+        createdBy: 'admin@example.com',
       }),
     );
   });
@@ -1064,13 +1097,54 @@ describe('VIP 18+ keys, user binding and catalog config', () => {
           vipKeyDoc({ extraField: 'malicious' }),
         ),
       );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ createdBy: 'spoofed@example.com' }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipKeys', VIP_HASH),
+          vipKeyDoc({ lastValidatedAt: Date.now() }),
+        ),
+      );
     });
 
-    it('lets signed-in users get by hash while restricting list to staff', async () => {
+    it('restricts vipKeys get to staff or non-suspended owner/UNUSED (no oracle) and list to staff', async () => {
       await seed('vipKeys', VIP_HASH, vipKeyDoc());
+      // Non-suspended users may read an UNUSED key to activate it, while anon cannot.
       await assertSucceeds(getDoc(doc(alice(), 'vipKeys', VIP_HASH)));
-      await assertSucceeds(getDoc(doc(bob(), 'vipKeys', 'f'.repeat(64))));
       await assertFails(getDoc(doc(anon(), 'vipKeys', VIP_HASH)));
+
+      // Never-minted key is refused for subscribers (same as hidden key; no existence oracle).
+      await assertFails(getDoc(doc(bob(), 'vipKeys', 'f'.repeat(64))));
+      await assertSucceeds(getDoc(doc(staff('support'), 'vipKeys', 'f'.repeat(64))));
+
+      // Bound key is hidden from non-owners and visible to its owner and staff.
+      await seed(
+        'vipKeys',
+        VIP_HASH,
+        vipKeyDoc({
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: Date.now() - DAY,
+          expiresAt: Date.now() + 29 * DAY,
+        }),
+      );
+      await assertFails(getDoc(doc(bob(), 'vipKeys', VIP_HASH)));
+      await assertSucceeds(getDoc(doc(alice(), 'vipKeys', VIP_HASH)));
+      await assertSucceeds(getDoc(doc(staff('manager'), 'vipKeys', VIP_HASH)));
+
+      // Suspended or disabled user is refused even on their own key or an UNUSED key.
+      await seed('users', ALICE, activeUser({ status: 'suspended' }));
+      await assertFails(getDoc(doc(alice(), 'vipKeys', VIP_HASH)));
+      await seed('vipKeys', VIP_HASH_2, vipKeyDoc({ keyHash: VIP_HASH_2, status: 'UNUSED' }));
+      await assertFails(getDoc(doc(alice(), 'vipKeys', VIP_HASH_2)));
+      await seed('users', ALICE, activeUser({ status: 'disabled' }));
+      await assertFails(getDoc(doc(alice(), 'vipKeys', VIP_HASH)));
+      await assertFails(getDoc(doc(alice(), 'vipKeys', VIP_HASH_2)));
 
       await assertFails(getDocs(collection(alice(), 'vipKeys')));
       await assertFails(getDocs(collection(anon(), 'vipKeys')));
@@ -1732,6 +1806,12 @@ describe('VIP 18+ keys, user binding and catalog config', () => {
       await assertFails(
         setDoc(
           doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ playlistUrl: 'http://example.com/vip/catalog.m3u8' }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
           catalogDoc({ title: 'x'.repeat(201) }),
         ),
       );
@@ -1744,11 +1824,1075 @@ describe('VIP 18+ keys, user binding and catalog config', () => {
   });
 });
 
+describe('security audit remediations', () => {
+  beforeEach(async () => {
+    await seed('config', 'app', {
+      offlineGraceMinutes: 1440,
+      keyDurationDays: 30,
+      maxInstallationRotations: 2,
+      staleSessionMinutes: 10,
+      minAppVersion: '0.1.0',
+    });
+    await seed('subscriptionKeys', HASH_A, keyDoc());
+  });
+
+  it('HIGH-F1: denies suspended or disabled users self-reactivation and subscriptionKeys activation', async () => {
+    const now = Date.now();
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY),
+      status: 'suspended',
+    });
+    await seed('subscriptionKeys', HASH_B, keyDoc({ keyHash: HASH_B }));
+
+    // Direct status flip denied
+    await assertFails(updateDoc(doc(alice(), 'users', ALICE), { status: 'active' }));
+
+    // Activating an UNUSED subscriptionKey directly denied for suspended user
+    await assertFails(
+      setDoc(
+        doc(alice(), 'subscriptionKeys', HASH_B),
+        {
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now,
+          expiresAt: now + 30 * DAY,
+          lastValidatedAt: now,
+        },
+        { merge: true },
+      ),
+    );
+
+    // Full reactivation transaction denied for suspended user
+    const aliceDb = alice();
+    await assertFails(
+      runTransaction(aliceDb, async (tx: Transaction) => {
+        await tx.get(doc(aliceDb, 'subscriptionKeys', HASH_B));
+        await tx.get(doc(aliceDb, 'users', ALICE));
+        tx.set(
+          doc(aliceDb, 'subscriptionKeys', HASH_B),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+          },
+          { merge: true },
+        );
+        tx.update(doc(aliceDb, 'users', ALICE), {
+          uid: ALICE,
+          status: 'active',
+          subscriptionId: HASH_B,
+          installationId: 'inst-alice1',
+          activatedAt: now,
+          expiresAt: now + 30 * DAY,
+          lastLoginAt: now,
+          lastActiveAt: now,
+          appVersion: '2.0.0',
+          installationRotations: 0,
+        });
+      }),
+    );
+
+    // Disabled user also denied self-reactivation and key activation
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY),
+      status: 'disabled',
+    });
+    await assertFails(updateDoc(doc(alice(), 'users', ALICE), { status: 'active' }));
+    await assertFails(
+      setDoc(
+        doc(alice(), 'subscriptionKeys', HASH_B),
+        {
+          status: 'ACTIVE',
+          uid: ALICE,
+          installationId: 'inst-alice1',
+          activatedAt: now,
+          expiresAt: now + 30 * DAY,
+        },
+        { merge: true },
+      ),
+    );
+  });
+
+  it('HIGH-B6: restricts config/notificationState reads strictly to staff while keeping config/app readable', async () => {
+    await seed('config', 'notificationState', {
+      userExpiryNotified: { [ALICE]: Date.now() },
+      lastRunAt: Date.now(),
+    });
+
+    await assertSucceeds(getDoc(doc(alice(), 'config', 'app')));
+    await assertFails(getDoc(doc(alice(), 'config', 'notificationState')));
+    await assertFails(getDoc(doc(anon(), 'config', 'notificationState')));
+    await assertFails(getDocs(collection(alice(), 'config')));
+    await assertFails(setDoc(doc(alice(), 'config', 'notificationState'), { lastRunAt: Date.now() }));
+    await assertFails(setDoc(doc(staff('manager'), 'config', 'notificationState'), { lastRunAt: Date.now() }));
+
+    await assertSucceeds(getDoc(doc(staff('support'), 'config', 'notificationState')));
+    await assertSucceeds(getDoc(doc(staff('manager'), 'config', 'notificationState')));
+    await assertSucceeds(getDoc(doc(staff('admin'), 'config', 'notificationState')));
+  });
+
+  it('MED-F4: hardens users/{uid} create against role/VIP/extra-field injection and bounds heartbeat fields', async () => {
+    const createWith = async (userOverrides: Record<string, unknown>, keyNow?: number) => {
+      const now = Date.now();
+      const kNow = keyNow ?? now;
+      await seed('subscriptionKeys', HASH_A, keyDoc());
+      const db = alice();
+      return runTransaction(db, async (tx: Transaction) => {
+        await tx.get(doc(db, 'subscriptionKeys', HASH_A));
+        await tx.get(doc(db, 'users', ALICE));
+        tx.set(
+          doc(db, 'subscriptionKeys', HASH_A),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: kNow,
+            expiresAt: kNow + 30 * DAY,
+            lastValidatedAt: kNow,
+          },
+          { merge: true },
+        );
+        tx.set(doc(db, 'users', ALICE), {
+          ...activationFields(ALICE, HASH_A, 'inst-alice1', now),
+          ...userOverrides,
+        });
+      });
+    };
+
+    const badCreates: Array<Record<string, unknown>> = [
+      { role: 'admin' },
+      { isAdmin: true },
+      { vipKeyId: HASH_B },
+      { vipExpiresAt: Date.now() + DAY },
+      { extraField: 'nope' },
+      { installationId: 'short' },
+      { installationId: 'i'.repeat(129) },
+      { installationId: 12345678 },
+      { appVersion: 'v'.repeat(41) },
+      { displayName: 'n'.repeat(121) },
+      { photoURL: 'https://example.com/' + 'a'.repeat(2040) },
+      { photoURL: 'http://example.com/avatar.png' },
+      { activatedAt: Date.now() - 10_000 },
+      { createdAt: 0 },
+    ];
+    for (const over of badCreates) {
+      await assertFails(createWith(over));
+    }
+
+    // Valid creation with bounded displayName and https photoURL succeeds.
+    await createWith({
+      displayName: 'Alice Example',
+      photoURL: 'https://lh3.googleusercontent.com/a/example-photo',
+    });
+
+    // Heartbeat bounds
+    await assertSucceeds(
+      updateDoc(doc(alice(), 'users', ALICE), {
+        displayName: 'Alice Updated',
+        photoURL: 'https://lh3.googleusercontent.com/a/updated',
+        appVersion: '2.4.0',
+        lastActiveAt: Date.now(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), { displayName: 'x'.repeat(121) }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), { photoURL: 'javascript:alert(1)' }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), { appVersion: '1'.repeat(41) }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), { lastActiveAt: 'not-an-int' }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), { lastActiveAt: Date.now() + 3_600_000 }),
+    );
+  });
+
+  it('MED-F5: enforces type/size/immutability on subscriptionKeys, devices, watchSessions, and userDailyStats', async () => {
+    const now = Date.now();
+
+    // subscriptionKeys activation: bad installationId or lastValidatedAt denied; valid allowed
+    for (const bad of [
+      { installationId: 'short' },
+      { installationId: 'i'.repeat(129) },
+      { installationId: 123456789 },
+      { lastValidatedAt: 'bad' },
+      { lastValidatedAt: now + 3_600_000 },
+    ]) {
+      await assertFails(
+        setDoc(
+          doc(alice(), 'subscriptionKeys', HASH_A),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+            lastValidatedAt: now,
+            ...bad,
+          },
+          { merge: true },
+        ),
+      );
+    }
+
+    // devices create validation
+    await assertFails(
+      setDoc(doc(alice(), 'devices', `${ALICE}__inst-alice1`), {
+        uid: ALICE,
+        installationId: 'inst-alice1',
+        deviceModel: 'Pixel 7',
+        appVersion: '0.1.0',
+        activatedAt: now,
+        rotatedAt: null,
+        extra: true,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'devices', `${ALICE}__inst-bad`), {
+        uid: ALICE,
+        installationId: 'inst-alice1',
+        deviceModel: 'Pixel 7',
+        appVersion: '0.1.0',
+        activatedAt: now,
+        rotatedAt: null,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'devices', `${ALICE}__inst-alice1`), {
+        uid: ALICE,
+        installationId: 'inst-alice1',
+        deviceModel: 'm'.repeat(121),
+        appVersion: '0.1.0',
+        activatedAt: now,
+        rotatedAt: null,
+      }),
+    );
+
+    // devices update: standalone clearing or backdating rotatedAt denied
+    await seed('devices', `${ALICE}__inst-alice1`, {
+      uid: ALICE,
+      installationId: 'inst-alice1',
+      deviceModel: 'Pixel 7',
+      appVersion: '0.1.0',
+      activatedAt: now - 5 * DAY,
+      rotatedAt: now - DAY,
+    });
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice2', now - DAY),
+    });
+    await assertFails(
+      updateDoc(doc(alice(), 'devices', `${ALICE}__inst-alice1`), { rotatedAt: null }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'devices', `${ALICE}__inst-alice1`), { rotatedAt: now - 2 * DAY }),
+    );
+
+    // Legitimate returning-device reactivation inside activation transaction succeeds
+    await seed('subscriptionKeys', HASH_B, keyDoc({ keyHash: HASH_B }));
+    const aliceDb = alice();
+    await assertSucceeds(
+      runTransaction(aliceDb, async (tx: Transaction) => {
+        await tx.get(doc(aliceDb, 'subscriptionKeys', HASH_B));
+        await tx.get(doc(aliceDb, 'users', ALICE));
+        await tx.get(doc(aliceDb, 'devices', `${ALICE}__inst-alice1`));
+        tx.set(
+          doc(aliceDb, 'subscriptionKeys', HASH_B),
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-alice1',
+            activatedAt: now,
+            expiresAt: now + 30 * DAY,
+            lastValidatedAt: now,
+          },
+          { merge: true },
+        );
+        tx.update(doc(aliceDb, 'users', ALICE), {
+          uid: ALICE,
+          status: 'active',
+          subscriptionId: HASH_B,
+          installationId: 'inst-alice1',
+          activatedAt: now,
+          expiresAt: now + 30 * DAY,
+          lastLoginAt: now,
+          lastActiveAt: now,
+          appVersion: '2.0.0',
+          installationRotations: 1,
+        });
+        tx.update(doc(aliceDb, 'devices', `${ALICE}__inst-alice1`), { rotatedAt: null });
+      }),
+    );
+
+    // Staff may still clear or set rotatedAt
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'devices', `${ALICE}__inst-alice1`), { rotatedAt: now }),
+    );
+
+    // watchSessions immutability & extra field checks
+    await seed('watchSessions', SESSION, sessionDoc());
+    await assertFails(
+      updateDoc(doc(alice(), 'watchSessions', SESSION), {
+        durationMs: 9_999_999,
+        watchDurationMs: 500_000,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'watchSessions', SESSION), { contentId: 'tmdb:999' }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'watchSessions', SESSION), { contentTitle: 'Other' }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'watchSessions', SESSION), { contentType: 'episode' }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'watchSessions', SESSION), { extra: 1 }),
+    );
+
+    // userDailyStats schema & suffix check
+    await assertFails(
+      setDoc(doc(alice(), 'userDailyStats', `${ALICE}__19800`), {
+        uid: ALICE,
+        dateEpochDay: 19801,
+        watchMs: 1000,
+        sessions: 1,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'userDailyStats', `${ALICE}__19800`), {
+        uid: ALICE,
+        dateEpochDay: 19800,
+        watchMs: 1000,
+        sessions: 1,
+        extra: true,
+      }),
+    );
+  });
+
+  it('MED-F8: prevents managers from editing staff user docs or extending key expiresAt beyond 10 years', async () => {
+    const now = Date.now();
+    await seed('users', BOB, {
+      uid: BOB,
+      email: 'bob@example.com',
+      status: 'active',
+      role: 'admin',
+      createdAt: now - DAY,
+    });
+    await assertFails(updateDoc(doc(staff('manager'), 'users', BOB), { status: 'suspended' }));
+    await assertSucceeds(updateDoc(doc(staff('admin'), 'users', BOB), { status: 'active' }));
+
+    await seed('users', ALICE, activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY));
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'users', ALICE), { expiresAt: now + 3651 * DAY }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'users', ALICE), { expiresAt: now + 30 * DAY }),
+    );
+
+    await seed(
+      'subscriptionKeys',
+      HASH_A,
+      keyDoc({ status: 'ACTIVE', uid: ALICE, createdAt: now - DAY, expiresAt: now + 29 * DAY }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A), {
+        expiresAt: now + 3651 * DAY,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A), { expiresAt: null }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A), {
+        expiresAt: now + 90 * DAY,
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(staff('admin'), 'subscriptionKeys', HASH_A), { expiresAt: null }),
+    );
+  });
+});
+
+describe('StreamZ AI persistent conversations', () => {
+  const CONV_ID = 'conv_001';
+  const MSG_ID = 'msg_001';
+
+  const validConv = (over: Record<string, unknown> = {}) => {
+    const now = Date.now();
+    return {
+      title: 'Sci-Fi Recommendations',
+      createdAt: now,
+      updatedAt: now,
+      model: 'minimaxai/minimax-m3.1-flash',
+      messageCount: 1,
+      lastMessagePreview: 'Try Interstellar or Arrival.',
+      ...over,
+    };
+  };
+
+  const validMsg = (over: Record<string, unknown> = {}) => {
+    const now = Date.now();
+    return {
+      role: 'user',
+      content: 'Recommend smart sci-fi movies.',
+      createdAt: now,
+      updatedAt: now,
+      status: 'complete',
+      model: 'minimaxai/minimax-m3.1-flash',
+      ...over,
+    };
+  };
+
+  const convRef = (db: ReturnType<typeof alice>, uid = ALICE, id = CONV_ID) =>
+    doc(db, 'users', uid, 'aiConversations', id);
+  const msgRef = (db: ReturnType<typeof alice>, uid = ALICE, convId = CONV_ID, id = MSG_ID) =>
+    doc(db, 'users', uid, 'aiConversations', convId, 'messages', id);
+
+  it('denies unauthenticated and cross-user access to conversations and messages', async () => {
+    await seed(`users/${ALICE}/aiConversations`, CONV_ID, validConv());
+    await seed(`users/${ALICE}/aiConversations/${CONV_ID}/messages`, MSG_ID, validMsg());
+
+    for (const db of [anon(), bob()]) {
+      await assertFails(getDoc(convRef(db)));
+      await assertFails(getDocs(collection(db, 'users', ALICE, 'aiConversations')));
+      await assertFails(setDoc(convRef(db, ALICE, 'conv_bad'), validConv()));
+      await assertFails(updateDoc(convRef(db), { title: 'Hijacked' }));
+      await assertFails(deleteDoc(convRef(db)));
+
+      await assertFails(getDoc(msgRef(db)));
+      await assertFails(getDocs(collection(db, 'users', ALICE, 'aiConversations', CONV_ID, 'messages')));
+      await assertFails(setDoc(msgRef(db, ALICE, CONV_ID, 'msg_bad'), validMsg()));
+      await assertFails(updateDoc(msgRef(db), { content: 'Hijacked' }));
+      await assertFails(deleteDoc(msgRef(db)));
+    }
+  });
+
+  it('denies suspended users access to their AI conversations and messages', async () => {
+    await seed('users', ALICE, { status: 'suspended', uid: ALICE, email: ALICE_EMAIL });
+    await seed(`users/${ALICE}/aiConversations`, CONV_ID, validConv());
+    await seed(`users/${ALICE}/aiConversations/${CONV_ID}/messages`, MSG_ID, validMsg());
+
+    await assertFails(getDoc(convRef(alice())));
+    await assertFails(setDoc(convRef(alice(), ALICE, 'conv_new'), validConv()));
+    await assertFails(updateDoc(convRef(alice()), { title: 'Blocked' }));
+    await assertFails(deleteDoc(convRef(alice())));
+
+    await assertFails(getDoc(msgRef(alice())));
+    await assertFails(setDoc(msgRef(alice(), ALICE, CONV_ID, 'msg_new'), validMsg()));
+    await assertFails(deleteDoc(msgRef(alice())));
+  });
+
+  it('allows owner CRUD on conversations and messages with valid schema', async () => {
+    const now = Date.now();
+    await seed('users', ALICE, { status: 'active', uid: ALICE, email: ALICE_EMAIL });
+
+    await assertSucceeds(setDoc(convRef(alice()), validConv({ createdAt: now, updatedAt: now })));
+    await assertSucceeds(getDoc(convRef(alice())));
+    await assertSucceeds(getDocs(collection(alice(), 'users', ALICE, 'aiConversations')));
+    await assertSucceeds(
+      updateDoc(convRef(alice()), {
+        title: 'Updated Title',
+        messageCount: 2,
+        lastMessagePreview: 'Assistant reply preview',
+        updatedAt: now + 1000,
+      }),
+    );
+
+    await assertSucceeds(
+      setDoc(
+        msgRef(alice()),
+        validMsg({
+          role: 'assistant',
+          status: 'streaming',
+          content: '',
+          createdAt: now,
+          updatedAt: now,
+          reasoningSummary: 'Comparing hard sci-fi films...',
+          sources: [{ title: 'TMDB', url: 'https://www.themoviedb.org' }],
+          matches: [{ id: 157336, title: 'Interstellar', media_type: 'movie' }],
+          hasImage: false,
+          imageLabel: null,
+          errorCode: null,
+          requestId: 'req_123',
+          edited: false,
+        }),
+      ),
+    );
+    await assertSucceeds(
+      updateDoc(msgRef(alice()), {
+        content: 'Try Interstellar.',
+        status: 'complete',
+        updatedAt: now + 1500,
+        edited: true,
+      }),
+    );
+    await assertSucceeds(getDoc(msgRef(alice())));
+    await assertSucceeds(getDocs(collection(alice(), 'users', ALICE, 'aiConversations', CONV_ID, 'messages')));
+    await assertSucceeds(deleteDoc(msgRef(alice())));
+    await assertSucceeds(deleteDoc(convRef(alice())));
+  });
+
+  it('refuses invalid conversation and message payloads, roles, sizes, and immutable field edits', async () => {
+    const now = Date.now();
+    const badConvs: Array<Record<string, unknown>> = [
+      { title: '' },
+      { title: 't'.repeat(121) },
+      { model: 'm'.repeat(121) },
+      { lastMessagePreview: 'p'.repeat(301) },
+      { messageCount: -1 },
+      { messageCount: 501 },
+      { messageCount: '2' },
+      { extra: 'nope' },
+      { createdAt: 0 },
+      { updatedAt: now + 3_600_000 },
+    ];
+    for (const over of badConvs) {
+      await assertFails(setDoc(convRef(alice(), ALICE, 'conv_bad'), validConv(over)));
+    }
+
+    await seed(`users/${ALICE}/aiConversations`, CONV_ID, validConv({ createdAt: now, updatedAt: now }));
+    await assertFails(updateDoc(convRef(alice()), { createdAt: now - 5000 }));
+    await assertFails(updateDoc(convRef(alice()), { extra: 'nope' }));
+
+    const badMsgs: Array<Record<string, unknown>> = [
+      { role: 'system' },
+      { status: 'pending' },
+      { content: 'c'.repeat(40001) },
+      { content: 42 },
+      { reasoningSummary: 'r'.repeat(4001) },
+      { sources: Array.from({ length: 21 }, (_, i) => `s${i}`) },
+      { matches: Array.from({ length: 11 }, (_, i) => ({ id: i })) },
+      { hasImage: 'yes' },
+      { imageLabel: 'l'.repeat(201) },
+      { errorCode: 'e'.repeat(65) },
+      { requestId: 'q'.repeat(129) },
+      { edited: 'true' },
+      { extra: 'nope' },
+      { createdAt: 0 },
+    ];
+    for (const over of badMsgs) {
+      await assertFails(setDoc(msgRef(alice(), ALICE, CONV_ID, 'msg_bad'), validMsg(over)));
+    }
+
+    await seed(`users/${ALICE}/aiConversations/${CONV_ID}/messages`, MSG_ID, validMsg({ createdAt: now, updatedAt: now }));
+    await assertFails(updateDoc(msgRef(alice()), { role: 'assistant' }));
+    await assertFails(updateDoc(msgRef(alice()), { createdAt: now - 5000 }));
+    await assertFails(updateDoc(msgRef(alice()), { content: 'c'.repeat(40001) }));
+  });
+});
+
 describe('collections outside the schema', () => {
   it('are unreachable from every client', async () => {
     await seed('serviceAccounts', 'sa-1', { note: 'should be unreachable' });
     await assertFails(getDoc(doc(alice(), 'serviceAccounts', 'sa-1')));
     await assertFails(setDoc(doc(alice(), 'serviceAccounts', 'sa-2'), { note: 'nope' }));
     await assertFails(setDoc(doc(anon(), 'users', BOB), { uid: BOB }));
+  });
+});
+
+describe('hardened least-privilege & adversarial checks', () => {
+  it('denies unauthenticated access across all private and internal collections', async () => {
+    await seed('users', ALICE, activationFields(ALICE, HASH_A, 'inst-alice1'));
+    await seed('devices', `${ALICE}__inst-alice1`, {
+      uid: ALICE,
+      installationId: 'inst-alice1',
+      deviceModel: 'Pixel 7',
+      appVersion: '0.1.0',
+      activatedAt: Date.now() - DAY,
+      rotatedAt: null,
+    });
+    await seed('watchSessions', SESSION, sessionDoc());
+    await seed('userDailyStats', `${ALICE}__19800`, {
+      uid: ALICE,
+      dateEpochDay: 19800,
+      watchMs: 1000,
+      sessions: 1,
+    });
+    await seed('config', 'ai', { apiKey: 'nvapi-secret' });
+    await seed('notificationState', 'aiConfig', { apiKey: 'nvapi-secret' });
+    await seed('admins', ALICE, { role: 'admin' });
+    await seed('watchParties', 'party-1', { hostUid: ALICE });
+    await seed('telemetry', 't-1', { event: 'play' });
+
+    await assertFails(getDoc(doc(anon(), 'users', ALICE)));
+    await assertFails(updateDoc(doc(anon(), 'users', ALICE), { lastActiveAt: Date.now() }));
+    await assertFails(deleteDoc(doc(anon(), 'users', ALICE)));
+    await assertFails(getDoc(doc(anon(), 'devices', `${ALICE}__inst-alice1`)));
+    await assertFails(getDocs(collection(anon(), 'devices')));
+    await assertFails(getDoc(doc(anon(), 'watchSessions', SESSION)));
+    await assertFails(getDocs(collection(anon(), 'watchSessions')));
+    await assertFails(getDoc(doc(anon(), 'userDailyStats', `${ALICE}__19800`)));
+    await assertFails(getDocs(collection(anon(), 'userDailyStats')));
+    await assertFails(getDoc(doc(anon(), 'config', 'ai')));
+    await assertFails(getDoc(doc(anon(), 'notificationState', 'aiConfig')));
+    await assertFails(getDoc(doc(anon(), 'admins', ALICE)));
+    await assertFails(getDoc(doc(anon(), 'watchParties', 'party-1')));
+    await assertFails(getDoc(doc(anon(), 'telemetry', 't-1')));
+  });
+
+  it('denies config/ai, notificationState/*, admins/*, watchParties/*, telemetry/*, and unused user subcollections for all clients', async () => {
+    await seed('config', 'ai', { apiKey: 'nvapi-secret-key-12345' });
+    await seed('config', 'secrets', { tmdb: 'secret' });
+    await seed('notificationState', 'aiConfig', { apiKey: 'nvapi-secret-key-12345' });
+    await seed('admins', ALICE, { role: 'admin' });
+    await seed('watchParties', 'party-1', { hostUid: ALICE });
+    await seed('telemetry', 't-1', { event: 'play' });
+    await seed(`users/${ALICE}/devices`, 'inst-alice1', { id: 'inst-alice1' });
+    await seed(`users/${ALICE}/watchHistory`, 'tmdb:603', { id: 603 });
+    await seed(`users/${ALICE}/favorites`, 'tmdb:603', { id: 603 });
+
+    for (const db of [anon(), alice(), bob(), staff('support'), staff('manager'), staff('admin')]) {
+      await assertFails(getDoc(doc(db, 'config', 'ai')));
+      await assertFails(setDoc(doc(db, 'config', 'ai'), { apiKey: 'pwned' }));
+      await assertFails(updateDoc(doc(db, 'config', 'ai'), { apiKey: 'pwned' }));
+      await assertFails(deleteDoc(doc(db, 'config', 'ai')));
+
+      await assertFails(getDoc(doc(db, 'config', 'secrets')));
+      await assertFails(getDocs(collection(db, 'config')));
+
+      await assertFails(getDoc(doc(db, 'notificationState', 'aiConfig')));
+      await assertFails(setDoc(doc(db, 'notificationState', 'aiConfig'), { apiKey: 'pwned' }));
+
+      await assertFails(getDoc(doc(db, 'admins', ALICE)));
+      await assertFails(setDoc(doc(db, 'admins', ALICE), { role: 'admin' }));
+
+      await assertFails(getDoc(doc(db, 'watchParties', 'party-1')));
+      await assertFails(setDoc(doc(db, 'watchParties', 'party-2'), { hostUid: ALICE }));
+
+      await assertFails(getDoc(doc(db, 'telemetry', 't-1')));
+      await assertFails(setDoc(doc(db, 'telemetry', 't-2'), { event: 'spoof' }));
+
+      await assertFails(getDoc(doc(db, 'users', ALICE, 'devices', 'inst-alice1')));
+      await assertFails(setDoc(doc(db, 'users', ALICE, 'devices', 'inst-new'), { id: 'inst-new' }));
+      await assertFails(getDoc(doc(db, 'users', ALICE, 'watchHistory', 'tmdb:603')));
+      await assertFails(setDoc(doc(db, 'users', ALICE, 'watchHistory', 'tmdb:1'), { id: 1 }));
+      await assertFails(getDoc(doc(db, 'users', ALICE, 'favorites', 'tmdb:603')));
+      await assertFails(setDoc(doc(db, 'users', ALICE, 'favorites', 'tmdb:1'), { id: 1 }));
+    }
+  });
+
+  it('denies cross-user and staff access to another user private docs and AI conversations', async () => {
+    const now = Date.now();
+    await seed('users', ALICE, activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY));
+    await seed('users', BOB, activationFields(BOB, HASH_B, 'inst-bob001', now - DAY));
+    await seed(`users/${ALICE}/aiConversations`, 'conv_priv', {
+      title: 'Private Chat',
+      createdAt: now,
+      updatedAt: now,
+      model: 'minimaxai/minimax-m3.1-flash',
+      messageCount: 1,
+      lastMessagePreview: 'Secret',
+    });
+    await seed(`users/${ALICE}/aiConversations/conv_priv/messages`, 'msg_priv', {
+      role: 'user',
+      content: 'Private prompt',
+      createdAt: now,
+      updatedAt: now,
+      status: 'complete',
+    });
+
+    // Cross-user read/write/delete on users/{uid} denied
+    await assertFails(getDoc(doc(bob(), 'users', ALICE)));
+    await assertFails(updateDoc(doc(bob(), 'users', ALICE), { displayName: 'Hijacked' }));
+    await assertFails(deleteDoc(doc(bob(), 'users', ALICE)));
+
+    // Even staff cannot read, write, or delete a user's private AI conversations/messages
+    for (const db of [bob(), staff('support'), staff('manager'), staff('admin')]) {
+      await assertFails(getDoc(doc(db, 'users', ALICE, 'aiConversations', 'conv_priv')));
+      await assertFails(getDocs(collection(db, 'users', ALICE, 'aiConversations')));
+      await assertFails(
+        setDoc(doc(db, 'users', ALICE, 'aiConversations', 'conv_other'), {
+          title: 'Injected',
+          createdAt: now,
+          updatedAt: now,
+          model: 'minimaxai/minimax-m3.1-flash',
+          messageCount: 0,
+          lastMessagePreview: '',
+        }),
+      );
+      await assertFails(deleteDoc(doc(db, 'users', ALICE, 'aiConversations', 'conv_priv')));
+      await assertFails(
+        getDoc(doc(db, 'users', ALICE, 'aiConversations', 'conv_priv', 'messages', 'msg_priv')),
+      );
+      await assertFails(
+        deleteDoc(doc(db, 'users', ALICE, 'aiConversations', 'conv_priv', 'messages', 'msg_priv')),
+      );
+    }
+  });
+
+  it('blocks privilege escalation, banned accounts, and self-extending expiresAt on users/{uid}', async () => {
+    const now = Date.now();
+    await seed('config', 'app', {
+      offlineGraceMinutes: 1440,
+      keyDurationDays: 30,
+      maxInstallationRotations: 2,
+      staleSessionMinutes: 10,
+      minAppVersion: '0.1.0',
+    });
+    await seed('subscriptionKeys', HASH_A, keyDoc({
+      status: 'ACTIVE',
+      uid: ALICE,
+      activatedAt: now - DAY,
+      expiresAt: now + 29 * DAY,
+    }));
+    // Admin shortened Alice's user doc expiresAt below the key's expiresAt
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY),
+      expiresAt: now + DAY,
+    });
+
+    // Privilege escalation fields refused on update
+    for (const payload of [
+      { role: 'admin' },
+      { role: 'manager' },
+      { isAdmin: true },
+      { vipAccess: true },
+      { banned: false },
+      { status: 'suspended' },
+      { subscriptionId: HASH_B },
+      // Self-raising expiresAt up to key.expiresAt without a fresh activation refused
+      { subscriptionId: HASH_A, expiresAt: now + 29 * DAY },
+    ]) {
+      await assertFails(updateDoc(doc(alice(), 'users', ALICE), payload));
+    }
+
+    // Banned user cannot heartbeat, read UNUSED keys, or access AI conversations
+    await seed('users', ALICE, {
+      ...activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY),
+      banned: true,
+    });
+    await seed('subscriptionKeys', HASH_B, keyDoc({ keyHash: HASH_B, status: 'UNUSED' }));
+    await assertFails(updateDoc(doc(alice(), 'users', ALICE), { lastActiveAt: now }));
+    await assertFails(updateDoc(doc(alice(), 'users', ALICE), { banned: false }));
+    await assertFails(getDoc(doc(alice(), 'subscriptionKeys', HASH_B)));
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_banned'), {
+        title: 'Blocked',
+        createdAt: now,
+        updatedAt: now,
+        model: 'minimaxai/minimax-m3.1-flash',
+        messageCount: 0,
+        lastMessagePreview: '',
+      }),
+    );
+
+    // Expired VIP key cannot be bound onto users/{uid} or refreshed
+    const VIP_HASH = 'e'.repeat(64);
+    await seed('users', ALICE, activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY));
+    await seed('vipKeys', VIP_HASH, {
+      keyHash: VIP_HASH,
+      status: 'ACTIVE',
+      durationDays: 30,
+      durationMs: 30 * DAY,
+      createdAt: now - 40 * DAY,
+      createdBy: 'admin@example.com',
+      uid: ALICE,
+      installationId: 'inst-alice1',
+      activatedAt: now - 35 * DAY,
+      expiresAt: now - 1000,
+    });
+    await assertFails(
+      updateDoc(doc(alice(), 'users', ALICE), {
+        vipKeyId: VIP_HASH,
+        vipExpiresAt: now - 1000,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(alice(), 'vipKeys', VIP_HASH), { lastValidatedAt: now }),
+    );
+  });
+
+  it('validates AiConversationStore queries, orphaned message prevention, and malformed source/match rejection', async () => {
+    const now = Date.now();
+    await seed('users', ALICE, activationFields(ALICE, HASH_A, 'inst-alice1', now - DAY));
+
+    // Orphaned message without parent conversation denied
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'missing_conv', 'messages', 'msg_1'), {
+        role: 'user',
+        content: 'Hello',
+        createdAt: now,
+        updatedAt: now,
+        status: 'complete',
+      }),
+    );
+
+    // Valid conversation + ordered list queries matching AiConversationStore.ts succeed
+    await assertSucceeds(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid'), {
+        title: 'Movie Night',
+        createdAt: now,
+        updatedAt: now,
+        model: 'minimaxai/minimax-m3.1-flash',
+        messageCount: 1,
+        lastMessagePreview: 'Recommend a thriller',
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_1'), {
+        role: 'assistant',
+        content: 'Try Se7en.',
+        createdAt: now,
+        updatedAt: now,
+        status: 'complete',
+        sources: [
+          {
+            title: 'Se7en (1995) [TMDB]',
+            url: 'https://www.themoviedb.org/movie/807',
+            provider: 'tmdb',
+            snippet: 'Thriller film',
+            verified: true,
+          },
+        ],
+        matches: [
+          {
+            id: 807,
+            media_type: 'movie',
+            title: 'Se7en',
+            name: 'Se7en',
+            poster_path: '/poster.jpg',
+            release_date: '1995-09-22',
+            first_air_date: '',
+            vote_average: 8.4,
+          },
+        ],
+      }),
+    );
+    await assertSucceeds(
+      getDocs(
+        query(
+          collection(alice(), 'users', ALICE, 'aiConversations'),
+          orderBy('updatedAt', 'desc'),
+          limit(25),
+        ),
+      ),
+    );
+    await assertSucceeds(
+      getDocs(
+        query(
+          collection(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages'),
+          orderBy('createdAt', 'asc'),
+          limit(60),
+        ),
+      ),
+    );
+
+    // Max-capacity message (8 sources + 5 matches simultaneously) succeeds on create and update
+    const fullSources = Array.from({ length: 8 }, (_, i) => ({
+      title: `Source ${i}`,
+      url: `https://www.themoviedb.org/movie/${800 + i}`,
+      provider: 'tmdb',
+      snippet: 'Summary',
+      verified: true,
+    }));
+    const fullMatches = Array.from({ length: 5 }, (_, i) => ({
+      id: 800 + i,
+      media_type: 'movie',
+      title: `Movie ${i}`,
+      name: `Movie ${i}`,
+      poster_path: '/poster.jpg',
+      release_date: '2024-01-01',
+      first_air_date: '',
+      vote_average: 7.5,
+    }));
+    await assertSucceeds(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_full'), {
+        role: 'assistant',
+        content: 'Full response',
+        createdAt: now,
+        updatedAt: now,
+        status: 'complete',
+        sources: fullSources,
+        matches: fullMatches,
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_full'), {
+        content: 'Updated full response',
+        updatedAt: now + 500,
+        sources: fullSources,
+        matches: fullMatches,
+      }),
+    );
+
+    // Exceeding source (8) or match (5) limits rejected
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_9_sources'), {
+        role: 'assistant',
+        content: 'Too many sources',
+        createdAt: now,
+        status: 'complete',
+        sources: Array.from({ length: 9 }, (_, i) => ({
+          title: `S${i}`,
+          url: `https://example.com/${i}`,
+        })),
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_6_matches'), {
+        role: 'assistant',
+        content: 'Too many matches',
+        createdAt: now,
+        status: 'complete',
+        matches: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, media_type: 'movie' })),
+      }),
+    );
+
+    // Malformed source / match items rejected
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_bad_url'), {
+        role: 'assistant',
+        content: 'Bad source',
+        createdAt: now,
+        status: 'complete',
+        sources: [{ title: 'XSS', url: 'javascript:alert(1)' }],
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_bad_prov'), {
+        role: 'assistant',
+        content: 'Bad provider',
+        createdAt: now,
+        status: 'complete',
+        sources: [{ title: 'Other', url: 'https://example.com', provider: 'evil' }],
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'users', ALICE, 'aiConversations', 'conv_valid', 'messages', 'msg_bad_match'), {
+        role: 'assistant',
+        content: 'Bad match',
+        createdAt: now,
+        status: 'complete',
+        matches: [{ id: -1, media_type: 'movie' }],
+      }),
+    );
+  });
+
+  it('enforces schema bounds on config/app, releasePolicy, adminAudit, and subscriptionKeys/lifecycle', async () => {
+    const now = Date.now();
+    await seed('subscriptionKeys', HASH_A, keyDoc());
+
+    // config/app extra fields, invalid optional fields, and delete refused even for admin
+    await assertFails(
+      setDoc(doc(staff('admin'), 'config', 'app'), {
+        offlineGraceMinutes: 60,
+        keyDurationDays: 30,
+        maxInstallationRotations: 2,
+        extra: true,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('admin'), 'config', 'app'), {
+        offlineGraceMinutes: 60,
+        keyDurationDays: 30,
+        maxInstallationRotations: 2,
+        staleSessionMinutes: 99999,
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(staff('admin'), 'config', 'app'), {
+        offlineGraceMinutes: 60,
+        keyDurationDays: 30,
+        maxInstallationRotations: 2,
+        staleSessionMinutes: 10,
+        minAppVersion: '2.4.0',
+      }),
+    );
+    await assertFails(deleteDoc(doc(staff('admin'), 'config', 'app')));
+
+    // subscriptionKeys/lifecycle validated
+    await assertSucceeds(
+      setDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-1'), {
+        actor: 'manager@example.com',
+        action: 'key.minted',
+        status: 'UNUSED',
+        timestamp: now,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-bad-actor'), {
+        actor: 'spoof@example.com',
+        action: 'key.minted',
+        timestamp: now,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('manager'), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-extra'), {
+        actor: 'manager@example.com',
+        action: 'key.minted',
+        timestamp: now,
+        extra: 'x'.repeat(500),
+      }),
+    );
+    await assertFails(
+      setDoc(doc(alice(), 'subscriptionKeys', HASH_A, 'lifecycle', 'ev-user'), {
+        actor: ALICE_EMAIL,
+        action: 'key.minted',
+        timestamp: now,
+      }),
+    );
+
+    // adminAudit schema bounds
+    await assertSucceeds(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-ok'), {
+        actor: 'admin@example.com',
+        action: 'key.revoke',
+        targetType: 'key',
+        targetId: HASH_A,
+        timestamp: now,
+        reason: 'Chargeback',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-extra'), {
+        actor: 'admin@example.com',
+        action: 'key.revoke',
+        targetType: 'key',
+        targetId: HASH_A,
+        timestamp: now,
+        extra: true,
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('admin'), 'adminAudit', 'audit-huge'), {
+        actor: 'admin@example.com',
+        action: 'a'.repeat(65),
+        targetType: 'key',
+        targetId: HASH_A,
+        timestamp: now,
+      }),
+    );
+
+    // releasePolicy extra fields & oversized releaseNotes refused
+    await assertFails(
+      setDoc(doc(staff('admin'), 'releasePolicy', 'latest'), {
+        minimumSupportedVersion: '2.0.0',
+        latestVersion: '2.3.0',
+        apkUrl: 'https://github.com/mir-majid01/StreamZ/releases/download/v2.3.0/app-release.apk',
+        apkSha256: HASH_A,
+        signingCertSha256: HASH_B,
+        releaseNotes: 'Playback fixes',
+        apkSizeBytes: 43_565_205,
+        extra: 'malicious',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(staff('admin'), 'releasePolicy', 'latest'), {
+        minimumSupportedVersion: '2.0.0',
+        latestVersion: '2.3.0',
+        apkUrl: 'https://github.com/mir-majid01/StreamZ/releases/download/v2.3.0/app-release.apk',
+        apkSha256: HASH_A,
+        signingCertSha256: HASH_B,
+        releaseNotes: 'n'.repeat(8001),
+        apkSizeBytes: 43_565_205,
+      }),
+    );
   });
 });

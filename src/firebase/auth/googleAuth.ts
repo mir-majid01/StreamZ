@@ -5,8 +5,11 @@ import {
   signInWithCredential,
   signOut as firebaseSignOut,
 } from '@react-native-firebase/auth';
-import { GOOGLE_WEB_CLIENT_ID } from '@/src/config/env';
+import { GOOGLE_WEB_CLIENT_ID, NOTIFICATIONS_CONFIG } from '@/src/config/env';
 import { describeAuthError } from '@/src/firebase/errors';
+import { clearCachedVipSession } from '@/src/firebase/vip/api';
+import { clearPersonalNvidiaApiKey } from '@/src/services/MovieAiService';
+import { unregisterPushNotifications } from '@/src/services/PushNotificationService';
 
 export type SignInOutcome =
   | { kind: 'success'; uid: string }
@@ -43,7 +46,9 @@ export async function signInWithGoogle(): Promise<SignInOutcome> {
     // Users get friendly copy, developers get the number. Google's numeric status codes
     // (10 = DEVELOPER_ERROR, 2 = timeout, 12500 series) are the only way to tell a
     // mis-registered SHA-1 apart from a cancelled prompt, and they arrive here as numbers.
-    console.warn('[auth] Google sign-in failed', code, (e as { message?: string })?.message);
+    if (__DEV__) {
+      console.warn('[auth] Google sign-in failed', code, (e as { message?: string })?.message);
+    }
     return {
       kind: 'error',
       message: describeAuthError(typeof code === 'string' ? code : 'unknown'),
@@ -52,6 +57,19 @@ export async function signInWithGoogle(): Promise<SignInOutcome> {
 }
 
 export async function signOut(): Promise<void> {
+  const prevUser = getAuth().currentUser;
+  const prevUid = prevUser?.uid ?? null;
+  // Unregister user-scoped FCM topic while the ID token is still valid.
+  if (prevUser) {
+    await unregisterPushNotifications({
+      workerUrl: NOTIFICATIONS_CONFIG.workerUrl,
+      getIdToken: () => prevUser.getIdToken(),
+    }).catch(() => undefined);
+  }
+  await Promise.all([
+    clearCachedVipSession(),
+    clearPersonalNvidiaApiKey(prevUid),
+  ]).catch(() => undefined);
   try {
     await GoogleSignin.signOut();
   } catch {

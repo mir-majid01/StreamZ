@@ -88,7 +88,7 @@ export function renderConsoleHtml(projectId: string): string {
   <div class="wrap">
     <div class="head">
       <h1>StreamZ Notifications</h1>
-      <span class="badge">${projectId} · Cloudflare FCM</span>
+      <span class="badge">${String(projectId).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))} · Cloudflare FCM</span>
     </div>
 
     <div class="card">

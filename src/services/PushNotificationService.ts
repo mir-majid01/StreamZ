@@ -199,3 +199,37 @@ export const registerPushTokenIfPermitted = async ({
   await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
   return { registered: true, reason: 'registered' };
 };
+
+export const unregisterPushNotifications = async (opts: {
+  workerUrl: string;
+  getIdToken: () => Promise<string | null>;
+  fetchFn?: typeof fetch;
+  storageGet?: (key: string) => Promise<string | null>;
+  storageRemove?: (key: string) => Promise<void>;
+}): Promise<void> => {
+  const cleanWorker = opts.workerUrl.trim().replace(/\/+$/, '');
+  const fetchFn = opts.fetchFn ?? fetch;
+  const storageGet = opts.storageGet ?? ((k) => AsyncStorage.getItem(k));
+  const storageRemove = opts.storageRemove ?? ((k) => AsyncStorage.removeItem(k));
+  try {
+    const raw = await storageGet(REGISTRATION_CACHE_KEY);
+    const cached = raw ? (JSON.parse(raw) as Partial<CachedRegistration>) : null;
+    if (cached?.token && cleanWorker) {
+      const idToken = await opts.getIdToken().catch(() => null);
+      if (idToken) {
+        await fetchFn(`${cleanWorker}/devices/unregister`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ token: cached.token }),
+        }).catch(() => undefined);
+      }
+    }
+  } catch {
+    // Best-effort cleanup on sign-out.
+  } finally {
+    await storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined);
+  }
+};

@@ -165,15 +165,30 @@ export async function revokeVipKey(
     { status: 'REVOKED', expiresAt: null },
     fetchFn,
   );
-  if (uid) {
-    await patchFirestoreDoc(
+  if (uid && /^[A-Za-z0-9_.-]+$/.test(uid)) {
+    const userDoc = await getFirestoreDoc(
       env.FIREBASE_PROJECT_ID,
       accessToken,
       `users/${uid}`,
-      { vipKeyId: null, vipExpiresAt: null },
       fetchFn,
     );
+    if (userDoc && userDoc.vipKeyId === cleanId) {
+      await patchFirestoreDoc(
+        env.FIREBASE_PROJECT_ID,
+        accessToken,
+        `users/${uid}`,
+        { vipKeyId: null, vipExpiresAt: null },
+        fetchFn,
+      );
+    }
   }
+  await patchFirestoreDoc(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    `adminAudit/vip-revoke-${cleanId.slice(0, 12)}-${Date.now()}`,
+    { action: 'vip_revoke', keyId: cleanId, uid, createdAt: Date.now() },
+    fetchFn,
+  ).catch(() => undefined);
   return { revoked: true, uid };
 }
 
@@ -203,8 +218,16 @@ export async function updateVipCatalogConfig(
   fetchFn: typeof fetch = fetch,
 ): Promise<VipCatalogConfig> {
   const url = typeof params.playlistUrl === 'string' ? params.playlistUrl.trim() : '';
-  if (url && !/^https:\/\//i.test(url)) {
-    throw new Error('playlistUrl must start with https://');
+  if (url) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error('playlistUrl must be a valid https:// URL');
+    }
+    if (parsed.protocol !== 'https:' || url.length > 2048) {
+      throw new Error('playlistUrl must be an https:// URL <= 2048 characters');
+    }
   }
   const title =
     typeof params.title === 'string' && params.title.trim()

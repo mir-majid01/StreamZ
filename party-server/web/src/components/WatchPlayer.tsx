@@ -1771,10 +1771,12 @@ export const WatchPlayer = ({ content: soloContent }: { content?: PartyContent }
             <p className="text-sm font-medium text-primary">Buffering</p>
           </div>
         ) : null}
-        {mode === 'iframe' && iframeUrl ? (
+        {mode === 'iframe' && iframeUrl && /^https:\/\//i.test(iframeUrl) ? (
           <iframe
             title="Embed player"
             src={iframeUrl}
+            sandbox="allow-scripts allow-same-origin allow-presentation"
+            referrerPolicy="no-referrer"
             allow="autoplay; fullscreen; playsinline"
             className="absolute inset-0 h-full w-full border-0"
           />

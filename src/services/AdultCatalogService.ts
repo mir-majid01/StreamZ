@@ -32,7 +32,7 @@ const VIP_SOURCE: PlaylistSource = {
 const safeHttpsUrl = (raw: unknown): string | null => {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+  return /^https:\/\//i.test(trimmed) ? trimmed : null;
 };
 
 /**
@@ -497,7 +497,19 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
             const fullUrl = d.videoUrl.startsWith('/')
               ? `https://www.redtube.com${d.videoUrl}`
               : d.videoUrl;
-            const mr = await fetch(fullUrl, { signal: controller.signal, headers });
+            let parsedFull: URL;
+            try {
+              parsedFull = new URL(fullUrl);
+            } catch {
+              return;
+            }
+            if (
+              parsedFull.protocol !== 'https:' ||
+              (!parsedFull.hostname.endsWith('redtube.com') && !parsedFull.hostname.endsWith('rdtcdn.com'))
+            ) {
+              return;
+            }
+            const mr = await fetch(parsedFull.toString(), { signal: controller.signal, headers });
             if (!mr.ok) return;
             const list = (await mr.json()) as Array<{ quality?: string; videoUrl?: string }>;
             if (Array.isArray(list)) {
@@ -524,7 +536,7 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
         html.match(/https?:\\?\/\\?\/[^"'\s]+\.mp4[^"'\s]*/gi) ?? [];
       for (const raw of fallbackUrls) {
         const clean = raw.replace(/\\\//g, '/').replace(/&amp;/g, '&');
-        if (/ev-ph\.rdtcdn\.com/i.test(clean)) {
+        if (/^https:\/\/ev-ph\.rdtcdn\.com/i.test(clean)) {
           mp4Qualities.push({ label: '360p', url: clean, height: 360 });
           break;
         }
@@ -554,7 +566,7 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
   if (cleanId.startsWith('rt:')) {
     return resolveRedTubeVideoStreams(cleanId.slice(3));
   }
-  const embedUrl = `https://www.eporner.com/embed/${cleanId}/`;
+  const embedUrl = `https://www.eporner.com/embed/${encodeURIComponent(cleanId)}/`;
   const headers = {
     'User-Agent': EPORNER_UA,
     Referer: embedUrl,

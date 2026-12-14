@@ -28,16 +28,17 @@ export function buildFcmTopicPayload(params: {
   dryRun?: boolean;
 }): Record<string, unknown> {
   const channelId = params.channelId?.trim() || defaultChannelForTopic(params.topic);
-  const stringData: Record<string, string> = {
-    title: params.title,
-    body: params.body,
-    topic: params.topic,
-  };
+  const stringData: Record<string, string> = {};
   if (params.data) {
     for (const [k, v] of Object.entries(params.data)) {
-      if (v !== undefined && v !== null) stringData[k] = String(v);
+      if (v !== undefined && v !== null && k !== 'title' && k !== 'body' && k !== 'topic' && k !== 'tag') {
+        stringData[k] = String(v);
+      }
     }
   }
+  stringData.title = params.title;
+  stringData.body = params.body;
+  stringData.topic = params.topic;
   if (params.tag) {
     stringData.tag = params.tag;
   }
@@ -111,5 +112,29 @@ export async function subscribeTokenToTopic(params: {
   const firstErr = body.results?.[0]?.error;
   if (firstErr) {
     throw new Error(`IID topic subscription refused token: ${firstErr}`);
+  }
+}
+
+export async function unsubscribeTokenFromTopic(params: {
+  accessToken: string;
+  topic: NotificationTopic;
+  token: string;
+  fetchFn?: typeof fetch;
+}): Promise<void> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const res = await fetchFn('https://iid.googleapis.com/iid/v1:batchRemove', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+      access_token_auth: 'true',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      to: `/topics/${params.topic}`,
+      registration_tokens: [params.token],
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`IID topic batchRemove failed (${res.status})`);
   }
 }

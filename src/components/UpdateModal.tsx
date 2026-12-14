@@ -257,9 +257,17 @@ export const UpdateModal = ({
     }
   }, []);
 
-  const retryInstall = useCallback(() => {
-    if (downloadedFile) void runInstall(downloadedFile);
-  }, [downloadedFile, runInstall]);
+  const retryInstall = useCallback(async () => {
+    if (!downloadedFile || !policy) return;
+    setState('verifying');
+    const verdict = await verifyDownloadedApk(downloadedFile.uri, policy);
+    if (!verdict.allowed) {
+      setRefusal(verdict.reason);
+      setState('refused');
+      return;
+    }
+    void runInstall(downloadedFile);
+  }, [downloadedFile, policy, runInstall]);
 
   const canDownload =
     Platform.OS === 'android' &&

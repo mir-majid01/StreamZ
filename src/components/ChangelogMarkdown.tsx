@@ -154,7 +154,10 @@ const InlineText = ({
               size={size}
               className="text-primary"
               onPress={() => {
-                void Linking.openURL(link[2]);
+                const raw = link[2].trim();
+                if (/^https:\/\//i.test(raw)) {
+                  void Linking.openURL(raw);
+                }
               }}
             >
               {link[1]}

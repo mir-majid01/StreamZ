@@ -445,4 +445,47 @@ describe('whose expiry an expiry is', () => {
     expect(r.expiresAt).toBe(0);
     expect(keyOutcomeMessage(keyOutcomeOfActivateResult(r))).toBe('This key has expired.');
   });
+
+  it('fails closed as revoked when subscription key is missing on an unexpired account', async () => {
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH + 5 * DAY,
+    };
+    mockStore[KEY_PATH] = null;
+    expect((await validate()).status).toBe('revoked');
+  });
+
+  it('still reports expired when subscription key is missing on an already expired account', async () => {
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH - 60_000,
+    };
+    mockStore[KEY_PATH] = null;
+    expect((await validate()).status).toBe('expired');
+  });
+
+  it('enforces installationId binding in validate() for both user and key docs', async () => {
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH + 5 * DAY,
+      installationId: 'other-device-id',
+    };
+    mockStore[KEY_PATH] = { ...activeKey, installationId: 'inst-1' };
+    expect((await validate()).status).toBe('installationCeiling');
+
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH + 5 * DAY,
+      installationId: 'inst-1',
+    };
+    mockStore[KEY_PATH] = { ...activeKey, installationId: 'other-device-id' };
+    expect((await validate()).status).toBe('installationCeiling');
+
+    mockStore[KEY_PATH] = { ...activeKey, installationId: 'inst-1' };
+    expect((await validate()).status).toBe('authorized');
+  });
 });

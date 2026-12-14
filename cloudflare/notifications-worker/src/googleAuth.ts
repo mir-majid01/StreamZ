@@ -260,7 +260,8 @@ export async function authorizeAdminRequest(
   request: Request,
   env: Env,
   fetchFn: typeof fetch = fetch,
-): Promise<{ authorized: boolean; actor: string | null }> {
+  options: { requireAdminRole?: boolean } = {},
+): Promise<{ authorized: boolean; actor: string | null; role: string | null }> {
   const headerSecret = request.headers.get('x-admin-secret');
   const bearer = extractBearerToken(request);
 
@@ -268,15 +269,20 @@ export async function authorizeAdminRequest(
     (await timingSafeEqualSecret(headerSecret, env.WORKER_ADMIN_SECRET)) ||
     (await timingSafeEqualSecret(bearer, env.WORKER_ADMIN_SECRET))
   ) {
-    return { authorized: true, actor: 'worker-secret' };
+    return { authorized: true, actor: 'worker-secret', role: 'admin' };
   }
 
   if (bearer) {
     const verified = await verifyFirebaseIdToken(bearer, env.FIREBASE_PROJECT_ID, fetchFn);
-    if (verified && (verified.role === 'admin' || verified.role === 'manager')) {
-      return { authorized: true, actor: verified.email ?? verified.uid };
+    if (verified) {
+      const allowed = options.requireAdminRole
+        ? verified.role === 'admin'
+        : verified.role === 'admin' || verified.role === 'manager';
+      if (allowed) {
+        return { authorized: true, actor: verified.email ?? verified.uid, role: verified.role };
+      }
     }
   }
 
-  return { authorized: false, actor: null };
+  return { authorized: false, actor: null, role: null };
 }

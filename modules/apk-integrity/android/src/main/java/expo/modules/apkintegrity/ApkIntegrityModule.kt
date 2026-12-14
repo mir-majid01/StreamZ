@@ -373,7 +373,9 @@ class ApkIntegrityModule : Module() {
     val info = archiveInfo(file) ?: return null
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       runCatching {
-        info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+        val signingInfo = info.signingInfo ?: return@runCatching null
+        if (signingInfo.hasMultipleSigners()) return@runCatching null
+        signingInfo.apkContentsSigners?.firstOrNull()?.toByteArray()
       }.getOrNull()
     } else {
       @Suppress("DEPRECATION")

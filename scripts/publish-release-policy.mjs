@@ -62,7 +62,7 @@ if (!Number.isInteger(sizeBytes) || sizeBytes <= 0) die('--size must be a positi
  * On Windows the tool is `apksigner.bat`, which `execFile` will not resolve by bare name,
  * so the SDK search below looks for both spellings.
  */
-const quote = (value) => `"${String(value).replace(/"/g, '')}"`;
+const quote = (value) => `"${String(value).replace(/["&|<>^%!]/g, '')}"`;
 
 const fromPosix = (p) =>
   process.platform === 'win32' && /^\/([a-zA-Z])\//.test(p)
@@ -184,8 +184,8 @@ if (!flag('apply')) {
 }
 
 const project = arg('project');
-const token = arg('token');
-if (!project || !token) die('--apply needs --project and --token');
+const token = process.env.FIREBASE_ACCESS_TOKEN?.trim() || arg('token');
+if (!project || !token) die('--apply needs --project and FIREBASE_ACCESS_TOKEN (or --token)');
 
 // Firestore REST, document-shaped: strings as {stringValue}, integers as {integerValue}.
 const value = (v) =>
@@ -197,7 +197,7 @@ const body = JSON.stringify({
   fields: Object.fromEntries(Object.entries(document).map(([k, v]) => [k, value(v)])),
 });
 const endpoint =
-  `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents` +
+  `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(project)}/databases/(default)/documents` +
   `/releasePolicy/latest?updateMask.fieldPaths=` +
   Object.keys(document).join('&updateMask.fieldPaths=');
 
