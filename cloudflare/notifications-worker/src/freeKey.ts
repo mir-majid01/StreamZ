@@ -69,6 +69,7 @@ export interface FreeKeySessionDoc {
   minClaimAt?: number | null;
   claimedAt?: number | null;
   keyHash?: string | null;
+  redirectTarget?: string | null;
 }
 
 export interface FreeKeyOverview {
@@ -630,13 +631,254 @@ export async function shortenWithLinksterrApi(
   }
 }
 
+export function isPrefetchRequest(request: Request): boolean {
+  if (request.method === 'HEAD') return true;
+  const headerNames = ['sec-purpose', 'purpose', 'x-purpose', 'x-moz'];
+  for (const name of headerNames) {
+    const val = (request.headers.get(name) ?? '').toLowerCase();
+    if (val.includes('prefetch') || val.includes('preview') || val.includes('prerender')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveLaunchToken(
+  request: Request,
+  explicitToken?: string | null,
+): Promise<string | null> {
+  if (explicitToken && explicitToken.trim()) return explicitToken.trim();
+  const url = new URL(request.url);
+  const queryToken = url.searchParams.get('s')?.trim();
+  if (queryToken) return queryToken;
+  if (request.method === 'POST') {
+    const ct = (request.headers.get('content-type') ?? '').toLowerCase();
+    try {
+      if (ct.includes('application/x-www-form-urlencoded') || ct.includes('multipart/form-data')) {
+        const raw = await request.text();
+        const params = new URLSearchParams(raw);
+        const token = params.get('s')?.trim();
+        return token || null;
+      }
+      if (ct.includes('application/json')) {
+        const body = (await request.json()) as { s?: unknown };
+        return typeof body?.s === 'string' && body.s.trim() ? body.s.trim() : null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function validateSavedOrConfigRedirect(
+  saved: unknown,
+  fallbackShortenerUrl: string,
+  workerOrigin: string,
+): string {
+  if (typeof saved === 'string' && saved.trim()) {
+    try {
+      return validatePublicHttpsUrl(saved.trim(), { disallowOrigin: workerOrigin });
+    } catch {
+      /* fall through to config fallback */
+    }
+  }
+  if (fallbackShortenerUrl.trim()) {
+    try {
+      return validatePublicHttpsUrl(fallbackShortenerUrl.trim(), { disallowOrigin: workerOrigin });
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+async function isSameBrowserOrIp(
+  request: Request,
+  env: Env,
+  session: Record<string, unknown>,
+  verifiedSid: string,
+  launchExp: number,
+  now: number,
+): Promise<boolean> {
+  const cookies = parseCookies(request);
+  const cookieVerified = await verifyTokenPayload<{ sid?: string; exp?: number }>(
+    env,
+    cookies[COOKIE_SESSION_NAME],
+  );
+  if (
+    cookieVerified?.sid === verifiedSid &&
+    typeof cookieVerified.exp === 'number' &&
+    cookieVerified.exp >= now
+  ) {
+    return true;
+  }
+  if (now <= launchExp) {
+    const clientIp = getClientIp(request);
+    if (clientIp) {
+      const currentIpHash = await hashIdentifier('ip', clientIp);
+      const savedBrowserIpHash = typeof session.browserIpHash === 'string' ? session.browserIpHash : '';
+      const savedStartIpHash = typeof session.ipHash === 'string' ? session.ipHash : '';
+      if (currentIpHash && (currentIpHash === savedBrowserIpHash || (!savedBrowserIpHash && currentIpHash === savedStartIpHash))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function handleFreeKeyGoPage(
+  request: Request,
+  env: Env,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ status: number; html?: string }> {
+  if (isPrefetchRequest(request)) {
+    return { status: 204 };
+  }
+  const launch = await resolveLaunchToken(request);
+  const verified = await verifyTokenPayload<{ sid?: string; uid?: string; exp?: number }>(env, launch);
+  const now = Date.now();
+  if (!launch || !verified?.sid || !verified.uid || typeof verified.exp !== 'number' || verified.exp < now) {
+    return {
+      status: 400,
+      html: renderFreeKeyPage({
+        title: 'Link Expired',
+        heading: 'Launch link expired',
+        message: 'Return to StreamZ and tap Get Free 24h Key again to open a fresh verification link.',
+      }),
+    };
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchFn);
+  const [sessionMeta, config] = await Promise.all([
+    getFirestoreDocWithMeta(env.FIREBASE_PROJECT_ID, accessToken, `freeKeySessions/${verified.sid}`, fetchFn),
+    readFreeKeyConfig(env, fetchFn),
+  ]);
+
+  if (!sessionMeta) {
+    return {
+      status: 404,
+      html: renderFreeKeyPage({
+        title: 'Session Not Found',
+        heading: 'Session not found',
+        message: 'Return to StreamZ and tap Get Free 24h Key to start a new session.',
+      }),
+    };
+  }
+
+  const s = sessionMeta.data;
+  if (typeof s.expiresAt !== 'number' || s.expiresAt < now || s.uid !== verified.uid) {
+    return {
+      status: 400,
+      html: renderFreeKeyPage({
+        title: 'Link Expired',
+        heading: 'Launch link expired',
+        message: 'Return to StreamZ and tap Get Free 24h Key again if you still need a key.',
+      }),
+    };
+  }
+
+  if (s.status === 'CLAIMED') {
+    return {
+      status: 409,
+      html: renderFreeKeyPage({
+        title: 'Already Claimed',
+        heading: 'This key was already claimed',
+        message: 'Check your previous browser tab or return to StreamZ if you already activated it.',
+      }),
+    };
+  }
+
+  if (s.status === 'STARTED') {
+    const sameClient = await isSameBrowserOrIp(request, env, s, verified.sid, verified.exp, now);
+    if (!sameClient) {
+      return {
+        status: 400,
+        html: renderFreeKeyPage({
+          title: 'Session Already Used',
+          heading: 'This launch link was already used',
+          message: 'Return to StreamZ and tap Get Free 24h Key again if you still need a key.',
+        }),
+      };
+    }
+    return {
+      status: 200,
+      html: renderFreeKeyGoInterstitialHtml({
+        launchToken: launch,
+        autoSubmit: false,
+        heading: 'Resume verification',
+        message: 'Tap Continue below to reopen your Link$terr verification page.',
+        buttonLabel: 'Continue to Link$terr',
+      }),
+    };
+  }
+
+  if (s.status !== 'PENDING') {
+    return {
+      status: 400,
+      html: renderFreeKeyPage({
+        title: 'Session Already Used',
+        heading: 'This launch link was already used',
+        message: 'Return to StreamZ and tap Get Free 24h Key again if you still need a key.',
+      }),
+    };
+  }
+
+  if (!config.enabled) {
+    return {
+      status: 503,
+      html: renderFreeKeyPage({
+        title: 'Temporarily Paused',
+        heading: 'Free keys are temporarily paused',
+        message: 'Please check back later or contact support in StreamZ.',
+      }),
+    };
+  }
+
+  const clientIp = getClientIp(request);
+  const browserIpHash = clientIp ? await hashIdentifier('ip', clientIp) : String(s.ipHash ?? '');
+  const cooldown = await loadCooldownState(
+    env.FIREBASE_PROJECT_ID,
+    accessToken,
+    {
+      uid: String(s.uid),
+      installationId: String(s.installationId ?? ''),
+      ipHash: browserIpHash || String(s.ipHash ?? ''),
+    },
+    config.cooldownHours,
+    now,
+    fetchFn,
+  );
+  if (cooldown.blocked) {
+    return {
+      status: 429,
+      html: renderFreeKeyPage({
+        title: 'Cooldown Active',
+        heading: 'Free key cooldown active',
+        message: `You already claimed a free key recently. Come back in ${formatWaitDuration(cooldown.retryAfterMs)}.`,
+      }),
+    };
+  }
+
+  return {
+    status: 200,
+    html: renderFreeKeyGoInterstitialHtml({
+      launchToken: launch,
+      autoSubmit: true,
+      heading: 'Opening Link$terr…',
+      message: 'Starting your 24-hour free key verification. Tap Continue below if it does not open automatically.',
+      buttonLabel: 'Continue to Link$terr',
+    }),
+  };
+}
+
 export async function handleFreeKeyGo(
   request: Request,
   env: Env,
   fetchFn: typeof fetch = fetch,
 ): Promise<{ status: number; location?: string; html?: string; cookies?: string[] }> {
   const url = new URL(request.url);
-  const launch = url.searchParams.get('s');
+  const launch = await resolveLaunchToken(request);
   const verified = await verifyTokenPayload<{ sid?: string; uid?: string; exp?: number }>(env, launch);
   const now = Date.now();
   if (!verified?.sid || !verified.uid || typeof verified.exp !== 'number' || verified.exp < now) {
@@ -668,7 +910,65 @@ export async function handleFreeKeyGo(
   }
 
   const s = sessionMeta.data;
-  if (s.status !== 'PENDING' || typeof s.expiresAt !== 'number' || s.expiresAt < now || s.uid !== verified.uid) {
+  if (typeof s.expiresAt !== 'number' || s.expiresAt < now || s.uid !== verified.uid) {
+    return {
+      status: 400,
+      html: renderFreeKeyPage({
+        title: 'Session Already Used',
+        heading: 'This launch link was already used',
+        message: 'Return to StreamZ and tap Get Free 24h Key again if you still need a key.',
+      }),
+    };
+  }
+
+  if (s.status === 'CLAIMED') {
+    return {
+      status: 409,
+      html: renderFreeKeyPage({
+        title: 'Already Claimed',
+        heading: 'This key was already claimed',
+        message: 'Check your previous browser tab or return to StreamZ if you already activated it.',
+      }),
+    };
+  }
+
+  const isHttps = url.protocol === 'https:';
+  if (s.status === 'STARTED') {
+    const sameClient = await isSameBrowserOrIp(request, env, s, verified.sid, verified.exp, now);
+    if (!sameClient) {
+      return {
+        status: 400,
+        html: renderFreeKeyPage({
+          title: 'Session Already Used',
+          heading: 'This launch link was already used',
+          message: 'Return to StreamZ and tap Get Free 24h Key again if you still need a key.',
+        }),
+      };
+    }
+    const resumeTarget = validateSavedOrConfigRedirect(s.redirectTarget, config.shortenerUrl, url.origin);
+    if (!resumeTarget) {
+      return {
+        status: 503,
+        html: renderFreeKeyPage({
+          title: 'Not Configured',
+          heading: 'Free key shortener is not configured',
+          message: 'The admin has not linked the Link$terr URL yet. Check back shortly.',
+        }),
+      };
+    }
+    const sessCookie = await signTokenPayload(env, {
+      sid: verified.sid,
+      uid: verified.uid,
+      exp: Number(s.expiresAt),
+    });
+    return {
+      status: 302,
+      location: resumeTarget,
+      cookies: [buildCookieHeader(COOKIE_SESSION_NAME, sessCookie, SESSION_TTL_MS / 1000, isHttps)],
+    };
+  }
+
+  if (s.status !== 'PENDING') {
     return {
       status: 400,
       html: renderFreeKeyPage({
@@ -750,11 +1050,36 @@ export async function handleFreeKeyGo(
       startedAt: now,
       minClaimAt: now + config.minWaitSeconds * 1000,
       browserIpHash,
+      redirectTarget,
     },
     { updateTime: sessionMeta.updateTime },
     fetchFn,
   );
   if (!locked) {
+    // Handle simultaneous duplicate navigation race from the same browser/IP cleanly.
+    const latest = await getFirestoreDoc(env.FIREBASE_PROJECT_ID, accessToken, `freeKeySessions/${verified.sid}`, fetchFn);
+    if (
+      latest &&
+      latest.status === 'STARTED' &&
+      typeof latest.expiresAt === 'number' &&
+      latest.expiresAt >= now &&
+      latest.uid === verified.uid &&
+      (await isSameBrowserOrIp(request, env, latest, verified.sid, verified.exp, now))
+    ) {
+      const resumeTarget = validateSavedOrConfigRedirect(latest.redirectTarget, config.shortenerUrl, url.origin);
+      if (resumeTarget) {
+        const sessCookie = await signTokenPayload(env, {
+          sid: verified.sid,
+          uid: verified.uid,
+          exp: Number(latest.expiresAt),
+        });
+        return {
+          status: 302,
+          location: resumeTarget,
+          cookies: [buildCookieHeader(COOKIE_SESSION_NAME, sessCookie, SESSION_TTL_MS / 1000, isHttps)],
+        };
+      }
+    }
     return {
       status: 409,
       html: renderFreeKeyPage({
@@ -770,7 +1095,6 @@ export async function handleFreeKeyGo(
     uid: verified.uid,
     exp: Number(s.expiresAt),
   });
-  const isHttps = url.protocol === 'https:';
   return {
     status: 302,
     location: redirectTarget,
@@ -1459,6 +1783,84 @@ export function renderFreeKeyPage(opts: {
     <p>${escapeHtml(opts.message)}</p>
     ${keyHtml}
   </main>
+</body>
+</html>`;
+}
+
+export function renderFreeKeyGoInterstitialHtml(opts: {
+  launchToken: string;
+  autoSubmit: boolean;
+  heading: string;
+  message: string;
+  buttonLabel: string;
+}): string {
+  const autoScript = opts.autoSubmit
+    ? `<script>
+    (function(){
+      var form = document.getElementById('goForm');
+      var btn = document.getElementById('goBtn');
+      if (!form) return;
+      var key = 'sz_fk_go_' + ${JSON.stringify(opts.launchToken.slice(-16))};
+      var submitted = false;
+      function go() {
+        if (submitted) return;
+        submitted = true;
+        if (btn) { btn.disabled = true; btn.textContent = 'Opening…'; }
+        try { sessionStorage.setItem(key, '1'); } catch (e) {}
+        form.submit();
+      }
+      var alreadyTried = false;
+      try { alreadyTried = sessionStorage.getItem(key) === '1'; } catch (e) {}
+      form.addEventListener('submit', function() {
+        if (btn) { btn.disabled = true; btn.textContent = 'Opening…'; }
+        try { sessionStorage.setItem(key, '1'); } catch (e) {}
+      });
+      window.addEventListener('pageshow', function(e) {
+        if (e && e.persisted && btn) {
+          submitted = false;
+          btn.disabled = false;
+          btn.textContent = ${JSON.stringify(opts.buttonLabel)};
+        }
+      });
+      if (!alreadyTried) {
+        setTimeout(go, 60);
+      }
+    })();
+  </script>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(opts.heading)} · StreamZ</title>
+  <style>
+    :root { color-scheme: dark; --bg: #050505; --card: #111114; --border: #24242b; --text: #f4f4f6; --muted: #9898a6; --accent: #e50914; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: radial-gradient(circle at top, rgba(229,9,20,0.16), transparent 55%), var(--bg); color: var(--text); }
+    .card { width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 26px 22px; display: grid; gap: 14px; text-align: center; }
+    .brand { display: inline-flex; justify-self: center; align-items: center; gap: 8px; font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 99px; background: var(--accent); }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    p { margin: 0; font-size: 14px; line-height: 1.5; color: var(--muted); }
+    .actions { display: grid; gap: 10px; margin-top: 4px; }
+    .btn { display: block; width: 100%; border: 0; border-radius: 12px; padding: 13px 16px; font: inherit; font-weight: 600; font-size: 14px; text-decoration: none; cursor: pointer; }
+    .btn.primary { background: var(--accent); color: #fff; }
+    .btn:disabled { opacity: 0.65; cursor: wait; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="brand"><span class="dot"></span>StreamZ</span>
+    <h1>${escapeHtml(opts.heading)}</h1>
+    <p>${escapeHtml(opts.message)}</p>
+    <form id="goForm" method="POST" action="/free-key/go" class="actions">
+      <input type="hidden" name="s" value="${escapeHtml(opts.launchToken)}" />
+      <button class="btn primary" id="goBtn" type="submit">${escapeHtml(opts.buttonLabel)}</button>
+    </form>
+  </main>
+  ${autoScript}
 </body>
 </html>`;
 }

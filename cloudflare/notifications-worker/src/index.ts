@@ -39,6 +39,7 @@ import {
   getFreeKeyAdminOverview,
   handleFreeKeyClaimPage,
   handleFreeKeyGo,
+  handleFreeKeyGoPage,
   handleFreeKeyMint,
   renderFreeKeyPage,
   revokeFreeSubscriptionKey,
@@ -525,7 +526,28 @@ export default {
       }
     }
 
-    if (request.method === 'GET' && path === '/free-key/go') {
+    if ((request.method === 'GET' || request.method === 'HEAD') && path === '/free-key/go') {
+      try {
+        const res = await handleFreeKeyGoPage(request, env);
+        if (res.status === 204) {
+          return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+        }
+        return htmlResponse(res.html ?? renderFreeKeyPage({
+          title: 'Error',
+          heading: 'Unable to continue',
+          message: 'Please return to StreamZ and try again.',
+        }), res.status);
+      } catch (err) {
+        console.error('[worker] GET /free-key/go error:', err);
+        return htmlResponse(renderFreeKeyPage({
+          title: 'Server Error',
+          heading: 'Verification service unavailable',
+          message: 'Please return to StreamZ and try again in a moment.',
+        }), 502);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/free-key/go') {
       try {
         const res = await handleFreeKeyGo(request, env);
         if (res.status === 302 && res.location) {
@@ -543,7 +565,7 @@ export default {
           message: 'Please return to StreamZ and try again.',
         }), res.status, res.cookies);
       } catch (err) {
-        console.error('[worker] /free-key/go error:', err);
+        console.error('[worker] POST /free-key/go error:', err);
         return htmlResponse(renderFreeKeyPage({
           title: 'Server Error',
           heading: 'Verification service unavailable',

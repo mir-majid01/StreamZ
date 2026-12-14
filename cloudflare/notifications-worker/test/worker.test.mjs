@@ -34,8 +34,10 @@ import {
   getFreeKeyAdminOverview,
   handleFreeKeyClaimPage,
   handleFreeKeyGo,
+  handleFreeKeyGoPage,
   handleFreeKeyMint,
   renderFreeKeyClaimAutoMintHtml,
+  renderFreeKeyGoInterstitialHtml,
   renderFreeKeyPage,
   revokeFreeSubscriptionKey,
   shortenWithLinksterrApi,
@@ -644,9 +646,35 @@ test('Free key static Link$terr flow enforces cookie, min wait, schema compatibi
   const launchUrl = String(started.body.launchUrl);
   assert.ok(launchUrl.startsWith('https://w.test/free-key/go?s='));
 
-  // 3. Browser opens /free-key/go -> 302 to Link$terr with signed HttpOnly cookie.
+  // 3. Prefetch / GET requests never consume the launch link.
+  const prefetchRes = await handleFreeKeyGoPage(
+    new Request(launchUrl, { headers: { 'Sec-Purpose': 'prefetch;anonymous-client-ip' } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(prefetchRes.status, 204);
+
+  const scanGetRes = await handleFreeKeyGoPage(
+    new Request(launchUrl, { headers: { 'CF-Connecting-IP': '198.51.100.77' } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(scanGetRes.status, 200);
+  assert.match(scanGetRes.html, /method="POST"/);
+  const sessionEntry = [...docs.entries()].find(([k]) => k.startsWith('freeKeySessions/'));
+  assert.equal(sessionEntry[1].data.status, 'PENDING');
+
+  // 3b. Browser POST /free-key/go -> 302 to Link$terr with signed HttpOnly cookie.
+  const launchToken = new URL(launchUrl).searchParams.get('s');
   const goRes = await handleFreeKeyGo(
-    new Request(launchUrl, { headers: { 'CF-Connecting-IP': '203.0.113.9' } }),
+    new Request('https://w.test/free-key/go', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'CF-Connecting-IP': '203.0.113.9',
+      },
+      body: `s=${encodeURIComponent(launchToken)}`,
+    }),
     baseEnv,
     fetchFn,
   );
@@ -654,14 +682,43 @@ test('Free key static Link$terr flow enforces cookie, min wait, schema compatibi
   assert.equal(goRes.location, 'https://linksterr.com/test-static');
   const sessCookie = goRes.cookies[0].split(';')[0];
   assert.match(sessCookie, /^sz_fk_sess=/);
+  const activeSession = docs.get(sessionEntry[0]);
+  const initialMinClaimAt = activeSession.data.minClaimAt;
 
-  // Replaying launch link is rejected.
-  const goReplay = await handleFreeKeyGo(new Request(launchUrl), baseEnv, fetchFn);
+  // Duplicate POST from same IP (e.g. Android Chrome double-dispatch / retry) resumes cleanly without resetting timer.
+  const goSameIpRetry = await handleFreeKeyGo(
+    new Request(launchUrl, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.9' },
+    }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(goSameIpRetry.status, 302);
+  assert.equal(goSameIpRetry.location, 'https://linksterr.com/test-static');
+  assert.equal(docs.get(sessionEntry[0]).data.minClaimAt, initialMinClaimAt);
+  assert.match(goSameIpRetry.cookies[0], /^sz_fk_sess=/);
+
+  // Back-button GET from same IP renders manual resume button (no auto-submit loop).
+  const resumeGet = await handleFreeKeyGoPage(
+    new Request(launchUrl, { headers: { 'CF-Connecting-IP': '203.0.113.9' } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(resumeGet.status, 200);
+  assert.match(resumeGet.html, /Resume verification/);
+  assert.ok(!resumeGet.html.includes('form.submit()'));
+
+  // Replaying launch link from a different IP without cookie is still rejected.
+  const goReplay = await handleFreeKeyGo(
+    new Request(launchUrl, { headers: { 'CF-Connecting-IP': '198.51.100.88' } }),
+    baseEnv,
+    fetchFn,
+  );
   assert.equal(goReplay.status, 400);
 
   // Extract sessionId from docs to test static mode rejection without cookie.
-  const sessionEntry = [...docs.entries()].find(([k]) => k.startsWith('freeKeySessions/'));
-  const sessionId = sessionEntry[1].data.sessionId;
+  const sessionId = activeSession.data.sessionId;
   const noCookieStaticMint = await handleFreeKeyMint(
     new Request('https://w.test/free-key/mint', { method: 'POST' }),
     baseEnv,
@@ -684,7 +741,7 @@ test('Free key static Link$terr flow enforces cookie, min wait, schema compatibi
   assert.equal(tooFast.body.code, 'TOO_FAST');
 
   // Advance session minClaimAt into the past to simulate completing Link$terr timer.
-  sessionEntry[1].data.minClaimAt = Date.now() - 1000;
+  docs.get(sessionEntry[0]).data.minClaimAt = Date.now() - 1000;
 
   // 5. Claim page renders auto-mint HTML without exposing static sessionId.
   const claimHtmlRes = await handleFreeKeyClaimPage(
@@ -865,6 +922,7 @@ test('All inline HTML <script> blocks parse with zero JS syntax errors and /admi
     ['console', renderConsoleHtml('streamz-c98b9')],
     ['console-xss', renderConsoleHtml('<script>alert(1)</script>')],
     ['free-key-page', renderFreeKeyPage({ title: 'Key', heading: 'Ready', message: 'Ok', key: 'ABCD2-EFGH3-JKMN4-PQRS5', durationHours: 24 })],
+    ['free-key-go-interstitial', renderFreeKeyGoInterstitialHtml({ launchToken: 'abc.def1234567890123456', autoSubmit: true, heading: 'Opening', message: 'Wait', buttonLabel: 'Continue' })],
     ['free-key-auto-mint', renderFreeKeyClaimAutoMintHtml({ sessionId: 'a'.repeat(32), remainingWaitSec: 5 })],
   ];
   for (const [name, html] of htmlPages) {
