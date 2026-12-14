@@ -7,6 +7,7 @@ import {
   normalizeLanguageTag,
   rankSources,
 } from '@/src/utils/sourceRanking';
+import { fetchHlsMasterInfo } from '@/src/utils/hlsVariants';
 import {
   CANDIDATE_CONCURRENCY,
   raceCandidateBatch,
@@ -1284,9 +1285,13 @@ const probeLanguageDubs = async (
 ): Promise<StreamflixSource[]> => {
   const signal = opts?.signal;
   const timeoutMs = opts?.timeoutMs ?? 5500;
-  const candidates = sources.filter(
+  const declaredCandidates = sources.filter(
     (s) => Boolean(s.language) || Boolean(s.alternateSources?.length),
   );
+  const multiAudioHlsCandidates = sources
+    .filter((s) => !s.language && Boolean(s.uri) && s.kind === 'hls')
+    .slice(0, 4);
+  const candidates = [...declaredCandidates, ...multiAudioHlsCandidates];
   if (!candidates.length || signal?.aborted) return [];
 
   const controller = new AbortController();
@@ -1315,7 +1320,42 @@ const probeLanguageDubs = async (
                 controller.signal,
                 2500,
               );
-              return status === 'ok' || status === 'uncertain' ? entry : null;
+              if (status !== 'ok' && status !== 'uncertain') return null;
+
+              // Inspect HLS master manifest for embedded multi-audio tracks
+              // (e.g. Vidrock streams carrying Hindi + English audio tracks).
+              if (
+                !entry.language &&
+                (entry.kind === 'hls' || /\.m3u8(\?|#|$)/i.test(entry.uri))
+              ) {
+                try {
+                  const info = await fetchHlsMasterInfo(
+                    entry.uri,
+                    entry.headers,
+                    2500,
+                  );
+                  const labels: string[] = [];
+                  for (const r of info.audioRenditions) {
+                    const code = normalizeLanguageTag(r.language ?? r.name);
+                    const label =
+                      (code ? languageLabelFor(code) : null) ??
+                      r.name?.trim() ??
+                      r.language?.trim();
+                    if (label && !labels.includes(label)) {
+                      labels.push(label);
+                    }
+                  }
+                  if (labels.length > 0) {
+                    const nonEn = labels.filter((l) => l.toLowerCase() !== 'english');
+                    const tag = nonEn.length > 0 ? nonEn[0] : labels[0];
+                    return { ...entry, language: tag };
+                  }
+                } catch {
+                  // Best-effort manifest inspection.
+                }
+                return null;
+              }
+              return entry;
             }),
           );
           return checked.filter((c): c is StreamflixSource => c != null);

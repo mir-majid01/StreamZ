@@ -7,20 +7,39 @@ import {
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, KeyRound, Play, Send, Sparkles, X } from 'lucide-react-native';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  Cpu,
+  KeyRound,
+  Play,
+  RefreshCw,
+  Send,
+  Sparkles,
+  X,
+} from 'lucide-react-native';
 import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
 import { Text } from '@/components/ui/text';
 import {
   askMovieAi,
+  DEFAULT_NVIDIA_MODEL,
+  fetchLiveNvidiaModels,
   getSavedNvidiaApiKey,
+  getSavedNvidiaModel,
+  getSharedAiStatus,
+  NVIDIA_MODELS,
   saveNvidiaApiKey,
+  saveNvidiaModel,
   type AiChatMessage,
+  type NvidiaModelOption,
 } from '@/src/services/MovieAiService';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackScreenProps } from '@/src/navigation/types';
@@ -47,16 +66,34 @@ export const AiAssistantScreen = ({
   ]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
-  const [hasKey, setHasKey] = useState(false);
+  const [hasPersonalKey, setHasPersonalKey] = useState(false);
+  const [sharedKeyActive, setSharedKeyActive] = useState(false);
+
+  const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_NVIDIA_MODEL);
+  const [models, setModels] = useState<NvidiaModelOption[]>(NVIDIA_MODELS);
+  const [refreshingModels, setRefreshingModels] = useState(false);
 
   useEffect(() => {
-    void getSavedNvidiaApiKey().then((k) => {
-      setHasKey(Boolean(k));
+    void Promise.all([
+      getSavedNvidiaApiKey(),
+      getSavedNvidiaModel(),
+      getSharedAiStatus(),
+    ]).then(([k, m, shared]) => {
+      setHasPersonalKey(Boolean(k));
       setApiKeyDraft(k);
+      setSharedKeyActive(shared.configured);
+      setSelectedModel(m || shared.defaultModel || DEFAULT_NVIDIA_MODEL);
     });
   }, []);
+
+  const currentModelLabel =
+    models.find((m) => m.id === selectedModel)?.label ??
+    selectedModel.split('/').pop() ??
+    selectedModel;
 
   const sendPrompt = async (promptText: string) => {
     const clean = promptText.trim();
@@ -68,7 +105,11 @@ export const AiAssistantScreen = ({
     setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
 
     try {
-      const res = await askMovieAi(nextHistory);
+      const res = await askMovieAi(nextHistory, selectedModel);
+      if (res.usedModel !== selectedModel) {
+        setSelectedModel(res.usedModel);
+        void saveNvidiaModel(res.usedModel);
+      }
       setMessages((prev) => [
         ...prev,
         { role: 'assistant', content: res.reply, matches: res.matches },
@@ -89,13 +130,40 @@ export const AiAssistantScreen = ({
 
   const handleSaveKey = async () => {
     await saveNvidiaApiKey(apiKeyDraft);
-    setHasKey(Boolean(apiKeyDraft.trim()));
+    setHasPersonalKey(Boolean(apiKeyDraft.trim()));
     setKeyModalOpen(false);
+  };
+
+  const handleClearPersonalKey = async () => {
+    setApiKeyDraft('');
+    await saveNvidiaApiKey('');
+    setHasPersonalKey(false);
+    setKeyModalOpen(false);
+  };
+
+  const handleSelectModel = async (id: string) => {
+    setSelectedModel(id);
+    await saveNvidiaModel(id);
+    setModelModalOpen(false);
+  };
+
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    const live = await fetchLiveNvidiaModels();
+    setModels(live);
+    setRefreshingModels(false);
   };
 
   const openTitle = (item: MediaItem) => {
     navigation.navigate('Detail', { item });
   };
+
+  const keyReady = hasPersonalKey || sharedKeyActive;
+  const keyBadgeText = hasPersonalKey
+    ? 'Personal Key'
+    : sharedKeyActive
+      ? 'Shared Key'
+      : 'API Key';
 
   return (
     <KeyboardAvoidingView
@@ -122,15 +190,29 @@ export const AiAssistantScreen = ({
 
         <Pressable
           onPress={() => setKeyModalOpen(true)}
-          style={[styles.keyBtn, hasKey && styles.keyBtnActive]}
+          style={[styles.keyBtn, keyReady && styles.keyBtnActive]}
           hitSlop={8}
         >
-          <KeyRound size={14} color={hasKey ? '#34D399' : '#E50914'} />
-          <Text size="2xs" bold style={{ color: hasKey ? '#34D399' : '#FFFFFF' }}>
-            {hasKey ? 'Key Set' : 'API Key'}
+          <KeyRound size={14} color={keyReady ? '#34D399' : '#E50914'} />
+          <Text size="2xs" bold style={{ color: keyReady ? '#34D399' : '#FFFFFF' }}>
+            {keyBadgeText}
           </Text>
         </Pressable>
       </HStack>
+
+      <View style={styles.modelBar}>
+        <Pressable
+          onPress={() => setModelModalOpen(true)}
+          style={styles.modelPill}
+          hitSlop={6}
+        >
+          <Cpu size={13} color="#E50914" />
+          <Text size="2xs" bold style={{ color: '#E5E7EB' }} numberOfLines={1}>
+            Model: {currentModelLabel}
+          </Text>
+          <ChevronDown size={13} color="#9CA3AF" />
+        </Pressable>
+      </View>
 
       <FlatList
         ref={listRef}
@@ -233,6 +315,68 @@ export const AiAssistantScreen = ({
         </Pressable>
       </View>
 
+      {/* Model Selector Modal */}
+      <Modal
+        visible={modelModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setModelModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '78%' }]}>
+            <HStack className="items-center justify-between mb-2">
+              <Text size="md" bold className="text-white">
+                Select AI Model
+              </Text>
+              <HStack space="sm" className="items-center">
+                <Pressable
+                  onPress={() => void handleRefreshModels()}
+                  disabled={refreshingModels}
+                  hitSlop={10}
+                >
+                  {refreshingModels ? (
+                    <ActivityIndicator size="small" color="#E50914" />
+                  ) : (
+                    <RefreshCw size={16} color="#9CA3AF" />
+                  )}
+                </Pressable>
+                <Pressable onPress={() => setModelModalOpen(false)} hitSlop={10}>
+                  <X size={20} color="#9CA3AF" />
+                </Pressable>
+              </HStack>
+            </HStack>
+            <Text size="xs" style={{ color: '#9CA3AF', marginBottom: 10 }}>
+              Choose a smart, high-context NVIDIA NIM model. Tap refresh to load all live models.
+            </Text>
+            <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
+              <VStack space="xs">
+                {models.map((m) => {
+                  const active = m.id === selectedModel;
+                  return (
+                    <Pressable
+                      key={m.id}
+                      onPress={() => void handleSelectModel(m.id)}
+                      style={[styles.modelOption, active && styles.modelOptionActive]}
+                    >
+                      <VStack style={{ flex: 1 }}>
+                        <Text size="xs" bold className="text-white">
+                          {m.label}
+                        </Text>
+                        <Text size="2xs" style={{ color: '#9CA3AF' }}>
+                          {m.subtitle}
+                        </Text>
+                      </VStack>
+                      {active ? <Check size={16} color="#E50914" /> : null}
+                    </Pressable>
+                  );
+                })}
+              </VStack>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Personal / Shared API Key Modal */}
       <Modal
         visible={keyModalOpen}
         transparent
@@ -250,8 +394,9 @@ export const AiAssistantScreen = ({
               </Pressable>
             </HStack>
             <Text size="xs" style={{ color: '#9CA3AF', marginBottom: 12 }}>
-              Paste your NVIDIA NIM key (nvapi-...) from build.nvidia.com. Stored locally on this
-              device only.
+              {sharedKeyActive
+                ? 'Shared StreamZ AI key is active. Optionally paste your own NVIDIA NIM key (nvapi-...) below to override it on this device.'
+                : 'Paste your NVIDIA NIM key (nvapi-...) from build.nvidia.com. Stored locally on this device only.'}
             </Text>
             <TextInput
               value={apiKeyDraft}
@@ -264,6 +409,13 @@ export const AiAssistantScreen = ({
               style={styles.keyInput}
             />
             <HStack space="sm" className="mt-4 justify-end">
+              {hasPersonalKey ? (
+                <Pressable onPress={() => void handleClearPersonalKey()} style={styles.cancelBtn}>
+                  <Text size="xs" bold style={{ color: '#F87171' }}>
+                    Use Shared
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable onPress={() => setKeyModalOpen(false)} style={styles.cancelBtn}>
                 <Text size="xs" bold style={{ color: '#9CA3AF' }}>
                   Cancel
@@ -307,6 +459,42 @@ const styles = StyleSheet.create({
   keyBtnActive: {
     backgroundColor: 'rgba(52,211,153,0.12)',
     borderColor: 'rgba(52,211,153,0.4)',
+  },
+  modelBar: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#181822',
+    backgroundColor: '#0D0D12',
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  modelPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#16161F',
+    borderWidth: 1,
+    borderColor: '#272736',
+    maxWidth: '100%',
+  },
+  modelOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: '#101017',
+    borderWidth: 1,
+    borderColor: '#232331',
+  },
+  modelOptionActive: {
+    borderColor: '#E50914',
+    backgroundColor: 'rgba(229,9,20,0.12)',
   },
   bubble: {
     maxWidth: '88%',

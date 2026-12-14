@@ -343,17 +343,38 @@ export const PlayerCore = ({
 
   // The Settings drawer only needs to hand back a server id — the live
   // playhead (for resuming near the same spot after the switch) is read
-  // from the ref `PlayerScreen` doesn't have access to.
+  // from the ref `PlayerScreen` doesn't have access to. Close the Modal
+  // first and defer the unmount-triggering parent switch slightly so
+  // Android's WindowManager never ANRs tearing down an open Modal + Video.
+  const switchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
+    };
+  }, []);
+
   const handleSelectServer = useCallback(
     (id: string) => {
-      onSelectServer?.(id, currentTimeRef.current);
+      const resumeAt = currentTimeRef.current;
+      setSettingsOpen(false);
+      if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
+      switchTimerRef.current = setTimeout(() => {
+        switchTimerRef.current = null;
+        onSelectServer?.(id, resumeAt);
+      }, 90);
     },
     [onSelectServer],
   );
 
   const handleSelectStreamflixSource = useCallback(
     (id: string) => {
-      onSelectStreamflixSource?.(id, currentTimeRef.current);
+      const resumeAt = currentTimeRef.current;
+      setSettingsOpen(false);
+      if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
+      switchTimerRef.current = setTimeout(() => {
+        switchTimerRef.current = null;
+        onSelectStreamflixSource?.(id, resumeAt);
+      }, 90);
     },
     [onSelectStreamflixSource],
   );

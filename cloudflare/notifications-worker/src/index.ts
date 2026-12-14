@@ -1,6 +1,7 @@
 import { runScheduledChecks } from './checks.js';
 import { renderConsoleHtml } from './consoleHtml.js';
 import { sendFcmTopicNotification, subscribeTokenToTopic } from './fcm.js';
+import { getFirestoreDoc, patchFirestoreDoc } from './firestoreRest.js';
 import {
   authorizeAdminRequest,
   extractBearerToken,
@@ -24,6 +25,74 @@ const ALLOWED_TOPICS = new Set<NotificationTopic>([
 ]);
 
 const ADMIN_TOPICS: NotificationTopic[] = ['keys-stock', 'expirations', 'abuse-signals'];
+
+const DEFAULT_AI_MODEL = 'mistralai/mistral-large-4-1t-a52b';
+const FALLBACK_AI_MODELS = [
+  'mistralai/mistral-large-4-1t-a52b',
+  'moonshotai/kimi-k3.1-pro',
+  'z-ai/glm-5.3-flash',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+];
+const AI_CONFIG_DOC_PATH = 'notificationState/aiConfig';
+
+interface StoredAiConfig {
+  apiKey?: string;
+  defaultModel?: string;
+  updatedAt?: number;
+  updatedBy?: string;
+}
+
+function maskApiKey(key: string): string {
+  if (!key) return '';
+  if (key.length <= 12) return '••••';
+  return `${key.slice(0, 8)}••••${key.slice(-4)}`;
+}
+
+async function readStoredAiConfig(env: Env): Promise<StoredAiConfig> {
+  try {
+    const accessToken = await getGoogleAccessToken(env);
+    const doc = await getFirestoreDoc(env.FIREBASE_PROJECT_ID, accessToken, AI_CONFIG_DOC_PATH);
+    if (!doc) return {};
+    return {
+      apiKey: typeof doc.apiKey === 'string' ? doc.apiKey : '',
+      defaultModel: typeof doc.defaultModel === 'string' ? doc.defaultModel : '',
+      updatedAt: typeof doc.updatedAt === 'number' ? doc.updatedAt : undefined,
+      updatedBy: typeof doc.updatedBy === 'string' ? doc.updatedBy : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function writeStoredAiConfig(env: Env, config: StoredAiConfig): Promise<void> {
+  const accessToken = await getGoogleAccessToken(env);
+  await patchFirestoreDoc(env.FIREBASE_PROJECT_ID, accessToken, AI_CONFIG_DOC_PATH, {
+    apiKey: config.apiKey ?? '',
+    defaultModel: config.defaultModel ?? DEFAULT_AI_MODEL,
+    updatedAt: config.updatedAt ?? Date.now(),
+    updatedBy: config.updatedBy ?? 'admin',
+  });
+}
+
+async function callNvidiaChat(
+  apiKey: string,
+  model: string,
+  messages: Array<{ role: string; content: string }>,
+): Promise<Response> {
+  return fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: 0.6,
+      max_tokens: 2048,
+    }),
+  });
+}
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -274,9 +343,62 @@ export default {
       }
     }
 
+    if (request.method === 'GET' && path === '/ai/config') {
+      const auth = await authorizeAdminRequest(request, env);
+      const stored = await readStoredAiConfig(env);
+      const kvKey = stored.apiKey?.trim() ?? '';
+      const envKey = env.NVIDIA_API_KEY?.trim() ?? '';
+      const activeKey = kvKey || envKey;
+      const source = kvKey ? 'kv' : envKey ? 'env' : 'none';
+      const defaultModel = stored.defaultModel?.trim() || DEFAULT_AI_MODEL;
+      return json({
+        configured: Boolean(activeKey),
+        source,
+        defaultModel,
+        updatedAt: stored.updatedAt ?? null,
+        ...(auth.authorized ? { maskedKey: maskApiKey(activeKey) } : {}),
+      });
+    }
+
+    if (request.method === 'PUT' && path === '/ai/config') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return json({ error: 'Unauthorized' }, 401);
+      let body: { apiKey?: string; defaultModel?: string };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      const prev = await readStoredAiConfig(env);
+      const nextKey =
+        typeof body.apiKey === 'string' ? body.apiKey.trim() : prev.apiKey ?? '';
+      const nextModel =
+        typeof body.defaultModel === 'string' && body.defaultModel.trim()
+          ? body.defaultModel.trim()
+          : prev.defaultModel || DEFAULT_AI_MODEL;
+      const updated: StoredAiConfig = {
+        apiKey: nextKey,
+        defaultModel: nextModel,
+        updatedAt: Date.now(),
+        updatedBy: auth.actor ?? 'admin',
+      };
+      await writeStoredAiConfig(env, updated);
+      const effectiveKey = nextKey || env.NVIDIA_API_KEY?.trim() || '';
+      return json({
+        ok: true,
+        configured: Boolean(effectiveKey),
+        source: nextKey ? 'kv' : env.NVIDIA_API_KEY ? 'env' : 'none',
+        defaultModel: nextModel,
+        maskedKey: maskApiKey(effectiveKey),
+        updatedAt: updated.updatedAt,
+      });
+    }
+
     if (request.method === 'POST' && path === '/ai-chat') {
-      if (!env.NVIDIA_API_KEY) {
-        return json({ error: 'NVIDIA_API_KEY not configured on server' }, 503);
+      const stored = await readStoredAiConfig(env);
+      const sharedKey = stored.apiKey?.trim() || env.NVIDIA_API_KEY?.trim() || '';
+      if (!sharedKey) {
+        return json({ error: 'Shared NVIDIA API key not configured on server' }, 503);
       }
       const token = extractBearerToken(request);
       if (!token) return json({ error: 'Unauthorized' }, 401);
@@ -288,19 +410,19 @@ export default {
       } catch {
         return json({ error: 'Invalid JSON body' }, 400);
       }
-      const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.NVIDIA_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: body.model || 'meta/llama-3.3-70b-instruct',
-          messages: body.messages ?? [],
-          temperature: 0.6,
-          max_tokens: 900,
-        }),
-      });
+      const requestedModel =
+        body.model?.trim() || stored.defaultModel?.trim() || DEFAULT_AI_MODEL;
+      const candidateModels = [
+        requestedModel,
+        ...FALLBACK_AI_MODELS.filter((m) => m !== requestedModel),
+      ];
+      let res = await callNvidiaChat(sharedKey, candidateModels[0], body.messages ?? []);
+      if (res.status === 410 || res.status === 404) {
+        for (const fallback of candidateModels.slice(1)) {
+          res = await callNvidiaChat(sharedKey, fallback, body.messages ?? []);
+          if (res.status !== 410 && res.status !== 404) break;
+        }
+      }
       const data = await res.json();
       return json(data, res.status);
     }

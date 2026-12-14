@@ -1249,20 +1249,29 @@ export const PlayerScreen = ({
             timeoutMs: 6500,
           },
         );
-        if (cancelled || controller.signal.aborted || !verified.length) return;
+        if (cancelled || controller.signal.aborted) return;
 
-        setVerifiedDubIds((prev) => {
-          const next = new Set(prev);
-          for (const v of verified) next.add(v.id);
-          return next;
-        });
+        const verifiedIds = new Set(verified.map((v) => v.id));
+        if (verified.length > 0) {
+          setVerifiedDubIds((prev) => {
+            const next = new Set(prev);
+            for (const v of verified) next.add(v.id);
+            return next;
+          });
+        }
 
         const mergeInto = (prev: StreamflixSource[]) => {
           const byId = new Map(prev.map((s) => [s.id, s]));
           for (const v of verified) {
             byId.set(v.id, { ...(byId.get(v.id) ?? {}), ...v });
           }
-          return Array.from(byId.values());
+          // Prune dead unverified Vidzee stubs once probing finishes so users
+          // never tap a broken 404 dub entry.
+          return Array.from(byId.values()).filter(
+            (s) =>
+              s.id === activeStreamflixSourceId ||
+              !(s.extractor === 'vidzee' && !s.uri && !verifiedIds.has(s.id)),
+          );
         };
         if (usingStreamflix) {
           setStreamflixSources((prev) => mergeInto(prev));

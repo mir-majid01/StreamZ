@@ -365,8 +365,9 @@ export const PlayerSettingsDrawer = ({
                   active={s.id === activeServerId}
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
-                    onSelectServer?.(s.id);
                     setActiveCategory(null);
+                    onClose();
+                    onSelectServer?.(s.id);
                   }}
                 />
               ))}
@@ -383,8 +384,9 @@ export const PlayerSettingsDrawer = ({
                   active={s.id === activeStreamflixSourceId}
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
-                    onSelectStreamflixSource?.(s.id);
                     setActiveCategory(null);
+                    onClose();
+                    onSelectStreamflixSource?.(s.id);
                   }}
                 />
               ))}
@@ -465,8 +467,9 @@ export const PlayerSettingsDrawer = ({
                       }
                       active={s.id === activeStreamflixSourceId}
                       onPress={() => {
-                        onSelectStreamflixSource(s.id);
                         setActiveCategory(null);
+                        onClose();
+                        onSelectStreamflixSource(s.id);
                       }}
                     />
                   ))}
