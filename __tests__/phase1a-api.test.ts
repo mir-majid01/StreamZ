@@ -487,5 +487,33 @@ describe('whose expiry an expiry is', () => {
 
     mockStore[KEY_PATH] = { ...activeKey, installationId: 'inst-1' };
     expect((await validate()).status).toBe('authorized');
+
+    // Expired or revoked key on a prior install surfaces its real state so the user can renew.
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH - 60_000,
+      installationId: 'other-device-id',
+    };
+    mockStore[KEY_PATH] = { ...activeKey, installationId: 'other-device-id', expiresAt: NOWISH - 60_000 };
+    expect((await validate()).status).toBe('expired');
+
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH + 5 * DAY,
+      installationId: 'other-device-id',
+    };
+    mockStore[KEY_PATH] = { ...activeKey, status: 'REVOKED', installationId: 'other-device-id' };
+    expect((await validate()).status).toBe('revoked');
+
+    // After staff resets users/{uid}.installationId, even a stale key.installationId lets the owner back in.
+    mockStore['users/u1'] = {
+      status: 'active',
+      subscriptionId: MOCK_KEY_HASH,
+      expiresAt: NOWISH + 5 * DAY,
+    };
+    mockStore[KEY_PATH] = { ...activeKey, status: 'ACTIVE', installationId: 'other-device-id' };
+    expect((await validate()).status).toBe('authorized');
   });
 });

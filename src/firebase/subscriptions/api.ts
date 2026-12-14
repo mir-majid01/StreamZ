@@ -184,9 +184,6 @@ export async function validate(): Promise<AccessResult> {
       typeof user.installationId === 'string' && user.installationId.length > 0
         ? user.installationId
         : null;
-    if (boundInstallationId && boundInstallationId !== installationId) {
-      return verdict('installationCeiling', null, 'unknown', nowMs);
-    }
 
     const keySnap = await withTimeout(
       getDoc(doc(db, 'subscriptionKeys', subscriptionId)),
@@ -201,13 +198,6 @@ export async function validate(): Promise<AccessResult> {
         : verdict('revoked', null, 'unknown', nowMs);
     }
     const key = asRecord(keySnap.data());
-    const keyInstallationId =
-      typeof key.installationId === 'string' && key.installationId.length > 0
-        ? key.installationId
-        : null;
-    if (keyInstallationId && keyInstallationId !== installationId) {
-      return verdict('installationCeiling', null, 'unknown', nowMs);
-    }
     const keyStatus = String(key.status ?? '').toUpperCase();
     const keyExpiry = maybeNum(key.expiresAt);
     if (keyStatus === 'REVOKED') return verdict('revoked', null, 'unknown', nowMs);
@@ -221,9 +211,29 @@ export async function validate(): Promise<AccessResult> {
     const effective = Math.min(userExpiry, keyExpiry);
     const owner: ExpiryOwner =
       keyExpiry < userExpiry ? 'key' : userExpiry < keyExpiry ? 'account' : 'both';
-    return effective > nowMs
-      ? verdict('authorized', effective, owner, nowMs)
-      : verdict('expired', effective, owner, nowMs);
+    // Resolve expiry before checking installation binding so an expired account from a prior
+    // install sees "Subscription Expired" (with renewal / free key actions) instead of a dead end.
+    if (effective <= nowMs) {
+      return verdict('expired', effective, owner, nowMs);
+    }
+
+    // Enforce device binding while `users/{uid}.installationId` is set. When staff clears it
+    // via Reset Device Binding (including older admin-z-app builds that only cleared the user
+    // doc), let the owning account back in without stranding them on the old key binding.
+    const keyInstallationId =
+      typeof key.installationId === 'string' && key.installationId.length > 0
+        ? key.installationId
+        : null;
+    if (boundInstallationId) {
+      if (boundInstallationId !== installationId) {
+        return verdict('installationCeiling', null, 'unknown', nowMs);
+      }
+      if (keyInstallationId && keyInstallationId !== installationId) {
+        return verdict('installationCeiling', null, 'unknown', nowMs);
+      }
+    }
+
+    return verdict('authorized', effective, owner, nowMs);
   } catch (e) {
     if (isFirestoreTransportFailure(e)) throw new TransportError('transport');
     throw e;
