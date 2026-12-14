@@ -16,6 +16,7 @@ import { timeLeftParts } from '@/src/utils/subscriptionTerms';
 import {
   ArrowRight,
   ChevronLeft,
+  ExternalLink,
   KeyRound,
   LoaderCircle,
   Mail,
@@ -44,6 +45,12 @@ import { BRAND } from '@/src/config/brand';
 import { AUTH, FONT, MARK_RAMP, SPACE } from '@/src/theme/tokens';
 import { formatKeyInput, looksPlausible, normalizeKeyBody } from '@/src/firebase/subscriptions/keyFormat';
 import { activate } from '@/src/firebase/subscriptions/api';
+import {
+  consumePendingFreeKey,
+  peekPendingFreeKey,
+  requestFreeKeyLaunchUrl,
+  subscribePendingFreeKey,
+} from '@/src/firebase/subscriptions/freeKey';
 import { AppEvent, logAppEvent } from '@/src/firebase/analytics/appEvents';
 import {
   keyOutcomeMessage,
@@ -108,6 +115,8 @@ export const SubscriptionScreen = () => {
   const [focused, setFocused] = useState(false);
   const [refusals, setRefusals] = useState(0);
   const [active, setActive] = useState<Activated | null>(null);
+  const [freeKeyBusy, setFreeKeyBusy] = useState(false);
+  const [freeKeyError, setFreeKeyError] = useState<string | null>(null);
 
   const entered = Math.min(
     KEY_BODY_LENGTH,
@@ -121,42 +130,85 @@ export const SubscriptionScreen = () => {
     setError(null);
   }, []);
 
-  const onActivate = useCallback(async () => {
-    if (busy || !plausible) {
-      if (!plausible) setRefusals((n) => n + 1);
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await activate(raw);
-      // The outcome code only. Never the key, not even a hash of it: an analytics
-      // event is a copy of its payload into a third-party pipeline.
-      logAppEvent(AppEvent.KEY_ACTIVATION, { result: result.code });
-      if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
-        setActive({
-          expiresAt: result.expiresAt,
-          durationDays: result.durationDays,
-          durationMs: result.durationMs,
-        });
+  const activateKeyValue = useCallback(
+    async (value: string) => {
+      if (busy) return;
+      if (!looksPlausible(value)) {
+        setRefusals((n) => n + 1);
         return;
       }
-      // Every refusal, and only a refusal, goes through the one key-outcome mapping. The
-      // EXPIRED result carries the expiry the key document stated, which is what lets the
-      // same line say how long ago that was — or stay silent when the document had none.
-      setError(keyOutcomeMessage(keyOutcomeOfActivateResult(result)));
-      setRefusals((n) => n + 1);
-    } catch (e) {
-      // A thrown value is not evidence about the key. It is either the transport failing
-      // (worth retrying, nothing learned), the rules refusing to answer (a real refusal, but a
-      // refusal to *read*, not a verdict on the key), or something unrecognised. All three say
-      // the check did not complete and offer a retry; none of them may borrow "invalid key".
-      setError(keyOutcomeMessage(keyOutcomeOfThrown(e)));
-      setRefusals((n) => n + 1);
-    } finally {
-      setBusy(false);
+      setBusy(true);
+      setError(null);
+      try {
+        const result = await activate(value);
+        // The outcome code only. Never the key, not even a hash of it: an analytics
+        // event is a copy of its payload into a third-party pipeline.
+        logAppEvent(AppEvent.KEY_ACTIVATION, { result: result.code });
+        if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
+          setActive({
+            expiresAt: result.expiresAt,
+            durationDays: result.durationDays,
+            durationMs: result.durationMs,
+          });
+          return;
+        }
+        // Every refusal, and only a refusal, goes through the one key-outcome mapping. The
+        // EXPIRED result carries the expiry the key document stated, which is what lets the
+        // same line say how long ago that was — or stay silent when the document had none.
+        setError(keyOutcomeMessage(keyOutcomeOfActivateResult(result)));
+        setRefusals((n) => n + 1);
+      } catch (e) {
+        // A thrown value is not evidence about the key. It is either the transport failing
+        // (worth retrying, nothing learned), the rules refusing to answer (a real refusal, but a
+        // refusal to *read*, not a verdict on the key), or something unrecognised. All three say
+        // the check did not complete and offer a retry; none of them may borrow "invalid key".
+        setError(keyOutcomeMessage(keyOutcomeOfThrown(e)));
+        setRefusals((n) => n + 1);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy],
+  );
+
+  const onActivate = useCallback(async () => {
+    await activateKeyValue(raw);
+  }, [activateKeyValue, raw]);
+
+  const onGetFreeKey = useCallback(async () => {
+    if (freeKeyBusy || busy) return;
+    setFreeKeyBusy(true);
+    setFreeKeyError(null);
+    const result = await requestFreeKeyLaunchUrl();
+    if (!result.ok) {
+      setFreeKeyError(result.message);
+      setFreeKeyBusy(false);
+      return;
     }
-  }, [busy, plausible, raw]);
+    try {
+      await Linking.openURL(result.launchUrl);
+    } catch {
+      setFreeKeyError('Could not open your browser. Please try again.');
+    } finally {
+      setFreeKeyBusy(false);
+    }
+  }, [freeKeyBusy, busy]);
+
+  useEffect(() => {
+    if (active) return;
+    const consumeAndActivate = () => {
+      const pending = consumePendingFreeKey();
+      if (!pending) return;
+      const formatted = formatKeyInput(pending);
+      setRaw(formatted);
+      setFreeKeyError(null);
+      void activateKeyValue(formatted);
+    };
+    if (peekPendingFreeKey()) consumeAndActivate();
+    return subscribePendingFreeKey((next) => {
+      if (next) consumeAndActivate();
+    });
+  }, [active, activateKeyValue]);
 
   const onContinue = useCallback(async () => {
     // GateSync advances the stack once the session layer confirms authorized.
@@ -284,6 +336,31 @@ export const SubscriptionScreen = () => {
 
           <View style={styles.support}>
             <StreamZText style={styles.supportLabel}>NEED A KEY?</StreamZText>
+            <StreamZPressable
+              onPress={() => void onGetFreeKey()}
+              disabled={freeKeyBusy || busy}
+              accessibilityRole="button"
+              accessibilityLabel="Get free 24-hour key"
+              style={[styles.freeKeyBtn, (freeKeyBusy || busy) && styles.freeKeyBtnDisabled]}
+            >
+              {freeKeyBusy ? (
+                <LoaderCircle size={17} color={AUTH.alert} />
+              ) : (
+                <ExternalLink size={17} color={AUTH.alert} />
+              )}
+              <StreamZText style={styles.freeKeyBtnLabel}>
+                {freeKeyBusy ? 'Opening Link$terr…' : 'Get Free 24h Key'}
+              </StreamZText>
+            </StreamZPressable>
+            {freeKeyError ? (
+              <StreamZText style={styles.freeKeyError} accessibilityLiveRegion="polite">
+                {freeKeyError}
+              </StreamZText>
+            ) : (
+              <StreamZText style={styles.freeKeyHint}>
+                Complete a quick verification link to unlock 24 hours of free access.
+              </StreamZText>
+            )}
             <View style={styles.supportRow}>
               <AuthPillLink
                 label={BRAND.supportTelegram}
@@ -577,6 +654,39 @@ const styles = StyleSheet.create({
   footer: { marginTop: 34, gap: 26 },
   support: { alignItems: 'center', gap: SPACE.md },
   supportLabel: { fontFamily: FONT.sansMedium, fontSize: 12, letterSpacing: 1.7, color: AUTH.faint },
+  freeKeyBtn: {
+    width: '100%',
+    minHeight: 50,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.42)',
+    backgroundColor: 'rgba(229,9,20,0.1)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: 18,
+  },
+  freeKeyBtnDisabled: { opacity: 0.6 },
+  freeKeyBtnLabel: {
+    fontFamily: FONT.sansSemiBold,
+    fontSize: 15,
+    color: '#FFFFFF',
+  },
+  freeKeyHint: {
+    fontFamily: FONT.sans,
+    fontSize: 12,
+    lineHeight: 17,
+    color: AUTH.faint,
+    textAlign: 'center',
+  },
+  freeKeyError: {
+    fontFamily: FONT.sans,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: AUTH.alertText,
+    textAlign: 'center',
+  },
   supportRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 10 },
   activeTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   sealRow: { alignItems: 'center', marginTop: 78 },

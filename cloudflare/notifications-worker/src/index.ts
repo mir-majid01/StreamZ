@@ -36,6 +36,16 @@ import {
   verifyFirebaseIdToken,
 } from './googleAuth.js';
 import {
+  getFreeKeyAdminOverview,
+  handleFreeKeyClaimPage,
+  handleFreeKeyGo,
+  handleFreeKeyMint,
+  renderFreeKeyPage,
+  revokeFreeSubscriptionKey,
+  startFreeKeySession,
+  updateFreeKeyConfig,
+} from './freeKey.js';
+import {
   generateVipKeys,
   getVipCatalogConfig,
   listVipKeys,
@@ -87,6 +97,28 @@ const adminJson = (body: unknown, status = 200): Response =>
     status,
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...adminCorsHeaders },
   });
+
+const htmlResponse = (html: string, status = 200, cookies: string[] = []): Response => {
+  const headers = new Headers(securityHtmlHeaders);
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie);
+  return new Response(html, { status, headers });
+};
+
+const jsonWithCookies = (
+  body: unknown,
+  status = 200,
+  cookies: string[] = [],
+  extraHeaders?: Record<string, string>,
+): Response => {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...corsHeaders,
+    ...extraHeaders,
+  });
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie);
+  return new Response(JSON.stringify(body), { status, headers });
+};
 
 const isValidFcmToken = (token: unknown): token is string =>
   typeof token === 'string' && token.length >= 32 && token.length <= 4096 && !/\s/.test(token);
@@ -351,6 +383,177 @@ export default {
       } catch (err) {
         console.error('[worker] /vip/catalog error:', err);
         return adminJson({ error: 'Catalog update failed' }, 400);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/free-key/start-session') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) return json({ error: 'Missing Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
+      const caller = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
+      if (!caller) return json({ error: 'Invalid or expired Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
+      let body: { installationId?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      if (typeof body.installationId !== 'string') {
+        return json({ error: 'installationId is required', code: 'INVALID_INSTALLATION' }, 400);
+      }
+      try {
+        const started = await startFreeKeySession(request, env, caller, body.installationId);
+        return json(started.body, started.status, { 'Cache-Control': 'no-store' });
+      } catch (err) {
+        console.error('[worker] /free-key/start-session error:', err);
+        return json({ error: 'Could not start free key session. Please try again.', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/free-key/go') {
+      try {
+        const res = await handleFreeKeyGo(request, env);
+        if (res.status === 302 && res.location) {
+          const headers = new Headers({
+            Location: res.location,
+            'Cache-Control': 'no-store',
+            'Referrer-Policy': 'no-referrer',
+          });
+          for (const cookie of res.cookies ?? []) headers.append('Set-Cookie', cookie);
+          return new Response(null, { status: 302, headers });
+        }
+        return htmlResponse(res.html ?? renderFreeKeyPage({
+          title: 'Error',
+          heading: 'Unable to continue',
+          message: 'Please return to StreamZ and try again.',
+        }), res.status, res.cookies);
+      } catch (err) {
+        console.error('[worker] /free-key/go error:', err);
+        return htmlResponse(renderFreeKeyPage({
+          title: 'Server Error',
+          heading: 'Verification service unavailable',
+          message: 'Please return to StreamZ and try again in a moment.',
+        }), 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/free-key/claim') {
+      try {
+        const res = await handleFreeKeyClaimPage(request, env);
+        return htmlResponse(res.html, res.status, res.cookies);
+      } catch (err) {
+        console.error('[worker] /free-key/claim error:', err);
+        return htmlResponse(renderFreeKeyPage({
+          title: 'Server Error',
+          heading: 'Unable to load key claim',
+          message: 'Please refresh once or return to StreamZ and try again.',
+        }), 502);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/free-key/mint') {
+      const contentType = request.headers.get('content-type') ?? '';
+      const isForm = contentType.includes('application/x-www-form-urlencoded');
+      let explicitToken: string | null = null;
+      if (isForm) {
+        try {
+          const form = await request.formData();
+          const tok = form.get('token');
+          if (typeof tok === 'string' && tok.trim()) explicitToken = tok.trim();
+        } catch {
+          explicitToken = null;
+        }
+      } else if (contentType.includes('application/json')) {
+        try {
+          const body = (await request.json()) as { token?: unknown };
+          if (typeof body.token === 'string' && body.token.trim()) explicitToken = body.token.trim();
+        } catch {
+          explicitToken = null;
+        }
+      }
+      try {
+        const res = await handleFreeKeyMint(request, env, explicitToken);
+        if (isForm) {
+          if (res.status === 200 && typeof res.body.key === 'string') {
+            return htmlResponse(renderFreeKeyPage({
+              title: 'Your 24h StreamZ Key',
+              heading: 'Your 24-Hour Free Key',
+              message: 'Tap Open & Activate in StreamZ below, or copy the key and paste it manually.',
+              key: res.body.key,
+              durationHours: Number(res.body.durationHours ?? 24),
+            }), 200, res.cookies);
+          }
+          return htmlResponse(renderFreeKeyPage({
+            title: 'Unable to Generate Key',
+            heading: 'Could not generate key',
+            message: String(res.body.error ?? 'Please return to StreamZ and try again.'),
+          }), res.status, res.cookies);
+        }
+        return jsonWithCookies(res.body, res.status, res.cookies);
+      } catch (err) {
+        console.error('[worker] /free-key/mint error:', err);
+        if (isForm) {
+          return htmlResponse(renderFreeKeyPage({
+            title: 'Server Error',
+            heading: 'Key generation failed',
+            message: 'Please try again in a moment.',
+          }), 502);
+        }
+        return json({ error: 'Key generation failed. Please try again.', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/free-key/admin/overview') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
+      try {
+        const overview = await getFreeKeyAdminOverview(env, url.origin);
+        return adminJson({ ok: true, ...overview });
+      } catch (err) {
+        console.error('[worker] /free-key/admin/overview error:', err);
+        return adminJson({ error: 'Failed to load free key overview' }, 502);
+      }
+    }
+
+    if (request.method === 'PUT' && path === '/free-key/admin/config') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const config = await updateFreeKeyConfig(env, {
+          ...body,
+          actor: auth.actor,
+          workerOrigin: url.origin,
+        });
+        return adminJson({ ok: true, destinationUrl: `${url.origin}/free-key/claim`, config });
+      } catch (err) {
+        console.error('[worker] /free-key/admin/config error:', err);
+        return adminJson({ error: err instanceof Error ? err.message : 'Config update failed' }, 400);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/free-key/admin/revoke') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: { keyId?: unknown } = {};
+      try {
+        body = (await request.json()) as { keyId?: unknown };
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      if (typeof body.keyId !== 'string' || !body.keyId.trim()) {
+        return adminJson({ error: 'keyId is required' }, 400);
+      }
+      try {
+        const result = await revokeFreeSubscriptionKey(env, body.keyId, auth.actor ?? 'worker-admin');
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        console.error('[worker] /free-key/admin/revoke error:', err);
+        return adminJson({ error: err instanceof Error ? err.message : 'Revoke failed' }, 400);
       }
     }
 

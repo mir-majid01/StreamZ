@@ -3,6 +3,7 @@ export interface Env {
   FIREBASE_CLIENT_EMAIL: string;
   FIREBASE_PRIVATE_KEY: string;
   WORKER_ADMIN_SECRET?: string;
+  FREE_KEY_SIGNING_SECRET?: string;
   TMDB_API_KEY?: string;
   NVIDIA_API_KEY?: string;
   KEYS_STOCK_THRESHOLD?: string;
@@ -46,6 +47,7 @@ export interface CheckRunResult {
   dryRun: boolean;
   metrics: {
     unusedKeys: number;
+    freeUnusedKeys?: number;
     expiringToday: number;
     abuseRefusals: number;
     suspiciousRotationUids: number;

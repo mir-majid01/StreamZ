@@ -34,6 +34,7 @@ import { TabNavigator } from './TabNavigator';
 import { TVNavigator } from './TVNavigator';
 import { JoinPartyScreen } from '@/src/screens/JoinPartyScreen';
 import { PartyLinkHandler } from '@/src/components/party/PartyLinkHandler';
+import { FreeKeyLinkHandler } from '@/src/components/FreeKeyLinkHandler';
 import { PartySessionBar } from '@/src/components/party/PartySessionBar';
 import { PushNotificationHandler } from '@/src/components/PushNotificationHandler';
 import { isTVLayout } from '@/src/utils/tv';
@@ -145,6 +146,7 @@ export const AppNavigator = () => {
       onStateChange={syncRoute}
     >
       <PartyLinkHandler />
+      <FreeKeyLinkHandler />
       <PushNotificationHandler routeName={routeName} />
       <GateSync currentRouteName={routeName} />
       <PartySessionBar routeName={routeName} />

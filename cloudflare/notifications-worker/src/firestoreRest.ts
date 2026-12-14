@@ -51,12 +51,12 @@ export const decodeFields = (
 const baseUrl = (projectId: string) =>
   `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
 
-export async function getFirestoreDoc(
+export async function getFirestoreDocWithMeta(
   projectId: string,
   accessToken: string,
   docPath: string,
   fetchFn: typeof fetch = fetch,
-): Promise<Record<string, unknown> | null> {
+): Promise<{ data: Record<string, unknown>; updateTime: string | null } | null> {
   const res = await fetchFn(`${baseUrl(projectId)}/${docPath}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -64,8 +64,24 @@ export async function getFirestoreDoc(
   if (!res.ok) {
     throw new Error(`Firestore GET ${docPath} failed (${res.status}): ${(await res.text()).slice(0, 250)}`);
   }
-  const doc = (await res.json()) as { fields?: Record<string, FirestoreValue> };
-  return decodeFields(doc.fields);
+  const doc = (await res.json()) as {
+    fields?: Record<string, FirestoreValue>;
+    updateTime?: string;
+  };
+  return {
+    data: decodeFields(doc.fields),
+    updateTime: typeof doc.updateTime === 'string' ? doc.updateTime : null,
+  };
+}
+
+export async function getFirestoreDoc(
+  projectId: string,
+  accessToken: string,
+  docPath: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<Record<string, unknown> | null> {
+  const meta = await getFirestoreDocWithMeta(projectId, accessToken, docPath, fetchFn);
+  return meta ? meta.data : null;
 }
 
 export async function patchFirestoreDoc(
@@ -93,6 +109,74 @@ export async function patchFirestoreDoc(
   if (!res.ok) {
     throw new Error(`Firestore PATCH ${docPath} failed (${res.status}): ${(await res.text()).slice(0, 250)}`);
   }
+}
+
+export async function patchFirestoreDocPrecondition(
+  projectId: string,
+  accessToken: string,
+  docPath: string,
+  data: Record<string, unknown>,
+  precondition: { exists?: boolean; updateTime?: string | null },
+  fetchFn: typeof fetch = fetch,
+): Promise<boolean> {
+  const entries = Object.entries(data).filter(([, v]) => v !== undefined);
+  if (entries.length === 0) return true;
+
+  const params = entries.map(([k]) => `updateMask.fieldPaths=${encodeURIComponent(k)}`);
+  if (typeof precondition.exists === 'boolean') {
+    params.push(`currentDocument.exists=${precondition.exists ? 'true' : 'false'}`);
+  } else if (precondition.updateTime) {
+    params.push(`currentDocument.updateTime=${encodeURIComponent(precondition.updateTime)}`);
+  }
+  const fields: Record<string, FirestoreValue> = {};
+  for (const [k, v] of entries) fields[k] = encodeValue(v);
+
+  const res = await fetchFn(`${baseUrl(projectId)}/${docPath}?${params.join('&')}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+  if (res.status === 409 || res.status === 412) {
+    return false;
+  }
+  if (!res.ok) {
+    const errText = await res.text();
+    if (res.status === 400 && /FAILED_PRECONDITION|ALREADY_EXISTS/i.test(errText)) {
+      return false;
+    }
+    throw new Error(`Firestore PATCH ${docPath} failed (${res.status}): ${errText.slice(0, 250)}`);
+  }
+  return true;
+}
+
+export async function createFirestoreDoc(
+  projectId: string,
+  accessToken: string,
+  collectionPath: string,
+  data: Record<string, unknown>,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ id: string }> {
+  const fields: Record<string, FirestoreValue> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v !== undefined) fields[k] = encodeValue(v);
+  }
+  const res = await fetchFn(`${baseUrl(projectId)}/${collectionPath}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) {
+    throw new Error(`Firestore CREATE ${collectionPath} failed (${res.status}): ${(await res.text()).slice(0, 250)}`);
+  }
+  const created = (await res.json()) as { name?: string };
+  const id = typeof created.name === 'string' ? (created.name.split('/').pop() ?? '') : '';
+  return { id };
 }
 
 export async function runFirestoreCountQuery(

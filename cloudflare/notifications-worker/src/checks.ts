@@ -5,6 +5,7 @@ import {
   runFirestoreCountQuery,
   runFirestoreQuery,
 } from './firestoreRest.js';
+import { FREE_KEY_BATCH_ID } from './freeKey.js';
 import { getGoogleAccessToken } from './googleAuth.js';
 import type { CheckRunResult, Env, NotificationStateDoc, NotificationTopic } from './types.js';
 
@@ -59,7 +60,7 @@ export async function runScheduledChecks(
       ? Math.max(state.lastAbuseCheckAt, nowMs - 24 * 3_600_000)
       : nowMs - 60 * 60_000;
 
-  const [unusedKeys, expiringToday, refusedAudits, recentRotations, soonExpiringUsers, vipExpiringUsers] =
+  const [totalUnusedKeys, freeKeyRows, expiringToday, refusedAudits, recentRotations, soonExpiringUsers, vipExpiringUsers] =
     await Promise.all([
     runFirestoreCountQuery(
       projectId,
@@ -76,6 +77,23 @@ export async function runScheduledChecks(
       },
       fetchFn,
     ),
+    runFirestoreQuery(
+      projectId,
+      accessToken,
+      {
+        from: [{ collectionId: 'subscriptionKeys' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'batchId' },
+            op: 'EQUAL',
+            value: { stringValue: FREE_KEY_BATCH_ID },
+          },
+        },
+        orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+        limit: 200,
+      },
+      fetchFn,
+    ).catch(() => []),
     runFirestoreCountQuery(
       projectId,
       accessToken,
@@ -214,6 +232,11 @@ export async function runScheduledChecks(
       fetchFn,
     ),
   ]);
+
+  const freeUnusedKeys = freeKeyRows.filter(
+    (row) => String(row.data.status ?? '').toUpperCase() === 'UNUSED',
+  ).length;
+  const unusedKeys = Math.max(0, totalUnusedKeys - freeUnusedKeys);
 
   const rotationCountsByUid = new Map<string, number>();
   for (const row of recentRotations) {
@@ -496,6 +519,7 @@ export async function runScheduledChecks(
     dryRun,
     metrics: {
       unusedKeys,
+      freeUnusedKeys,
       expiringToday,
       abuseRefusals: refusedAudits.length,
       suspiciousRotationUids: suspiciousUids.length,

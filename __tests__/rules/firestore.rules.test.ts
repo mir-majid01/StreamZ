@@ -3136,3 +3136,85 @@ describe('admin-z-app compatibility & audit/lifecycle flows', () => {
     );
   });
 });
+
+describe('Link$terr free 24h key compatibility & isolation', () => {
+  it('allows subscriber activation and staff revocation of Worker-minted 24h Link$terr keys', async () => {
+    const now = Date.now();
+    const FREE_HASH = 'f'.repeat(64);
+    await seed('subscriptionKeys', FREE_HASH, {
+      keyHash: FREE_HASH,
+      status: 'UNUSED',
+      durationDays: 1,
+      durationMs: DAY,
+      createdAt: now - 5_000,
+      createdBy: 'linksterr-free',
+      batchId: 'linksterr-free-24h',
+      batchLabel: 'Free 24h (Link$terr)',
+    });
+
+    const userDb = alice();
+    await assertSucceeds(
+      runTransaction(userDb, async (tx) => {
+        const keyRef = doc(userDb, 'subscriptionKeys', FREE_HASH);
+        const userRef = doc(userDb, 'users', ALICE);
+        const devRef = doc(userDb, 'devices', `${ALICE}__inst-free1`);
+        tx.set(
+          keyRef,
+          {
+            status: 'ACTIVE',
+            uid: ALICE,
+            installationId: 'inst-free1',
+            activatedAt: now,
+            expiresAt: now + DAY,
+            lastValidatedAt: now,
+          },
+          { merge: true },
+        );
+        tx.set(userRef, {
+          uid: ALICE,
+          email: 'alice@example.com',
+          displayName: 'Alice',
+          photoURL: null,
+          status: 'active',
+          subscriptionId: FREE_HASH,
+          installationId: 'inst-free1',
+          activatedAt: now,
+          expiresAt: now + DAY,
+          lastLoginAt: now,
+          lastActiveAt: now,
+          appVersion: '2.3.14',
+          installationRotations: 0,
+          createdAt: now,
+        });
+        tx.set(devRef, {
+          uid: ALICE,
+          installationId: 'inst-free1',
+          deviceModel: 'Pixel 7',
+          appVersion: '2.3.14',
+          activatedAt: now,
+          rotatedAt: null,
+        });
+      }),
+    );
+
+    await assertSucceeds(
+      updateDoc(doc(staff('manager'), 'subscriptionKeys', FREE_HASH), {
+        status: 'REVOKED',
+        expiresAt: deleteField(),
+      }),
+    );
+  });
+
+  it('denies all client read/write access to freeKeySessions and freeKeyCooldowns', async () => {
+    const now = Date.now();
+    await seed('freeKeySessions', 'sess123', { status: 'STARTED', uid: ALICE, createdAt: now });
+    await seed('freeKeyCooldowns', `uid_${ALICE}`, { uid: ALICE, nextAllowedAt: now + DAY });
+
+    for (const db of [alice(), staff('admin'), staff('manager')]) {
+      await assertFails(getDoc(doc(db, 'freeKeySessions', 'sess123')));
+      await assertFails(setDoc(doc(db, 'freeKeySessions', 'sess456'), { status: 'PENDING', createdAt: now }));
+      await assertFails(getDoc(doc(db, 'freeKeyCooldowns', `uid_${ALICE}`)));
+      await assertFails(setDoc(doc(db, 'freeKeyCooldowns', `uid_${ALICE}`), { nextAllowedAt: 0 }));
+    }
+  });
+});

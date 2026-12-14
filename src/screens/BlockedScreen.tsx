@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Clock, CloudOff, KeyRound, ShieldX, MessageCircle, Mail, X, type LucideIcon } from 'lucide-react-native';
+import { Clock, CloudOff, ExternalLink, KeyRound, ShieldX, MessageCircle, Mail, X, type LucideIcon } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
@@ -19,6 +19,12 @@ import { BRAND } from '@/src/config/brand';
 import { signOut } from '@/src/firebase/auth/googleAuth';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { activate } from '@/src/firebase/subscriptions/api';
+import {
+  consumePendingFreeKey,
+  peekPendingFreeKey,
+  requestFreeKeyLaunchUrl,
+  subscribePendingFreeKey,
+} from '@/src/firebase/subscriptions/freeKey';
 import { formatKeyInput, looksPlausible } from '@/src/firebase/subscriptions/keyFormat';
 import {
   keyOutcomeMessage,
@@ -68,6 +74,81 @@ export const BlockedScreen = () => {
   const [keyInput, setKeyInput] = useState('');
   const [activating, setActivating] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [freeKeyBusy, setFreeKeyBusy] = useState(false);
+  const [freeKeyError, setFreeKeyError] = useState<string | null>(null);
+
+  const outcome = keyOutcomeOfGate(decision, access);
+  const headline = HEADLINES[outcome.state] ?? HEADLINES.default;
+  // Expiry is the one dead end the user can walk out of themselves: the account and its
+  // sign-in are intact and only the term ran out, so a new key is the whole remedy. Without
+  // this the screen offered "Try again" — which can only ever answer "expired" again — and
+  // "Sign out", so renewing meant leaving the app to reach support while already holding
+  // the replacement key.
+  const canRenew = outcome.state === 'EXPIRED' || outcome.state === 'REVOKED';
+
+  const activateKeyValue = useCallback(
+    async (value: string) => {
+      if (activating) return;
+      if (!looksPlausible(value)) {
+        setKeyError('Enter your complete 20-character access key.');
+        return;
+      }
+      setActivating(true);
+      setKeyError(null);
+      try {
+        const result = await activate(value);
+        if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
+          setKeyInput('');
+          setRenewOpen(false);
+          await refresh();
+          return;
+        }
+        setKeyError(keyOutcomeMessage(keyOutcomeOfActivateResult(result)));
+      } catch (e) {
+        setKeyError(keyOutcomeMessage(keyOutcomeOfThrown(e)));
+      } finally {
+        setActivating(false);
+      }
+    },
+    [activating, refresh],
+  );
+
+  const onGetFreeKey = useCallback(async () => {
+    if (freeKeyBusy || activating) return;
+    setFreeKeyBusy(true);
+    setFreeKeyError(null);
+    const result = await requestFreeKeyLaunchUrl();
+    if (!result.ok) {
+      setFreeKeyError(result.message);
+      setFreeKeyBusy(false);
+      return;
+    }
+    try {
+      await Linking.openURL(result.launchUrl);
+    } catch {
+      setFreeKeyError('Could not open your browser. Please try again.');
+    } finally {
+      setFreeKeyBusy(false);
+    }
+  }, [freeKeyBusy, activating]);
+
+  useEffect(() => {
+    if (integrityTampered || !canRenew) return;
+    const consumeAndActivate = () => {
+      const pending = consumePendingFreeKey();
+      if (!pending) return;
+      const formatted = formatKeyInput(pending);
+      setKeyInput(formatted);
+      setKeyError(null);
+      setFreeKeyError(null);
+      setRenewOpen(true);
+      void activateKeyValue(formatted);
+    };
+    if (peekPendingFreeKey()) consumeAndActivate();
+    return subscribePendingFreeKey((next) => {
+      if (next) consumeAndActivate();
+    });
+  }, [integrityTampered, canRenew, activateKeyValue]);
 
   if (integrityTampered) {
     return (
@@ -90,15 +171,6 @@ export const BlockedScreen = () => {
     );
   }
 
-  const outcome = keyOutcomeOfGate(decision, access);
-  const headline = HEADLINES[outcome.state] ?? HEADLINES.default;
-  // Expiry is the one dead end the user can walk out of themselves: the account and its
-  // sign-in are intact and only the term ran out, so a new key is the whole remedy. Without
-  // this the screen offered "Try again" — which can only ever answer "expired" again — and
-  // "Sign out", so renewing meant leaving the app to reach support while already holding
-  // the replacement key.
-  const canRenew = outcome.state === 'EXPIRED' || outcome.state === 'REVOKED';
-
   const onRetry = async () => {
     if (retrying) return;
     setRetrying(true);
@@ -107,27 +179,7 @@ export const BlockedScreen = () => {
   };
 
   const onActivateNewKey = async () => {
-    if (activating) return;
-    if (!looksPlausible(keyInput)) {
-      setKeyError('Enter your complete 20-character access key.');
-      return;
-    }
-    setActivating(true);
-    setKeyError(null);
-    try {
-      const result = await activate(keyInput);
-      if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
-        setKeyInput('');
-        setRenewOpen(false);
-        await refresh();
-        return;
-      }
-      setKeyError(keyOutcomeMessage(keyOutcomeOfActivateResult(result)));
-    } catch (e) {
-      setKeyError(keyOutcomeMessage(keyOutcomeOfThrown(e)));
-    } finally {
-      setActivating(false);
-    }
+    await activateKeyValue(keyInput);
   };
 
   return (
@@ -148,13 +200,36 @@ export const BlockedScreen = () => {
 
         <VStack space="sm" className="px-8">
           {canRenew ? (
-            <StreamZButton
-              label="Enter a new key"
-              onPress={() => {
-                setKeyError(null);
-                setRenewOpen(true);
-              }}
-            />
+            <>
+              <StreamZButton
+                label="Enter a new key"
+                onPress={() => {
+                  setKeyError(null);
+                  setRenewOpen(true);
+                }}
+              />
+              <Pressable
+                onPress={() => void onGetFreeKey()}
+                disabled={freeKeyBusy || activating}
+                accessibilityRole="button"
+                accessibilityLabel="Get free 24-hour key"
+                style={[styles.freeKeyBtn, (freeKeyBusy || activating) && styles.submitDisabled]}
+              >
+                {freeKeyBusy ? (
+                  <ActivityIndicator color="#E50914" size="small" />
+                ) : (
+                  <ExternalLink size={16} color="#E50914" />
+                )}
+                <Text size="sm" bold className="text-white">
+                  {freeKeyBusy ? 'Opening Link$terr…' : 'Get Free 24h Key'}
+                </Text>
+              </Pressable>
+              {freeKeyError ? (
+                <Text size="xs" style={{ color: '#F87171', textAlign: 'center' }}>
+                  {freeKeyError}
+                </Text>
+              ) : null}
+            </>
           ) : null}
           <StreamZButton
             variant={canRenew ? 'ghost' : 'accent'}
@@ -300,6 +375,18 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     paddingVertical: 13,
     alignItems: 'center',
+  },
+  freeKeyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.45)',
+    backgroundColor: 'rgba(229,9,20,0.1)',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
   },
   submitDisabled: {
     opacity: 0.45,

@@ -25,6 +25,20 @@ import {
   validateImageDataUrl,
   validateModelSelection,
 } from '../dist/aiService.js';
+import {
+  FREE_KEY_ACTOR,
+  FREE_KEY_BATCH_ID,
+  FREE_KEY_BATCH_LABEL,
+  getFreeKeyAdminOverview,
+  handleFreeKeyClaimPage,
+  handleFreeKeyGo,
+  handleFreeKeyMint,
+  revokeFreeSubscriptionKey,
+  shortenWithLinksterrApi,
+  startFreeKeySession,
+  updateFreeKeyConfig,
+  validatePublicHttpsUrl,
+} from '../dist/freeKey.js';
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -465,4 +479,372 @@ test('Worker security headers, unauth /ai-chat rejection, and console HTML escap
     baseEnv,
   );
   assert.equal(aiUnauth.status, 401);
+});
+
+function createInMemoryFirestoreFetch(initialDocs = {}, extraHandler = null) {
+  const docs = new Map();
+  let autoId = 0;
+  let version = 1;
+  const encode = (v) => encodeValue(v);
+  const encodeFields = (obj) => {
+    const fields = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) fields[k] = encode(v);
+    }
+    return fields;
+  };
+  const decodeFields = (fields = {}) => {
+    const out = {};
+    for (const [k, v] of Object.entries(fields)) out[k] = decodeValue(v);
+    return out;
+  };
+  for (const [path, obj] of Object.entries(initialDocs)) {
+    docs.set(path, { data: { ...obj }, updateTime: `2026-12-14T14:00:00.${String(version++).padStart(6, '0')}Z` });
+  }
+  const extractDocPath = (u) => {
+    const m = u.match(/\/databases\/\(default\)\/documents\/([^:?]+)/);
+    return m ? m[1] : null;
+  };
+  const fetchFn = async (url, init = {}) => {
+    const u = String(url);
+    if (extraHandler) {
+      const handled = await extraHandler(u, init, docs);
+      if (handled) return handled;
+    }
+    if (u === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'mock-sa', expires_in: 3600 }), { status: 200 });
+    }
+    if (u.includes(':runAggregationQuery')) {
+      const body = JSON.parse(init.body);
+      const q = body.structuredAggregationQuery.structuredQuery;
+      const coll = q.from[0].collectionId;
+      let count = 0;
+      for (const [p, entry] of docs.entries()) {
+        if (!p.startsWith(`${coll}/`) || p.slice(coll.length + 1).includes('/')) continue;
+        const filter = q.where?.fieldFilter;
+        if (!filter || entry.data[filter.field.fieldPath] === decodeValue(filter.value)) count += 1;
+      }
+      return new Response(JSON.stringify([{ result: { aggregateFields: { total: { integerValue: String(count) } } } }]), { status: 200 });
+    }
+    if (u.includes(':runQuery')) {
+      const body = JSON.parse(init.body);
+      const q = body.structuredQuery;
+      const coll = q.from[0].collectionId;
+      const rows = [];
+      for (const [p, entry] of docs.entries()) {
+        if (!p.startsWith(`${coll}/`) || p.slice(coll.length + 1).includes('/')) continue;
+        const filter = q.where?.fieldFilter;
+        if (filter && entry.data[filter.field.fieldPath] !== decodeValue(filter.value)) continue;
+        rows.push({
+          document: {
+            name: `projects/streamz-c98b9/databases/(default)/documents/${p}`,
+            fields: encodeFields(entry.data),
+          },
+        });
+      }
+      return new Response(JSON.stringify(rows.length ? rows : [{}]), { status: 200 });
+    }
+    const docPath = extractDocPath(u);
+    const method = init.method || 'GET';
+    if (docPath && method === 'GET') {
+      const entry = docs.get(docPath);
+      if (!entry) return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+      return new Response(
+        JSON.stringify({ name: docPath, fields: encodeFields(entry.data), updateTime: entry.updateTime }),
+        { status: 200 },
+      );
+    }
+    if (docPath && method === 'PATCH') {
+      const parsedUrl = new URL(u);
+      const existing = docs.get(docPath);
+      const existsCond = parsedUrl.searchParams.get('currentDocument.exists');
+      if (existsCond === 'false' && existing) {
+        return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
+      }
+      if (existsCond === 'true' && !existing) {
+        return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+      }
+      const updateTimeCond = parsedUrl.searchParams.get('currentDocument.updateTime');
+      if (updateTimeCond && (!existing || existing.updateTime !== updateTimeCond)) {
+        return new Response(JSON.stringify({ error: { status: 'FAILED_PRECONDITION' } }), { status: 412 });
+      }
+      const body = JSON.parse(init.body);
+      const incoming = decodeFields(body.fields);
+      const merged = existing ? { ...existing.data, ...incoming } : { ...incoming };
+      const nextTime = `2026-12-14T14:00:00.${String(version++).padStart(6, '0')}Z`;
+      docs.set(docPath, { data: merged, updateTime: nextTime });
+      return new Response(JSON.stringify({ name: docPath, fields: encodeFields(merged), updateTime: nextTime }), { status: 200 });
+    }
+    if (docPath && method === 'POST') {
+      const id = `auto-${++autoId}`;
+      const body = JSON.parse(init.body);
+      const fullPath = `${docPath}/${id}`;
+      docs.set(fullPath, { data: decodeFields(body.fields), updateTime: `2026-12-14T14:00:00.${String(version++).padStart(6, '0')}Z` });
+      return new Response(JSON.stringify({ name: `projects/streamz-c98b9/databases/(default)/documents/${fullPath}` }), { status: 200 });
+    }
+    throw new Error(`Unexpected mock fetch: ${method} ${u}`);
+  };
+  return { docs, fetchFn };
+}
+
+test('Free key URL validator blocks insecure/private/self-origin URLs', () => {
+  assert.equal(validatePublicHttpsUrl('https://linksterr.com/abc123', { disallowOrigin: 'https://w.test' }), 'https://linksterr.com/abc123');
+  assert.throws(() => validatePublicHttpsUrl('http://linksterr.com/abc'), /https:\/\//);
+  assert.throws(() => validatePublicHttpsUrl('https://localhost/abc'), /Private/);
+  assert.throws(() => validatePublicHttpsUrl('https://127.0.0.1/abc'), /Private/);
+  assert.throws(() => validatePublicHttpsUrl('https://w.test/free-key/claim', { disallowOrigin: 'https://w.test' }), /same Worker/);
+  assert.equal(
+    validatePublicHttpsUrl('https://linksterr.com/api?api={apiKey}&url={url}', { allowPlaceholders: true }),
+    'https://linksterr.com/api?api={apiKey}&url={url}',
+  );
+});
+
+test('Free key static Link$terr flow enforces cookie, min wait, schema compatibility, refresh cache, and 20h cooldown', async () => {
+  const { docs, fetchFn } = createInMemoryFirestoreFetch({
+    'notificationState/freeKeyConfig': {
+      enabled: true,
+      shortenerUrl: 'https://linksterr.com/test-static',
+      apiEndpointTemplate: '',
+      apiKey: '',
+      durationHours: 24,
+      cooldownHours: 20,
+      minWaitSeconds: 10,
+    },
+  });
+
+  // 1. Direct claim bookmark without session cookie is refused.
+  const directClaim = await handleFreeKeyClaimPage(new Request('https://w.test/free-key/claim'), baseEnv, fetchFn);
+  assert.equal(directClaim.status, 403);
+
+  // 2. Start session from app.
+  const startReq = new Request('https://w.test/free-key/start-session', {
+    method: 'POST',
+    headers: { 'CF-Connecting-IP': '203.0.113.9' },
+  });
+  const started = await startFreeKeySession(
+    startReq,
+    baseEnv,
+    { uid: 'user-free-1', email: 'viewer@example.com' },
+    'inst-device-001',
+    fetchFn,
+  );
+  assert.equal(started.status, 200);
+  assert.equal(started.body.mode, 'static');
+  const launchUrl = String(started.body.launchUrl);
+  assert.ok(launchUrl.startsWith('https://w.test/free-key/go?s='));
+
+  // 3. Browser opens /free-key/go -> 302 to Link$terr with signed HttpOnly cookie.
+  const goRes = await handleFreeKeyGo(
+    new Request(launchUrl, { headers: { 'CF-Connecting-IP': '203.0.113.9' } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(goRes.status, 302);
+  assert.equal(goRes.location, 'https://linksterr.com/test-static');
+  const sessCookie = goRes.cookies[0].split(';')[0];
+  assert.match(sessCookie, /^sz_fk_sess=/);
+
+  // Replaying launch link is rejected.
+  const goReplay = await handleFreeKeyGo(new Request(launchUrl), baseEnv, fetchFn);
+  assert.equal(goReplay.status, 400);
+
+  // Extract sessionId from docs to test static mode rejection without cookie.
+  const sessionEntry = [...docs.entries()].find(([k]) => k.startsWith('freeKeySessions/'));
+  const sessionId = sessionEntry[1].data.sessionId;
+  const noCookieStaticMint = await handleFreeKeyMint(
+    new Request('https://w.test/free-key/mint', { method: 'POST' }),
+    baseEnv,
+    sessionId,
+    fetchFn,
+  );
+  assert.equal(noCookieStaticMint.status, 403);
+
+  // 4. Attempting to mint before minWaitSeconds elapses returns 429 TOO_FAST.
+  const tooFast = await handleFreeKeyMint(
+    new Request('https://w.test/free-key/mint', {
+      method: 'POST',
+      headers: { Cookie: sessCookie, 'CF-Connecting-IP': '203.0.113.9' },
+    }),
+    baseEnv,
+    null,
+    fetchFn,
+  );
+  assert.equal(tooFast.status, 429);
+  assert.equal(tooFast.body.code, 'TOO_FAST');
+
+  // Advance session minClaimAt into the past to simulate completing Link$terr timer.
+  sessionEntry[1].data.minClaimAt = Date.now() - 1000;
+
+  // 5. Claim page renders auto-mint HTML without exposing static sessionId.
+  const claimHtmlRes = await handleFreeKeyClaimPage(
+    new Request('https://w.test/free-key/claim', { headers: { Cookie: sessCookie } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(claimHtmlRes.status, 200);
+  assert.ok(!(claimHtmlRes.html.includes(sessionId)));
+
+  // 6. Mint succeeds and writes strict admin-z-app + firestore.rules schema.
+  const mintRes = await handleFreeKeyMint(
+    new Request('https://w.test/free-key/mint', {
+      method: 'POST',
+      headers: { Cookie: sessCookie, 'CF-Connecting-IP': '203.0.113.9' },
+    }),
+    baseEnv,
+    null,
+    fetchFn,
+  );
+  assert.equal(mintRes.status, 200);
+  const plaintextKey = String(mintRes.body.key);
+  assert.match(plaintextKey, /^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/);
+  assert.equal(mintRes.body.deepLink, `streamz://activate?key=${encodeURIComponent(plaintextKey)}`);
+  const lastCookie = mintRes.cookies[0].split(';')[0];
+  const expectedHash = await sha256Hex(plaintextKey);
+
+  const keyDoc = docs.get(`subscriptionKeys/${expectedHash}`).data;
+  assert.deepEqual(Object.keys(keyDoc).sort(), [
+    'batchId',
+    'batchLabel',
+    'createdAt',
+    'createdBy',
+    'durationDays',
+    'durationMs',
+    'keyHash',
+    'status',
+  ]);
+  assert.equal(keyDoc.keyHash, expectedHash);
+  assert.equal(keyDoc.status, 'UNUSED');
+  assert.equal(keyDoc.durationDays, 1);
+  assert.equal(keyDoc.durationMs, 86_400_000);
+  assert.equal(keyDoc.createdBy, FREE_KEY_ACTOR);
+  assert.equal(keyDoc.batchId, FREE_KEY_BATCH_ID);
+  assert.equal(keyDoc.batchLabel, FREE_KEY_BATCH_LABEL);
+
+  const lifecycleEntry = [...docs.entries()].find(([k]) => k.startsWith(`subscriptionKeys/${expectedHash}/lifecycle/`));
+  assert.ok(lifecycleEntry);
+  assert.equal(lifecycleEntry[1].data.type, 'created');
+  const auditEntry = [...docs.entries()].find(([k]) => k.startsWith('adminAudit/'));
+  assert.ok(auditEntry);
+  assert.equal(auditEntry[1].data.action, 'generateKeys');
+  assert.equal(auditEntry[1].data.targetType, 'key');
+  assert.deepEqual(auditEntry[1].data.after, { count: '1', durationMs: '86400000', status: 'UNUSED' });
+
+  // 7. Refreshing claim page with encrypted last-key cookie returns same key without minting a second one.
+  const refreshPage = await handleFreeKeyClaimPage(
+    new Request('https://w.test/free-key/claim', { headers: { Cookie: `${sessCookie}; ${lastCookie}` } }),
+    baseEnv,
+    fetchFn,
+  );
+  assert.equal(refreshPage.status, 200);
+  assert.ok(refreshPage.html.includes(plaintextKey));
+  const totalKeys = [...docs.keys()].filter((k) => /^subscriptionKeys\/[0-9a-f]{64}$/.test(k)).length;
+  assert.equal(totalKeys, 1);
+
+  // 8. Second claim attempt within 20h cooldown is blocked immediately on start-session.
+  const blockedAgain = await startFreeKeySession(
+    new Request('https://w.test/free-key/start-session', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.9' },
+    }),
+    baseEnv,
+    { uid: 'user-free-1', email: 'viewer@example.com' },
+    'inst-device-001',
+    fetchFn,
+  );
+  assert.equal(blockedAgain.status, 429);
+  assert.equal(blockedAgain.body.code, 'COOLDOWN_ACTIVE');
+
+  // 9. Admin overview & revoke reflect accurate counts and audit logs.
+  const overview = await getFreeKeyAdminOverview(baseEnv, 'https://w.test', fetchFn);
+  assert.equal(overview.destinationUrl, 'https://w.test/free-key/claim');
+  assert.equal(overview.metrics.totalFreeKeys, 1);
+  assert.equal(overview.metrics.unusedFreeKeys, 1);
+  assert.equal(overview.metrics.mintedLast24h, 1);
+  assert.equal(overview.metrics.startedSessionsLast24h, 1);
+  assert.equal(overview.metrics.claimedSessionsLast24h, 1);
+  assert.equal(overview.metrics.conversionRatePct, 100);
+
+  const revoked = await revokeFreeSubscriptionKey(baseEnv, expectedHash, 'admin@example.com', fetchFn);
+  assert.equal(revoked.revoked, true);
+  assert.equal(docs.get(`subscriptionKeys/${expectedHash}`).data.status, 'REVOKED');
+});
+
+test('Free key hybrid API mode shortens unique destination URL and config masks API key', async () => {
+  const { fetchFn } = createInMemoryFirestoreFetch({}, async (u) => {
+    if (u.startsWith('https://linksterr.com/api?')) {
+      return new Response(JSON.stringify({ shortenedUrl: 'https://linksterr.com/dyn999' }), { status: 200 });
+    }
+    return null;
+  });
+
+  const saved = await updateFreeKeyConfig(
+    baseEnv,
+    {
+      enabled: true,
+      shortenerUrl: 'https://linksterr.com/fallback',
+      apiEndpointTemplate: 'https://linksterr.com/api?api={apiKey}&url={url}',
+      apiKey: 'linksterr-secret-token-12345',
+      durationHours: 24,
+      cooldownHours: 20,
+      minWaitSeconds: 0,
+      actor: 'admin@test',
+      workerOrigin: 'https://w.test',
+    },
+    fetchFn,
+  );
+  assert.equal(saved.apiKeyConfigured, true);
+  assert.ok(!saved.maskedApiKey.includes('secret-token'));
+
+  const shortened = await shortenWithLinksterrApi(
+    {
+      enabled: true,
+      shortenerUrl: saved.shortenerUrl,
+      apiEndpointTemplate: saved.apiEndpointTemplate,
+      apiKey: 'linksterr-secret-token-12345',
+      durationHours: 24,
+      cooldownHours: 20,
+      minWaitSeconds: 0,
+      updatedAt: null,
+      updatedBy: null,
+    },
+    'https://w.test/free-key/claim?token=abc',
+    fetchFn,
+  );
+  assert.equal(shortened, 'https://linksterr.com/dyn999');
+
+  // Unauth /free-key/start-session and /free-key/admin/overview reject cleanly.
+  const unauthStart = await worker.fetch(
+    new Request('https://w.test/free-key/start-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ installationId: 'inst-12345' }),
+    }),
+    baseEnv,
+  );
+  assert.equal(unauthStart.status, 401);
+  const unauthOverview = await worker.fetch(new Request('https://w.test/free-key/admin/overview'), baseEnv);
+  assert.equal(unauthOverview.status, 401);
+});
+
+test('runScheduledChecks subtracts unused free keys from manual stock alert count', async () => {
+  const nowMs = Date.UTC(2026, 11, 14, 15, 0, 0);
+  const { fetchFn } = createInMemoryFirestoreFetch({
+    'config/notificationState': {
+      lastAnnouncedVersion: '2.3.14',
+      lastKeysStockAlertAt: nowMs - 24 * 3600_000,
+    },
+    'releasePolicy/latest': { latestVersion: '2.3.14' },
+    [`subscriptionKeys/${'1'.repeat(64)}`]: { status: 'UNUSED', batchId: 'manual-batch', createdAt: nowMs },
+    [`subscriptionKeys/${'2'.repeat(64)}`]: { status: 'UNUSED', batchId: FREE_KEY_BATCH_ID, createdAt: nowMs },
+    [`subscriptionKeys/${'3'.repeat(64)}`]: { status: 'UNUSED', batchId: FREE_KEY_BATCH_ID, createdAt: nowMs },
+  }, async (u) => {
+    if (u.endsWith('/messages:send')) {
+      return new Response(JSON.stringify({ name: 'msg-1' }), { status: 200 });
+    }
+    return null;
+  });
+
+  const res = await runScheduledChecks(baseEnv, { nowMs, fetchFn, dryRun: true });
+  assert.equal(res.metrics.unusedKeys, 1);
+  assert.equal(res.metrics.freeUnusedKeys, 2);
 });

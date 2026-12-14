@@ -1430,8 +1430,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Holds server-only secrets such as `notificationState/aiConfig` (accessed via Worker OAuth).
+    // Holds server-only secrets such as `notificationState/aiConfig` and
+    // `notificationState/freeKeyConfig` (accessed via Worker OAuth).
     match /notificationState/{docId} {
+      allow read, write: if false;
+    }
+
+    // Server-only Link$terr free-key claim sessions and cooldown locks (Worker OAuth only).
+    match /freeKeySessions/{docId} {
+      allow read, write: if false;
+    }
+
+    match /freeKeyCooldowns/{docId} {
       allow read, write: if false;
     }
 

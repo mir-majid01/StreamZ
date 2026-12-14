@@ -198,6 +198,60 @@ export function renderConsoleHtml(projectId: string): string {
       </div>
       <div id="vipKeysList" class="grid-stats"></div>
     </div>
+
+    <div class="card">
+      <h2>4. Free 24h Key (Link$terr) &amp; User Monitor</h2>
+      <label>
+        Destination URL (paste this inside Link$terr)
+        <div class="actions">
+          <input id="fkDestUrl" type="text" readonly placeholder="Click Load Free Key Stats" style="flex:1;min-width:220px" />
+          <button id="fkCopyDestBtn" type="button" class="secondary">Copy URL</button>
+        </div>
+      </label>
+      <div class="row">
+        <label>
+          Free Key System Status
+          <select id="fkEnabled">
+            <option value="true">Enabled</option>
+            <option value="false">Paused</option>
+          </select>
+        </label>
+        <label>
+          Key Duration (hours, 1–24)
+          <input id="fkDurationHours" type="number" min="1" max="24" value="24" />
+        </label>
+      </div>
+      <label>
+        Static Link$terr Short URL (recommended default)
+        <input id="fkShortenerUrl" type="url" placeholder="https://linksterr.com/your-code" />
+      </label>
+      <div class="row">
+        <label>
+          Cooldown per User/IP (hours)
+          <input id="fkCooldownHours" type="number" min="0" max="168" value="20" />
+        </label>
+        <label>
+          Min Wait Check (seconds)
+          <input id="fkMinWaitSec" type="number" min="0" max="300" value="10" />
+        </label>
+      </div>
+      <label>
+        Optional Link$terr API Template (leave empty for static URL mode)
+        <input id="fkApiTemplate" type="text" placeholder="https://linksterr.com/api?api={apiKey}&amp;url={url}" />
+      </label>
+      <label>
+        Optional Link$terr API Key <span id="fkApiStatus" style="color:#9898a6"></span>
+        <input id="fkApiKey" type="password" placeholder="Leave blank to keep existing API key" autocomplete="off" />
+      </label>
+      <div class="actions">
+        <button id="fkSaveBtn" type="button">Save Link$terr Config</button>
+        <button id="fkRefreshBtn" type="button" class="secondary">Load Free Key Stats</button>
+        <button id="fkClearApiBtn" type="button" class="secondary">Clear API Key</button>
+      </div>
+      <div id="fkOut" class="status"></div>
+      <div id="fkStats" class="grid-stats"></div>
+      <div id="fkKeysList" class="grid-stats"></div>
+    </div>
   </div>
 
   <script>
@@ -370,6 +424,146 @@ export function renderConsoleHtml(projectId: string): string {
         show(vipOut, true, res);
       } catch (e) {
         show(vipOut, false, e.message);
+      }
+    };
+
+    const fkOut = document.getElementById('fkOut');
+    const fkStats = document.getElementById('fkStats');
+    const fkKeysList = document.getElementById('fkKeysList');
+    const fkDestUrl = document.getElementById('fkDestUrl');
+    const fkApiStatus = document.getElementById('fkApiStatus');
+
+    function renderFkStats(metrics) {
+      const items = [
+        ['Total Free Keys', metrics.totalFreeKeys ?? 0],
+        ['Unused (Pending)', metrics.unusedFreeKeys ?? 0],
+        ['Active Free Keys', metrics.activeFreeKeys ?? 0],
+        ['Expired / Revoked', metrics.expiredOrRevokedFreeKeys ?? 0],
+        ['Minted (24h)', metrics.mintedLast24h ?? 0],
+        ['Activated (24h)', metrics.activatedLast24h ?? 0],
+        ['Link Starts (24h)', metrics.startedSessionsLast24h ?? 0],
+        ['Conversion (24h)', (metrics.conversionRatePct ?? 0) + '%'],
+        ['New Free Users (24h)', metrics.newFreeUsersLast24h ?? 0],
+        ['Active Free Users', metrics.activeFreeUsers ?? 0],
+      ];
+      fkStats.replaceChildren();
+      for (const [label, value] of items) {
+        const box = document.createElement('div');
+        box.className = 'stat';
+        const small = document.createElement('small');
+        small.textContent = String(label);
+        const strong = document.createElement('strong');
+        strong.textContent = String(value);
+        box.append(small, strong);
+        fkStats.append(box);
+      }
+    }
+
+    function renderFkKeys(keys) {
+      fkKeysList.replaceChildren();
+      for (const k of (keys || []).slice(0, 12)) {
+        const box = document.createElement('div');
+        box.className = 'stat';
+        const top = document.createElement('small');
+        top.textContent = (k.status || 'UNUSED') + ' · ' + (k.email || (k.uid ? k.uid.slice(0, 10) : 'unbound'));
+        const idEl = document.createElement('strong');
+        idEl.style.fontSize = '12px';
+        idEl.textContent = (k.keyId || '').slice(0, 14) + '…';
+        box.append(top, idEl);
+        if (k.expiresAt) {
+          const exp = document.createElement('small');
+          exp.style.marginTop = '4px';
+          exp.textContent = 'Exp: ' + new Date(k.expiresAt).toLocaleString();
+          box.append(exp);
+        }
+        if (k.status !== 'REVOKED') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'secondary';
+          btn.style.marginTop = '8px';
+          btn.style.padding = '5px 8px';
+          btn.style.fontSize = '11px';
+          btn.textContent = 'Revoke';
+          btn.onclick = async () => {
+            try {
+              await callApi('/free-key/admin/revoke', 'POST', { keyId: k.keyId });
+              await loadFreeKeyOverview();
+            } catch (err) {
+              show(fkOut, false, err.message);
+            }
+          };
+          box.append(btn);
+        }
+        fkKeysList.append(box);
+      }
+    }
+
+    async function loadFreeKeyOverview() {
+      const res = await callApi('/free-key/admin/overview', 'GET');
+      fkDestUrl.value = res.destinationUrl || (location.origin + '/free-key/claim');
+      if (res.config) {
+        document.getElementById('fkEnabled').value = res.config.enabled ? 'true' : 'false';
+        document.getElementById('fkShortenerUrl').value = res.config.shortenerUrl || '';
+        document.getElementById('fkApiTemplate').value = res.config.apiEndpointTemplate || '';
+        document.getElementById('fkDurationHours').value = String(res.config.durationHours ?? 24);
+        document.getElementById('fkCooldownHours').value = String(res.config.cooldownHours ?? 20);
+        document.getElementById('fkMinWaitSec').value = String(res.config.minWaitSeconds ?? 10);
+        fkApiStatus.textContent = res.config.apiKeyConfigured
+          ? '(configured: ' + (res.config.maskedApiKey || 'hidden') + ')'
+          : '(not set — using static URL)';
+      }
+      renderFkStats(res.metrics || {});
+      renderFkKeys(res.recentKeys || []);
+    }
+
+    document.getElementById('fkCopyDestBtn').onclick = () => {
+      const val = fkDestUrl.value || (location.origin + '/free-key/claim');
+      fkDestUrl.value = val;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val).then(() => show(fkOut, true, 'Copied destination URL: ' + val));
+      } else {
+        show(fkOut, true, 'Destination URL: ' + val);
+      }
+    };
+
+    document.getElementById('fkRefreshBtn').onclick = async () => {
+      try {
+        await loadFreeKeyOverview();
+        show(fkOut, true, 'Loaded free key config and live metrics.');
+      } catch (e) {
+        show(fkOut, false, e.message);
+      }
+    };
+
+    document.getElementById('fkSaveBtn').onclick = async () => {
+      try {
+        const payload = {
+          enabled: document.getElementById('fkEnabled').value === 'true',
+          shortenerUrl: document.getElementById('fkShortenerUrl').value.trim(),
+          apiEndpointTemplate: document.getElementById('fkApiTemplate').value.trim(),
+          durationHours: Number(document.getElementById('fkDurationHours').value) || 24,
+          cooldownHours: Number(document.getElementById('fkCooldownHours').value),
+          minWaitSeconds: Number(document.getElementById('fkMinWaitSec').value),
+        };
+        const apiKeyVal = document.getElementById('fkApiKey').value.trim();
+        if (apiKeyVal) payload.apiKey = apiKeyVal;
+        const res = await callApi('/free-key/admin/config', 'PUT', payload);
+        document.getElementById('fkApiKey').value = '';
+        show(fkOut, true, 'Saved Link$terr config.\nDestination URL: ' + res.destinationUrl);
+        await loadFreeKeyOverview();
+      } catch (e) {
+        show(fkOut, false, e.message);
+      }
+    };
+
+    document.getElementById('fkClearApiBtn').onclick = async () => {
+      try {
+        await callApi('/free-key/admin/config', 'PUT', { clearApiKey: true });
+        document.getElementById('fkApiKey').value = '';
+        show(fkOut, true, 'Cleared Link$terr API key (switched to static URL mode).');
+        await loadFreeKeyOverview();
+      } catch (e) {
+        show(fkOut, false, e.message);
       }
     };
   </script>
