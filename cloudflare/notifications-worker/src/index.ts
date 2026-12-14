@@ -33,7 +33,6 @@ import {
   authorizeAdminRequest,
   extractBearerToken,
   getGoogleAccessToken,
-  timingSafeEqualSecret,
   verifyFirebaseIdToken,
 } from './googleAuth.js';
 import {
@@ -202,32 +201,6 @@ export default {
         // A non-2xx response asks Telegram to retry delivery.
         console.error('[worker] /telegram/webhook error:', err);
         return json({ error: 'Telegram update processing failed' }, 500);
-      }
-    }
-
-    if (request.method === 'POST' && path === '/telegram/diagnose') {
-      const authorized = await timingSafeEqualSecret(
-        request.headers.get('X-Diagnostic-Key'),
-        env.TELEGRAM_DIAGNOSTIC_KEY,
-      );
-      if (!authorized) return json({ error: 'Unauthorized' }, 401);
-      try {
-        const overview = await getTelegramAdminOverview(env);
-        return json({
-          ok: true,
-          configured: overview.configured,
-          publishingGloballyEnabled: overview.publishingGloballyEnabled,
-          channelId: overview.channelId,
-          botUsername: overview.botUsername,
-          memberCount: overview.memberCount,
-          webhookUrl: overview.webhookUrl,
-          lastError: overview.lastError,
-          config: overview.config,
-          posts: overview.posts,
-        });
-      } catch (err) {
-        console.error('[worker] /telegram/diagnose error:', err);
-        return json({ error: 'Diagnostic failed' }, 502);
       }
     }
 

@@ -39,7 +39,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           TELEGRAM_METRICS_SALT: ${{ secrets.TELEGRAM_METRICS_SALT }}
-          TELEGRAM_DIAGNOSTIC_KEY: ${{ secrets.TELEGRAM_DIAGNOSTIC_KEY }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "Cloudflare secrets not set in GitHub Actions; skipping Telegram secret sync."
@@ -59,7 +58,4 @@ jobs:
             printf '%s' "$TELEGRAM_METRICS_SALT" | npx wrangler secret put TELEGRAM_METRICS_SALT
           else
             echo "TELEGRAM_METRICS_SALT not set; leaving Worker secret unchanged."
-          fi
-          if [ -n "$TELEGRAM_DIAGNOSTIC_KEY" ]; then
-            printf '%s' "$TELEGRAM_DIAGNOSTIC_KEY" | npx wrangler secret put TELEGRAM_DIAGNOSTIC_KEY
           fi

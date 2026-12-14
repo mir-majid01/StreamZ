@@ -17,7 +17,6 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_METRICS_SALT?: string;
-  TELEGRAM_DIAGNOSTIC_KEY?: string;
   TELEGRAM_PUBLISHING_ENABLED?: string;
   TELEGRAM_CHANNEL_ID?: string;
   TELEGRAM_BOT_USERNAME?: string;
