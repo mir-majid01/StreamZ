@@ -12,9 +12,11 @@ export {
   getMonotonicUptimeMs,
   inspectApk,
   readSealedEnvConfig,
+  requestPlayIntegrityToken,
   startNativeDownloadKeepAlive,
   stopNativeDownloadKeepAlive,
   type ApkMeasurements,
+  type PlayIntegrityTokenResult,
   type RuntimeIntegrityReport,
   type SealedEnvConfig,
 } from '../../modules/apk-integrity/src';

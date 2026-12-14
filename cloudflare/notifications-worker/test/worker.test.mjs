@@ -43,6 +43,13 @@ import {
   updateFreeKeyConfig,
   validatePublicHttpsUrl,
 } from '../dist/freeKey.js';
+import {
+  hexToBase64Url,
+  issuePlayIntegrityNonce,
+  updatePlayIntegrityConfig,
+  verifyPlayIntegrityNonce,
+  verifyPlayIntegritySubmission,
+} from '../dist/playIntegrity.js';
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -881,4 +888,88 @@ test('All inline HTML <script> blocks parse with zero JS syntax errors and /admi
   const body = await okStatus.json();
   assert.equal(body.ok, true);
   assert.equal(body.role, 'admin');
+});
+
+test('Play Integrity nonce, cert digest conversion, monitor vs enforce, and replay guard', async () => {
+  const sampleHex = 'aa'.repeat(32);
+  const expectedB64Url = Buffer.from(sampleHex, 'hex').toString('base64url');
+  assert.equal(hexToBase64Url('AA:'.repeat(31) + 'AA'), expectedB64Url);
+
+  const nonce = await issuePlayIntegrityNonce(baseEnv, { uid: 'u-pi-1', purpose: 'free-key' });
+  assert.match(nonce, /^[A-Za-z0-9_-]{16,500}$/);
+  assert.equal((await verifyPlayIntegrityNonce(baseEnv, nonce, 'u-pi-1')).valid, true);
+  assert.equal((await verifyPlayIntegrityNonce(baseEnv, nonce, 'u-other')).valid, false);
+  assert.equal((await verifyPlayIntegrityNonce(baseEnv, `${nonce}x`, 'u-pi-1')).valid, false);
+
+  const { docs, fetchFn } = createInMemoryFirestoreFetch({}, async (u, init) => {
+    if (u.includes('playintegrity.googleapis.com/v1/stream.z:decodeIntegrityToken')) {
+      const reqBody = JSON.parse(init.body);
+      const isGood = reqBody.integrityToken === 'good-token';
+      return new Response(
+        JSON.stringify({
+          tokenPayloadExternal: {
+            requestDetails: {
+              requestPackageName: 'stream.z',
+              nonce,
+              timestampMillis: String(Date.now()),
+            },
+            appIntegrity: {
+              appRecognitionVerdict: isGood ? 'UNRECOGNIZED_VERSION' : 'UNEVALUATED',
+              certificateSha256Digest: [isGood ? expectedB64Url : Buffer.from('bb'.repeat(32), 'hex').toString('base64url')],
+            },
+            deviceIntegrity: {
+              deviceRecognitionVerdict: isGood ? ['MEETS_DEVICE_INTEGRITY'] : [],
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return null;
+  });
+
+  // Monitor mode allows missing token while recording stats.
+  await updatePlayIntegrityConfig(
+    baseEnv,
+    { mode: 'monitor', allowedCertSha256Hex: sampleHex, requireDeviceIntegrity: true, actor: 'admin@test' },
+    fetchFn,
+  );
+  const monRes = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-1', purpose: 'free-key', nonce: '', token: '', clientError: 'PLAY_-1' },
+    fetchFn,
+  );
+  assert.equal(monRes.allowed, true);
+  assert.equal(monRes.ok, false);
+  assert.equal(monRes.reason, 'MISSING_TOKEN:PLAY_-1');
+
+  // Enforce mode accepts valid token once, then blocks replay and cert mismatch.
+  await updatePlayIntegrityConfig(baseEnv, { mode: 'enforce', actor: 'admin@test' }, fetchFn);
+  const passRes = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-1', purpose: 'free-key', nonce, token: 'good-token' },
+    fetchFn,
+  );
+  assert.equal(passRes.allowed, true);
+  assert.equal(passRes.ok, true);
+
+  const replayRes = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-1', purpose: 'free-key', nonce, token: 'good-token' },
+    fetchFn,
+  );
+  assert.equal(replayRes.allowed, false);
+  assert.equal(replayRes.reason, 'NONCE_REPLAYED');
+
+  const nonce2 = await issuePlayIntegrityNonce(baseEnv, { uid: 'u-pi-1', purpose: 'free-key' });
+  const failMissing = await verifyPlayIntegritySubmission(
+    baseEnv,
+    { uid: 'u-pi-1', purpose: 'free-key', nonce: nonce2, token: '' },
+    fetchFn,
+  );
+  assert.equal(failMissing.allowed, false);
+  assert.equal(docs.get('notificationState/playIntegrityStats').data.totalChecked, 4);
+
+  assert.equal((await worker.fetch(new Request('https://w.test/integrity/nonce', { method: 'POST' }), baseEnv)).status, 401);
+  assert.equal((await worker.fetch(new Request('https://w.test/integrity/admin/overview'), baseEnv)).status, 401);
 });

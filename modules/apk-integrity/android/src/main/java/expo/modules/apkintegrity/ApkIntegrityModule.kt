@@ -7,6 +7,10 @@ import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Base64
+import com.google.android.play.core.integrity.IntegrityManagerFactory
+import com.google.android.play.core.integrity.IntegrityServiceException
+import com.google.android.play.core.integrity.IntegrityTokenRequest
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
@@ -103,6 +107,41 @@ class ApkIntegrityModule : Module() {
         }
         context.stopService(intent)
       }.getOrDefault(false)
+    }
+
+    AsyncFunction("requestPlayIntegrityToken") { nonce: String, cloudProjectNumberStr: String, promise: Promise ->
+      val context = appContext.reactContext
+      if (context == null) {
+        promise.resolve(mapOf("ok" to false, "errorCode" to "MISSING_CONTEXT"))
+        return@AsyncFunction
+      }
+      val cleanNonce = nonce.trim()
+      val projectNumber = cloudProjectNumberStr.trim().toLongOrNull()
+      if (cleanNonce.length < 16 || cleanNonce.length > 500 || projectNumber == null || projectNumber <= 0L) {
+        promise.resolve(mapOf("ok" to false, "errorCode" to "INVALID_ARGS"))
+        return@AsyncFunction
+      }
+      runCatching {
+        val manager = IntegrityManagerFactory.create(context.applicationContext)
+        val req = IntegrityTokenRequest.builder()
+          .setNonce(cleanNonce)
+          .setCloudProjectNumber(projectNumber)
+          .build()
+        manager.requestIntegrityToken(req)
+          .addOnSuccessListener { response ->
+            promise.resolve(mapOf("ok" to true, "token" to response.token()))
+          }
+          .addOnFailureListener { err ->
+            val code = if (err is IntegrityServiceException) {
+              "PLAY_${err.errorCode}"
+            } else {
+              err::class.java.simpleName
+            }
+            promise.resolve(mapOf("ok" to false, "errorCode" to code))
+          }
+      }.onFailure { err ->
+        promise.resolve(mapOf("ok" to false, "errorCode" to err::class.java.simpleName))
+      }
     }
   }
 

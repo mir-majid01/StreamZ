@@ -1445,6 +1445,10 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /integrityNonces/{docId} {
+      allow read, write: if false;
+    }
+
     // Watch parties and raw client telemetry collections are not client-accessible in Firestore.
     match /watchParties/{docId} {
       allow read, write: if false;

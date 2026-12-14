@@ -311,6 +311,52 @@ export function renderConsoleHtml(projectId: string): string {
       </div>
       <div id="vipKeysList" class="grid-stats"></div>
     </div>
+
+    <div class="card">
+      <h2>5. Play Integrity (Free · 10k req/day)</h2>
+      <p class="hint">
+        Keep on <strong>Monitor Only</strong> first so real sideloaded devices are logged without blocking anyone. Switch to <strong>Enforce</strong> only after checking recent verdicts below (and setting your release cert SHA-256).
+      </p>
+      <div class="row">
+        <label>
+          Verification Mode
+          <select id="piMode">
+            <option value="monitor">Monitor Only (log, never block)</option>
+            <option value="enforce">Enforce (block failed/missing)</option>
+            <option value="off">Off (0 quota used)</option>
+          </select>
+        </label>
+        <label>
+          Google Cloud Project Number
+          <input id="piProjectNumber" type="text" inputmode="numeric" value="283831382421" />
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Expected Package Name
+          <input id="piPackage" type="text" value="stream.z" />
+        </label>
+        <label>
+          Device Integrity Level
+          <select id="piStrictDevice">
+            <option value="false">Basic or Device (recommended for sideload)</option>
+            <option value="true">Strict (MEETS_DEVICE_INTEGRITY+)</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        Allowed Release Signing SHA-256 Hex (optional, comma-separated)
+        <input id="piCerts" type="text" placeholder="e.g. AA:BB:CC:... (leave blank during initial monitor)" autocomplete="off" />
+      </label>
+      <div class="actions">
+        <button id="piSaveBtn" type="button">Save Play Integrity Config</button>
+        <button id="piRefreshBtn" type="button" class="secondary">Refresh Integrity Stats</button>
+      </div>
+      <div id="piOut" class="status"></div>
+      <div id="piStats" class="grid-stats"></div>
+      <h3>Recent Verdicts</h3>
+      <div id="piEventsList" class="grid-stats"></div>
+    </div>
   </div>
 
   <script>
@@ -329,6 +375,9 @@ export function renderConsoleHtml(projectId: string): string {
       const fkSessionsList = document.getElementById('fkSessionsList');
       const fkDestUrlText = document.getElementById('fkDestUrlText');
       const fkApiStatus = document.getElementById('fkApiStatus');
+      const piOut = document.getElementById('piOut');
+      const piStats = document.getElementById('piStats');
+      const piEventsList = document.getElementById('piEventsList');
 
       const defaultDestUrl = location.origin + '/free-key/claim';
       fkDestUrlText.textContent = defaultDestUrl;
@@ -565,6 +614,49 @@ export function renderConsoleHtml(projectId: string): string {
         renderFkSessions(res.recentSessions || []);
       }
 
+      async function loadPlayIntegrityOverview() {
+        const res = await callApi('/integrity/admin/overview', 'GET');
+        if (res.config) {
+          document.getElementById('piMode').value = res.config.mode || 'monitor';
+          document.getElementById('piProjectNumber').value = res.config.cloudProjectNumber || '283831382421';
+          document.getElementById('piPackage').value = res.config.expectedPackageName || 'stream.z';
+          document.getElementById('piStrictDevice').value = res.config.requireDeviceIntegrity ? 'true' : 'false';
+          document.getElementById('piCerts').value = res.config.allowedCertSha256Hex || '';
+        }
+        const st = res.stats || {};
+        renderStatCards(piStats, [
+          ['Checked', st.totalChecked ?? 0],
+          ['Passed', st.passed ?? 0],
+          ['Failed', st.failed ?? 0],
+          ['Missing Token', st.missingToken ?? 0],
+          ['Last Reason', st.lastReason || 'none'],
+        ]);
+        piEventsList.replaceChildren();
+        const events = (st.recentEvents || []).slice(0, 12);
+        if (!events.length) {
+          const note = document.createElement('p');
+          note.className = 'empty-note';
+          note.textContent = 'No Play Integrity checks recorded yet.';
+          piEventsList.append(note);
+          return;
+        }
+        for (const ev of events) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = (ev.ok ? 'PASS' : 'FAIL') + ' · ' + (ev.mode || 'monitor') + ' · ' + (ev.purpose || '');
+          const reason = document.createElement('strong');
+          reason.style.fontSize = '12px';
+          reason.textContent = ev.reason || 'UNKNOWN';
+          const detail = document.createElement('small');
+          detail.style.marginTop = '4px';
+          const verdicts = Array.isArray(ev.deviceVerdict) && ev.deviceVerdict.length ? ev.deviceVerdict.join(', ') : 'none';
+          detail.textContent = 'Device: ' + verdicts;
+          box.append(top, reason, detail);
+          piEventsList.append(box);
+        }
+      }
+
       async function loadVipOverview() {
         const res = await callApi('/vip/overview', 'GET');
         if (res.catalog) {
@@ -633,6 +725,7 @@ export function renderConsoleHtml(projectId: string): string {
             const results = await Promise.allSettled([
               loadFreeKeyOverview(),
               loadVipOverview(),
+              loadPlayIntegrityOverview(),
               callApi('/cron/run', 'POST', { dryRun: true }).then(renderStats),
             ]);
             const errors = results
@@ -807,6 +900,44 @@ export function renderConsoleHtml(projectId: string): string {
             show(vipOut, true, res);
           } catch (e) {
             show(vipOut, false, e.message);
+          }
+        });
+      };
+
+      const piRefreshBtn = document.getElementById('piRefreshBtn');
+      piRefreshBtn.onclick = function () {
+        withBusy(piRefreshBtn, 'Loading…', async function () {
+          try {
+            await loadPlayIntegrityOverview();
+            setLockedState(true, 'Unlocked');
+            show(piOut, true, 'Loaded Play Integrity config and recent verdicts.');
+          } catch (e) {
+            show(piOut, false, e.message);
+          }
+        });
+      };
+
+      const piSaveBtn = document.getElementById('piSaveBtn');
+      piSaveBtn.onclick = function () {
+        withBusy(piSaveBtn, 'Saving…', async function () {
+          try {
+            const mode = document.getElementById('piMode').value;
+            const cloudProjectNumber = document.getElementById('piProjectNumber').value.trim();
+            const expectedPackageName = document.getElementById('piPackage').value.trim();
+            const requireDeviceIntegrity = document.getElementById('piStrictDevice').value === 'true';
+            const allowedCertSha256Hex = document.getElementById('piCerts').value.trim();
+            await callApi('/integrity/admin/config', 'PUT', {
+              mode: mode,
+              cloudProjectNumber: cloudProjectNumber,
+              expectedPackageName: expectedPackageName,
+              requireDeviceIntegrity: requireDeviceIntegrity,
+              allowedCertSha256Hex: allowedCertSha256Hex,
+            });
+            setLockedState(true, 'Unlocked');
+            show(piOut, true, 'Saved Play Integrity config (mode: ' + mode + ').');
+            await loadPlayIntegrityOverview();
+          } catch (e) {
+            show(piOut, false, e.message);
           }
         });
       };

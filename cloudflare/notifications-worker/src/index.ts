@@ -46,6 +46,13 @@ import {
   updateFreeKeyConfig,
 } from './freeKey.js';
 import {
+  issuePlayIntegrityNonce,
+  readPlayIntegrityConfig,
+  readPlayIntegrityStats,
+  updatePlayIntegrityConfig,
+  verifyPlayIntegritySubmission,
+} from './playIntegrity.js';
+import {
   generateVipKeys,
   getVipCatalogConfig,
   listVipKeys,
@@ -399,12 +406,86 @@ export default {
       }
     }
 
+    if (request.method === 'POST' && path === '/integrity/nonce') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) return json({ error: 'Missing Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
+      const caller = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
+      if (!caller) return json({ error: 'Invalid or expired Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
+      let body: { purpose?: unknown } = {};
+      try {
+        if (request.headers.get('content-type')?.includes('application/json')) {
+          body = (await request.json()) as { purpose?: unknown };
+        }
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      const purpose = typeof body.purpose === 'string' && body.purpose.trim() ? body.purpose.trim().slice(0, 24) : 'free-key';
+      try {
+        const cfg = await readPlayIntegrityConfig(env);
+        if (cfg.mode === 'off') {
+          return json({ ok: true, mode: 'off' }, 200, { 'Cache-Control': 'no-store' });
+        }
+        const nonce = await issuePlayIntegrityNonce(env, { uid: caller.uid, purpose });
+        return json(
+          {
+            ok: true,
+            mode: cfg.mode,
+            nonce,
+            cloudProjectNumber: cfg.cloudProjectNumber,
+          },
+          200,
+          { 'Cache-Control': 'no-store' },
+        );
+      } catch (err) {
+        console.error('[worker] /integrity/nonce error:', err);
+        return json({ error: 'Could not issue integrity nonce', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/integrity/admin/overview') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
+      try {
+        const [config, stats] = await Promise.all([
+          readPlayIntegrityConfig(env),
+          readPlayIntegrityStats(env),
+        ]);
+        return adminJson({ ok: true, config, stats });
+      } catch (err) {
+        console.error('[worker] /integrity/admin/overview error:', err);
+        return adminJson({ error: 'Failed to load Play Integrity overview' }, 502);
+      }
+    }
+
+    if (request.method === 'PUT' && path === '/integrity/admin/config') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const config = await updatePlayIntegrityConfig(env, { ...body, actor: auth.actor });
+        return adminJson({ ok: true, config });
+      } catch (err) {
+        console.error('[worker] /integrity/admin/config error:', err);
+        return adminJson({ error: err instanceof Error ? err.message : 'Config update failed' }, 400);
+      }
+    }
+
     if (request.method === 'POST' && path === '/free-key/start-session') {
       const idToken = extractBearerToken(request);
       if (!idToken) return json({ error: 'Missing Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
       const caller = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
       if (!caller) return json({ error: 'Invalid or expired Firebase ID token', code: 'UNAUTHENTICATED' }, 401);
-      let body: { installationId?: unknown } = {};
+      let body: {
+        installationId?: unknown;
+        integrityNonce?: unknown;
+        integrityToken?: unknown;
+        integrityError?: unknown;
+      } = {};
       try {
         body = (await request.json()) as typeof body;
       } catch {
@@ -414,8 +495,30 @@ export default {
         return json({ error: 'installationId is required', code: 'INVALID_INSTALLATION' }, 400);
       }
       try {
+        const pi = await verifyPlayIntegritySubmission(env, {
+          uid: caller.uid,
+          purpose: 'free-key',
+          nonce: typeof body.integrityNonce === 'string' ? body.integrityNonce : null,
+          token: typeof body.integrityToken === 'string' ? body.integrityToken : null,
+          clientError: typeof body.integrityError === 'string' ? body.integrityError : null,
+        });
+        if (!pi.allowed) {
+          return json(
+            {
+              error: 'App verification failed. Install the official unmodified StreamZ APK and try again.',
+              code: 'INTEGRITY_FAILED',
+              reason: pi.reason,
+            },
+            403,
+            { 'Cache-Control': 'no-store' },
+          );
+        }
         const started = await startFreeKeySession(request, env, caller, body.installationId);
-        return json(started.body, started.status, { 'Cache-Control': 'no-store' });
+        return json(
+          { ...started.body, integrityMode: pi.mode, integrityOk: pi.ok },
+          started.status,
+          { 'Cache-Control': 'no-store' },
+        );
       } catch (err) {
         console.error('[worker] /free-key/start-session error:', err);
         return json({ error: 'Could not start free key session. Please try again.', code: 'SERVER_ERROR' }, 502);

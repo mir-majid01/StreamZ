@@ -1,7 +1,11 @@
 import { getAuth } from '@react-native-firebase/auth';
-import { NOTIFICATIONS_CONFIG } from '@/src/config/env';
+import { NOTIFICATIONS_CONFIG, PLAY_INTEGRITY_CONFIG } from '@/src/config/env';
 import { getInstallationId } from '@/src/firebase/installation/installationId';
 import { canonicalPlaintext } from '@/src/firebase/subscriptions/keyFormat';
+import {
+  requestPlayIntegrityToken,
+  type PlayIntegrityTokenResult,
+} from '@/src/utils/apkIntegrity';
 
 export type FreeKeyLaunchResult =
   | {
@@ -91,6 +95,59 @@ export interface RequestFreeKeyOptions {
   fetchFn?: typeof fetch;
   getIdToken?: () => Promise<string | null>;
   getInstallId?: () => Promise<string>;
+  requestIntegrity?: (nonce: string, cloudProjectNumber: string) => Promise<PlayIntegrityTokenResult>;
+  cloudProjectNumber?: string;
+}
+
+const INTEGRITY_NONCE_TIMEOUT_MS = 5_000;
+
+async function collectPlayIntegrityFields(params: {
+  workerUrl: string;
+  idToken: string;
+  fetchImpl: typeof fetch;
+  requestIntegrity: (nonce: string, cloudProjectNumber: string) => Promise<PlayIntegrityTokenResult>;
+  cloudProjectNumber: string;
+}): Promise<{ integrityNonce?: string; integrityToken?: string; integrityError?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), INTEGRITY_NONCE_TIMEOUT_MS);
+  try {
+    const res = await params.fetchImpl(`${params.workerUrl}/integrity/nonce`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({ purpose: 'free-key' }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return {};
+    const data = (await res.json().catch(() => ({}))) as {
+      mode?: unknown;
+      nonce?: unknown;
+      cloudProjectNumber?: unknown;
+    };
+    if (data.mode === 'off') return {};
+    const nonce = typeof data.nonce === 'string' ? data.nonce.trim() : '';
+    if (!nonce) return {};
+    const projectNum =
+      typeof data.cloudProjectNumber === 'string' && data.cloudProjectNumber.trim()
+        ? data.cloudProjectNumber.trim()
+        : params.cloudProjectNumber;
+    if (!projectNum) return { integrityNonce: nonce, integrityError: 'MISSING_PROJECT_NUMBER' };
+
+    const tokenRes = await params.requestIntegrity(nonce, projectNum);
+    if (tokenRes.ok && tokenRes.token) {
+      return { integrityNonce: nonce, integrityToken: tokenRes.token };
+    }
+    return {
+      integrityNonce: nonce,
+      integrityError: tokenRes.errorCode || 'TOKEN_FAILED',
+    };
+  } catch {
+    return { integrityError: 'NONCE_FETCH_FAILED' };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -142,6 +199,18 @@ export async function requestFreeKeyLaunchUrl(
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
+  const projectNumber = (options.cloudProjectNumber ?? PLAY_INTEGRITY_CONFIG.cloudProjectNumber).trim();
+  const integrityFields =
+    projectNumber && (PLAY_INTEGRITY_CONFIG.enabled || options.cloudProjectNumber)
+      ? await collectPlayIntegrityFields({
+          workerUrl,
+          idToken,
+          fetchImpl,
+          requestIntegrity: options.requestIntegrity ?? requestPlayIntegrityToken,
+          cloudProjectNumber: projectNumber,
+        })
+      : {};
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -152,7 +221,10 @@ export async function requestFreeKeyLaunchUrl(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({ installationId }),
+      body: JSON.stringify({
+        installationId,
+        ...integrityFields,
+      }),
       signal: controller.signal,
     });
 

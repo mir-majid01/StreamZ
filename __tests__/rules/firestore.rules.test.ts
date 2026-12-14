@@ -3209,12 +3209,15 @@ describe('Link$terr free 24h key compatibility & isolation', () => {
     const now = Date.now();
     await seed('freeKeySessions', 'sess123', { status: 'STARTED', uid: ALICE, createdAt: now });
     await seed('freeKeyCooldowns', `uid_${ALICE}`, { uid: ALICE, nextAllowedAt: now + DAY });
+    await seed('integrityNonces', 'nonce123', { uid: ALICE, usedAt: now });
 
     for (const db of [alice(), staff('admin'), staff('manager')]) {
       await assertFails(getDoc(doc(db, 'freeKeySessions', 'sess123')));
       await assertFails(setDoc(doc(db, 'freeKeySessions', 'sess456'), { status: 'PENDING', createdAt: now }));
       await assertFails(getDoc(doc(db, 'freeKeyCooldowns', `uid_${ALICE}`)));
       await assertFails(setDoc(doc(db, 'freeKeyCooldowns', `uid_${ALICE}`), { nextAllowedAt: 0 }));
+      await assertFails(getDoc(doc(db, 'integrityNonces', 'nonce123')));
+      await assertFails(setDoc(doc(db, 'integrityNonces', 'nonce456'), { uid: ALICE, usedAt: now }));
     }
   });
 });

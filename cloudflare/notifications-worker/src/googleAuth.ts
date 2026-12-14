@@ -31,7 +31,10 @@ export interface VerifiedFirebaseToken {
   role: string | null;
 }
 
+const PLAY_INTEGRITY_SCOPE = 'https://www.googleapis.com/auth/playintegrity';
+
 let cachedServiceToken: TokenCache | null = null;
+let cachedPlayIntegrityToken: TokenCache | null = null;
 let cachedJwks: JwkCache | null = null;
 
 const encoder = new TextEncoder();
@@ -78,21 +81,19 @@ const pemToPkcs8Buffer = (pem: string): ArrayBuffer => {
   return bytes.buffer;
 };
 
-export async function getGoogleAccessToken(
+async function mintServiceAccountToken(
   env: Env,
-  fetchFn: typeof fetch = fetch,
-): Promise<string> {
+  scope: string,
+  fetchFn: typeof fetch,
+  cached: TokenCache | null,
+): Promise<TokenCache> {
   if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
     throw new Error('Missing FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY secret.');
   }
   const nowMs = Date.now();
-  const cacheKey = `${env.FIREBASE_PROJECT_ID}:${env.FIREBASE_CLIENT_EMAIL}`;
-  if (
-    cachedServiceToken &&
-    cachedServiceToken.cacheKey === cacheKey &&
-    cachedServiceToken.expiresAtMs - 60_000 > nowMs
-  ) {
-    return cachedServiceToken.accessToken;
+  const cacheKey = `${env.FIREBASE_PROJECT_ID}:${env.FIREBASE_CLIENT_EMAIL}:${scope}`;
+  if (cached && cached.cacheKey === cacheKey && cached.expiresAtMs - 60_000 > nowMs) {
+    return cached;
   }
 
   const nowSec = Math.floor(nowMs / 1000);
@@ -100,7 +101,7 @@ export async function getGoogleAccessToken(
   const claim = toBase64Url(
     JSON.stringify({
       iss: env.FIREBASE_CLIENT_EMAIL,
-      scope: SCOPES,
+      scope,
       aud: OAUTH_TOKEN_URL,
       iat: nowSec,
       exp: nowSec + 3600,
@@ -135,12 +136,32 @@ export async function getGoogleAccessToken(
   }
 
   const expiresInMs = Math.max(60, Number(data.expires_in ?? 3600)) * 1000;
-  cachedServiceToken = {
+  return {
     cacheKey,
     accessToken: data.access_token,
     expiresAtMs: nowMs + expiresInMs,
   };
-  return data.access_token;
+}
+
+export async function getGoogleAccessToken(
+  env: Env,
+  fetchFn: typeof fetch = fetch,
+): Promise<string> {
+  cachedServiceToken = await mintServiceAccountToken(env, SCOPES, fetchFn, cachedServiceToken);
+  return cachedServiceToken.accessToken;
+}
+
+export async function getPlayIntegrityAccessToken(
+  env: Env,
+  fetchFn: typeof fetch = fetch,
+): Promise<string> {
+  cachedPlayIntegrityToken = await mintServiceAccountToken(
+    env,
+    PLAY_INTEGRITY_SCOPE,
+    fetchFn,
+    cachedPlayIntegrityToken,
+  );
+  return cachedPlayIntegrityToken.accessToken;
 }
 
 async function getFirebaseJwks(fetchFn: typeof fetch = fetch): Promise<JsonWebKeyWithKid[]> {

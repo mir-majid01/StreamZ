@@ -187,3 +187,12 @@ export const NOTIFICATIONS_CONFIG = {
   workerUrl: notificationsWorkerUrl,
   enabled: Boolean(notificationsWorkerUrl),
 } as const;
+
+const playIntegrityProjectNumber =
+  process.env.EXPO_PUBLIC_PLAY_INTEGRITY_PROJECT_NUMBER?.trim() || '283831382421';
+
+/** Google Cloud project number linked to Play Integrity for streamz-c98b9. */
+export const PLAY_INTEGRITY_CONFIG = {
+  cloudProjectNumber: playIntegrityProjectNumber,
+  enabled: Boolean(playIntegrityProjectNumber),
+} as const;

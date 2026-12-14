@@ -36,6 +36,12 @@ export interface SealedEnvConfig {
   googleWebClientId?: string;
 }
 
+export interface PlayIntegrityTokenResult {
+  ok: boolean;
+  token?: string;
+  errorCode?: string;
+}
+
 interface NativeApkIntegrity {
   sealedConfig?: SealedEnvConfig;
   runtimeIntegrity?: RuntimeIntegrityReport;
@@ -43,6 +49,10 @@ interface NativeApkIntegrity {
   monotonicUptimeMs?: (() => number) | number;
   verifyRuntimeIntegrity?: () => RuntimeIntegrityReport;
   verifyRuntimeIntegrityAsync?: () => Promise<RuntimeIntegrityReport>;
+  requestPlayIntegrityToken?: (
+    nonce: string,
+    cloudProjectNumber: string,
+  ) => Promise<PlayIntegrityTokenResult>;
   inspectApk(path: string): Promise<Partial<ApkMeasurements> | null>;
   canInstallFromUnknownSources(): Promise<boolean>;
   installedVersionCode(): Promise<number | null>;
@@ -189,6 +199,32 @@ export const getInstalledVersionCode = async (): Promise<number | null> => {
       : null;
   } catch {
     return null;
+  }
+};
+
+/** Requests a Classic Google Play Integrity token bound to a server-issued base64url nonce. */
+export const requestPlayIntegrityToken = async (
+  nonce: string,
+  cloudProjectNumber: string,
+): Promise<PlayIntegrityTokenResult> => {
+  const native = getNative();
+  if (!native?.requestPlayIntegrityToken) {
+    return { ok: false, errorCode: 'NATIVE_UNAVAILABLE' };
+  }
+  try {
+    const res = await native.requestPlayIntegrityToken(nonce, cloudProjectNumber);
+    if (!res || typeof res !== 'object') {
+      return { ok: false, errorCode: 'EMPTY_RESPONSE' };
+    }
+    if (res.ok && typeof res.token === 'string' && res.token.length > 0) {
+      return { ok: true, token: res.token };
+    }
+    return {
+      ok: false,
+      errorCode: typeof res.errorCode === 'string' ? res.errorCode : 'UNKNOWN_ERROR',
+    };
+  } catch {
+    return { ok: false, errorCode: 'CALL_FAILED' };
   }
 };
 

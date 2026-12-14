@@ -154,4 +154,68 @@ describe('requestFreeKeyLaunchUrl', () => {
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe('INVALID_LAUNCH_URL');
   });
+
+  it('attaches Play Integrity nonce and token when server mode is monitor or enforce', async () => {
+    let sentBody: Record<string, unknown> | null = null;
+    const mockFetch: typeof fetch = jest.fn(async (input, init) => {
+      const u = String(input);
+      if (u.endsWith('/integrity/nonce')) {
+        return new Response(
+          JSON.stringify({ ok: true, mode: 'monitor', nonce: 'a'.repeat(32), cloudProjectNumber: '283831382421' }),
+          { status: 200 },
+        );
+      }
+      sentBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({ ok: true, launchUrl: 'https://worker.example.workers.dev/free-key/go?s=x.y', mode: 'static' }),
+        { status: 200 },
+      );
+    });
+
+    const res = await requestFreeKeyLaunchUrl({
+      workerUrl: 'https://worker.example.workers.dev',
+      getIdToken: async () => 'tok-123',
+      getInstallId: async () => 'inst-abc-12345',
+      cloudProjectNumber: '283831382421',
+      requestIntegrity: async (nonce, project) => {
+        expect(nonce).toBe('a'.repeat(32));
+        expect(project).toBe('283831382421');
+        return { ok: true, token: 'pi-token-xyz' };
+      },
+      fetchFn: mockFetch,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(sentBody).toEqual({
+      installationId: 'inst-abc-12345',
+      integrityNonce: 'a'.repeat(32),
+      integrityToken: 'pi-token-xyz',
+    });
+  });
+
+  it('skips Play Integrity token request when server mode is off', async () => {
+    let calledNative = false;
+    const mockFetch: typeof fetch = jest.fn(async (input) => {
+      if (String(input).endsWith('/integrity/nonce')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ ok: true, launchUrl: 'https://worker.example.workers.dev/free-key/go?s=x.y', mode: 'static' }),
+        { status: 200 },
+      );
+    });
+    const res = await requestFreeKeyLaunchUrl({
+      workerUrl: 'https://worker.example.workers.dev',
+      getIdToken: async () => 'tok-123',
+      getInstallId: async () => 'inst-abc-12345',
+      cloudProjectNumber: '283831382421',
+      requestIntegrity: async () => {
+        calledNative = true;
+        return { ok: true, token: 'should-not-run' };
+      },
+      fetchFn: mockFetch,
+    });
+    expect(res.ok).toBe(true);
+    expect(calledNative).toBe(false);
+  });
 });
