@@ -10,7 +10,15 @@
     "KEYS_STOCK_COOLDOWN_HOURS": "12",
     "ABUSE_ROTATION_THRESHOLD": "2",
     "ENABLE_RELEASE_BROADCAST": "true",
-    "ENABLE_NEW_MOVIE_BROADCAST": "true"
+    "ENABLE_NEW_MOVIE_BROADCAST": "true",
+    // Telegram growth bot. Secrets (bot token, webhook secret, metrics salt) are
+    // set with `wrangler secret put`, never committed here.
+    "TELEGRAM_PUBLISHING_ENABLED": "false",
+    "TELEGRAM_CHANNEL_ID": "@StreamZorg",
+    "TELEGRAM_WEBSITE_URL": "https://streamz-launchpad.vercel.app",
+    "TELEGRAM_APK_URL": "https://github.com/mir-majid01/StreamZ/releases/latest/download/app-release.apk",
+    "TELEGRAM_SUPPORT_URL": "https://t.me/Mirmajid01",
+    "TELEGRAM_PRIVACY_URL": "https://streamz-launchpad.vercel.app/privacy"
   },
   "triggers": {
     "crons": ["*/15 * * * *"]
