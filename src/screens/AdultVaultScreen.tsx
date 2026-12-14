@@ -56,10 +56,15 @@ import {
   subscribeVipDownloads,
   type VipDownloadEntry,
 } from '@/src/services/VipDownloadService';
+import {
+  subscribeVipFavorites,
+  toggleVipFavorite,
+  type VipFavoriteEntry,
+} from '@/src/services/VipFavoritesService';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import type { MediaItem } from '@/src/types';
 
-type VaultTab = 'videos' | 'streams' | 'downloads';
+type VaultTab = 'videos' | 'favorites' | 'streams' | 'downloads';
 
 const formatBytes = (bytes: number): string => {
   if (bytes <= 0) return '0 MB';
@@ -114,6 +119,7 @@ export const AdultVaultScreen = ({
   const [streamsConfigured, setStreamsConfigured] = useState(false);
 
   const [downloads, setDownloads] = useState<VipDownloadEntry[]>([]);
+  const [favorites, setFavorites] = useState<VipFavoriteEntry[]>([]);
   const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [qualityPicker, setQualityPicker] = useState<{
@@ -197,7 +203,12 @@ export const AdultVaultScreen = ({
 
   useEffect(() => {
     void verifyAndInit();
-    return subscribeVipDownloads(setDownloads);
+    const unsubDownloads = subscribeVipDownloads(setDownloads);
+    const unsubFavorites = subscribeVipFavorites(setFavorites);
+    return () => {
+      unsubDownloads();
+      unsubFavorites();
+    };
   }, [verifyAndInit]);
 
   useEffect(() => {
@@ -340,6 +351,111 @@ export const AdultVaultScreen = ({
   const downloadedIds = useMemo(
     () => new Set(downloads.filter((d) => d.status === 'completed').map((d) => d.id)),
     [downloads],
+  );
+
+  const favoriteIds = useMemo(
+    () => new Set(favorites.map((f) => f.id)),
+    [favorites],
+  );
+
+  const displayedFavorites = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return favorites;
+    return favorites.filter((f) => f.title.toLowerCase().includes(q));
+  }, [favorites, query]);
+
+  const renderVideoCard = useCallback(
+    ({ item }: { item: AdultVideoItem }) => {
+      const isBusy = resolvingId === item.id;
+      const isSaved = downloadedIds.has(item.id);
+      const isFav = favoriteIds.has(item.id);
+      return (
+        <View style={[styles.videoCard, { width: cardWidth }]}>
+          <Pressable onPress={() => void handlePlayVideo(item)}>
+            <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
+              <Image
+                source={{ uri: item.thumbUrl }}
+                style={{ width: cardWidth, height: thumbHeight }}
+                resizeMode="cover"
+              />
+              <Pressable
+                onPress={() => void toggleVipFavorite(item)}
+                hitSlop={8}
+                style={[styles.starBadge, isFav && styles.starBadgeActive]}
+              >
+                <Star
+                  size={13}
+                  color={isFav ? '#FBBF24' : '#FFFFFF'}
+                  fill={isFav ? '#FBBF24' : 'transparent'}
+                />
+              </Pressable>
+              <View style={styles.durationPill}>
+                <Text size="2xs" bold className="text-white">
+                  {item.durationLabel}
+                </Text>
+              </View>
+              {isBusy ? (
+                <View style={styles.busyOverlay}>
+                  <ActivityIndicator color="#FFFFFF" />
+                </View>
+              ) : (
+                <View style={styles.playBadge}>
+                  <Play size={14} color="#FFFFFF" fill="#FFFFFF" />
+                </View>
+              )}
+            </View>
+          </Pressable>
+
+          <View style={styles.cardBody}>
+            <Pressable onPress={() => void handlePlayVideo(item)}>
+              <Text size="xs" bold numberOfLines={2} className="text-white">
+                {item.title}
+              </Text>
+            </Pressable>
+            <HStack className="items-center justify-between mt-2">
+              <HStack space="xs" className="items-center">
+                <Star size={11} color="#FBBF24" fill="#FBBF24" />
+                <Text size="2xs" style={{ color: '#9CA3AF' }}>
+                  {item.rating}
+                </Text>
+              </HStack>
+              <HStack space="xs" className="items-center">
+                <Pressable
+                  onPress={() => void toggleVipFavorite(item)}
+                  hitSlop={6}
+                  style={[styles.favBtn, isFav && styles.favBtnActive]}
+                >
+                  <Star
+                    size={12}
+                    color={isFav ? '#FBBF24' : '#D1D5DB'}
+                    fill={isFav ? '#FBBF24' : 'transparent'}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleRequestDownload(item)}
+                  disabled={isBusy}
+                  style={[styles.dlBtn, isSaved && styles.dlBtnSaved]}
+                >
+                  {isSaved ? (
+                    <Check size={12} color="#34D399" />
+                  ) : (
+                    <Download size={12} color="#FFFFFF" />
+                  )}
+                  <Text
+                    size="2xs"
+                    bold
+                    style={{ color: isSaved ? '#34D399' : '#FFFFFF' }}
+                  >
+                    {isSaved ? 'Saved' : 'Save'}
+                  </Text>
+                </Pressable>
+              </HStack>
+            </HStack>
+          </View>
+        </View>
+      );
+    },
+    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight],
   );
 
   const feedHeader = useMemo(
@@ -510,10 +626,16 @@ export const AdultVaultScreen = ({
         ) : null}
       </View>
 
-      <HStack space="sm" className="px-4 py-3">
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ maxHeight: 54 }}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8, alignItems: 'center' }}
+      >
         {(
           [
             ['videos', 'Explore'],
+            ['favorites', `Favorites (${favorites.length})`],
             ['streams', streamsTitle],
             ['downloads', `Downloads (${downloads.length})`],
           ] as [VaultTab, string][]
@@ -531,7 +653,7 @@ export const AdultVaultScreen = ({
             </Pressable>
           );
         })}
-      </HStack>
+      </ScrollView>
 
       {tab === 'videos' ? (
         <View style={{ flex: 1 }}>
@@ -579,71 +701,7 @@ export const AdultVaultScreen = ({
               }
               contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
               columnWrapperStyle={{ gap: gridGap, marginBottom: 14 }}
-              renderItem={({ item }) => {
-                const isBusy = resolvingId === item.id;
-                const isSaved = downloadedIds.has(item.id);
-                return (
-                  <View style={[styles.videoCard, { width: cardWidth }]}>
-                    <Pressable onPress={() => void handlePlayVideo(item)}>
-                      <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
-                        <Image
-                          source={{ uri: item.thumbUrl }}
-                          style={{ width: cardWidth, height: thumbHeight }}
-                          resizeMode="cover"
-                        />
-                        <View style={styles.durationPill}>
-                          <Text size="2xs" bold className="text-white">
-                            {item.durationLabel}
-                          </Text>
-                        </View>
-                        {isBusy ? (
-                          <View style={styles.busyOverlay}>
-                            <ActivityIndicator color="#FFFFFF" />
-                          </View>
-                        ) : (
-                          <View style={styles.playBadge}>
-                            <Play size={14} color="#FFFFFF" fill="#FFFFFF" />
-                          </View>
-                        )}
-                      </View>
-                    </Pressable>
-
-                    <View style={styles.cardBody}>
-                      <Pressable onPress={() => void handlePlayVideo(item)}>
-                        <Text size="xs" bold numberOfLines={2} className="text-white">
-                          {item.title}
-                        </Text>
-                      </Pressable>
-                      <HStack className="items-center justify-between mt-2">
-                        <HStack space="xs" className="items-center">
-                          <Star size={11} color="#FBBF24" fill="#FBBF24" />
-                          <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                            {item.rating}
-                          </Text>
-                        </HStack>
-                        <Pressable
-                          onPress={() => void handleRequestDownload(item)}
-                          disabled={isBusy}
-                          style={[styles.dlBtn, isSaved && styles.dlBtnSaved]}
-                        >
-                          {isSaved ? (
-                            <Check size={12} color="#34D399" />
-                          ) : (
-                            <Download size={12} color="#FFFFFF" />
-                          )}
-                          <Text
-                            size="2xs"
-                            bold
-                            style={{ color: isSaved ? '#34D399' : '#FFFFFF' }}
-                          >
-                            {isSaved ? 'Saved' : 'Save'}
-                          </Text>
-                        </Pressable>
-                      </HStack>
-                    </View>
-                  </View>
-                );
-              }}
+              renderItem={renderVideoCard}
               ListEmptyComponent={
                 <View style={styles.emptyBox}>
                   <Text size="sm" style={{ color: '#9CA3AF' }}>
@@ -673,6 +731,27 @@ export const AdultVaultScreen = ({
             />
           )}
         </View>
+      ) : tab === 'favorites' ? (
+        <FlatList
+          key={`fav-grid-${cols}-${isFocused ? 'focused' : 'idle'}`}
+          data={displayedFavorites}
+          keyExtractor={(item) => item.id}
+          numColumns={cols}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 6, paddingBottom: 32 }}
+          columnWrapperStyle={{ gap: gridGap, marginBottom: 14 }}
+          renderItem={renderVideoCard}
+          ListEmptyComponent={
+            <View style={styles.emptyBox}>
+              <Star size={28} color="#FBBF24" />
+              <Text size="sm" bold className="text-white mt-3">
+                No Favorites yet
+              </Text>
+              <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
+                Tap the star icon on any video to save it to your private Favorites list.
+              </Text>
+            </View>
+          }
+        />
       ) : tab === 'streams' ? (
         <FlatList
           data={displayedStreams}
@@ -1116,6 +1195,33 @@ const styles = StyleSheet.create({
   },
   dlBtnSaved: {
     backgroundColor: 'rgba(52,211,153,0.14)',
+  },
+  starBadge: {
+    position: 'absolute',
+    right: 6,
+    top: 6,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  starBadgeActive: {
+    backgroundColor: 'rgba(251,191,36,0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(251,191,36,0.65)',
+  },
+  favBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  favBtnActive: {
+    backgroundColor: 'rgba(251,191,36,0.18)',
   },
   loadMoreBtn: {
     marginTop: 8,

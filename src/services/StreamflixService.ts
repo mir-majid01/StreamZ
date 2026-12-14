@@ -1088,8 +1088,10 @@ const getMeowTicket = async (signal?: AbortSignal): Promise<string | null> => {
         meowTicketFailedUntil = 0;
         return meowTicket;
       } catch (error) {
-        log('meowtv: ticket fail', error instanceof Error ? error.message : error);
-        meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+        if (!isAbortError(error)) {
+          log('meowtv: ticket fail', error instanceof Error ? error.message : error);
+          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+        }
         return null;
       } finally {
         meowTicketInFlight = null;
@@ -1169,6 +1171,7 @@ const extractMeowTv = async (
     result?: {
       url?: string;
       language?: string;
+      headers?: Record<string, string>;
       subtitles?: { url?: string; label?: string; lang?: string }[];
     };
   };
@@ -1177,10 +1180,15 @@ const extractMeowTv = async (
   const subtitles = (decJson.result?.subtitles ?? [])
     .filter((t): t is { url: string; label?: string; lang?: string } => Boolean(t?.url))
     .map((t) => ({ label: t.label || t.lang || 'Unknown', file: t.url }));
+  const resultHeaders =
+    decJson.result?.headers && Object.keys(decJson.result.headers).length > 0
+      ? { 'User-Agent': USER_AGENT, ...decJson.result.headers }
+      : { 'User-Agent': USER_AGENT };
   log('meowtv: ok', source.name, shortUrl(url));
   return {
     ...source,
     uri: url,
+    headers: resultHeaders,
     language: source.language || decJson.result?.language || undefined,
     kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
     subtitles,

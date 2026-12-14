@@ -805,14 +805,30 @@ export const PlayerScreen = ({
         const picked = preferredStreamflixSourceId
           ? ordered.find((s) => s.id === preferredStreamflixSourceId)
           : undefined;
+        const pickedLang = picked?.language?.trim().toLowerCase();
+        const restAfterPicked = picked
+          ? ordered.filter((s) => s.id !== picked.id)
+          : ordered;
+        const orderedWithLangFallback =
+          picked && pickedLang
+            ? [
+                picked,
+                ...restAfterPicked.filter(
+                  (s) => s.language?.trim().toLowerCase() === pickedLang,
+                ),
+                ...restAfterPicked.filter(
+                  (s) => s.language?.trim().toLowerCase() !== pickedLang,
+                ),
+              ]
+            : picked
+              ? [picked, ...restAfterPicked]
+              : ordered;
         const lead = picked ?? ordered[0];
         const attempted = !smartPlayEnabled
           ? lead
             ? [lead]
             : []
-          : picked
-            ? [picked, ...ordered.filter((s) => s.id !== picked.id)]
-            : ordered;
+          : orderedWithLangFallback;
         // Then the failover bookkeeping, unchanged: a candidate that already
         // yielded nothing for this target does not get a second turn.
         const order = attempted.filter(
@@ -955,14 +971,25 @@ export const PlayerScreen = ({
             continue;
           }
 
-          if (preferredStreamflixSourceId === current.id) {
+          const isRequestedOrSameLangDub =
+            preferredStreamflixSourceId === current.id ||
+            (Boolean(explicitDubAttemptRef.current) &&
+              Boolean(pickedLang) &&
+              current.language?.trim().toLowerCase() === pickedLang);
+
+          if (isRequestedOrSameLangDub) {
             const outcome = await tryCandidate(
               current,
               budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
               true,
             );
             if (outcome === 'stop') return;
-            if (explicitDubAttemptRef.current === current.id) {
+            const hasMoreSameLang =
+              Boolean(pickedLang) &&
+              order
+                .slice(cursor + 1)
+                .some((s) => s.language?.trim().toLowerCase() === pickedLang);
+            if (explicitDubAttemptRef.current && !hasMoreSameLang) {
               explicitDubAttemptRef.current = null;
               toast.show({
                 placement: 'top',
@@ -1133,6 +1160,7 @@ export const PlayerScreen = ({
       if (usingRestResolver && id === activeStreamflixSourceId) return;
       if (!opts?.failover) {
         resetTriedStreamflix();
+        StreamflixService.resetTransientCaches();
         explicitDubAttemptRef.current = id;
       }
       if (!usingStreamflix && !usingFlixquest) {
