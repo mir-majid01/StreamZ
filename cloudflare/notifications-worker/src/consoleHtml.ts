@@ -357,6 +357,35 @@ export function renderConsoleHtml(projectId: string): string {
       <h3>Recent Verdicts</h3>
       <div id="piEventsList" class="grid-stats"></div>
     </div>
+
+    <div class="card">
+      <h2>6. App Release Policy (Sync from GitHub)</h2>
+      <p class="hint">
+        Keeps Firestore <strong>releasePolicy/latest</strong> (used by the console badge and in-app updater) synced with the latest signed GitHub Release.
+      </p>
+      <div class="row">
+        <label>
+          Update Enforcement
+          <select id="rpMandatory">
+            <option value="false">Optional (keep current minimum version)</option>
+            <option value="true">Mandatory (force update to latest)</option>
+          </select>
+        </label>
+        <label>
+          Auto-Broadcast Safeguard
+          <select id="rpMarkAnnounced">
+            <option value="true">Mark as announced (prevent duplicate push)</option>
+            <option value="false">Allow cron push broadcast</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="rpSyncBtn" type="button">Sync Latest from GitHub</button>
+        <button id="rpRefreshBtn" type="button" class="secondary">Refresh Policy</button>
+      </div>
+      <div id="rpOut" class="status"></div>
+      <div id="rpStats" class="grid-stats"></div>
+    </div>
   </div>
 
   <script>
@@ -378,6 +407,8 @@ export function renderConsoleHtml(projectId: string): string {
       const piOut = document.getElementById('piOut');
       const piStats = document.getElementById('piStats');
       const piEventsList = document.getElementById('piEventsList');
+      const rpOut = document.getElementById('rpOut');
+      const rpStats = document.getElementById('rpStats');
 
       const defaultDestUrl = location.origin + '/free-key/claim';
       fkDestUrlText.textContent = defaultDestUrl;
@@ -726,6 +757,7 @@ export function renderConsoleHtml(projectId: string): string {
               loadFreeKeyOverview(),
               loadVipOverview(),
               loadPlayIntegrityOverview(),
+              loadReleasePolicyOverview(),
               callApi('/cron/run', 'POST', { dryRun: true }).then(renderStats),
             ]);
             const errors = results
@@ -938,6 +970,51 @@ export function renderConsoleHtml(projectId: string): string {
             await loadPlayIntegrityOverview();
           } catch (e) {
             show(piOut, false, e.message);
+          }
+        });
+      };
+      async function loadReleasePolicyOverview() {
+        const res = await callApi('/release-policy/admin', 'GET');
+        const p = res.policy || {};
+        renderStatCards(rpStats, [
+          ['Latest Version', p.latestVersion || '—'],
+          ['Version Code', p.latestVersionCode || '—'],
+          ['Minimum Supported', p.minimumSupportedVersion || '—'],
+          ['Last Announced', res.lastAnnouncedVersion || '—'],
+          ['APK Size', p.apkSizeBytes ? (Math.round((p.apkSizeBytes / 1048576) * 10) / 10) + ' MB' : '—'],
+        ]);
+      }
+
+      const rpRefreshBtn = document.getElementById('rpRefreshBtn');
+      rpRefreshBtn.onclick = function () {
+        withBusy(rpRefreshBtn, 'Loading…', async function () {
+          try {
+            await loadReleasePolicyOverview();
+            setLockedState(true, 'Unlocked');
+            show(rpOut, true, 'Loaded current releasePolicy/latest.');
+          } catch (e) {
+            show(rpOut, false, e.message);
+          }
+        });
+      };
+
+      const rpSyncBtn = document.getElementById('rpSyncBtn');
+      rpSyncBtn.onclick = function () {
+        withBusy(rpSyncBtn, 'Syncing…', async function () {
+          try {
+            const makeMandatory = document.getElementById('rpMandatory').value === 'true';
+            const markAnnounced = document.getElementById('rpMarkAnnounced').value !== 'false';
+            const res = await callApi('/release-policy/admin/sync', 'POST', {
+              makeMandatory: makeMandatory,
+              markAnnounced: markAnnounced,
+            });
+            setLockedState(true, 'Unlocked');
+            const v = res.policy && res.policy.latestVersion ? res.policy.latestVersion : 'latest';
+            show(rpOut, true, 'Synced releasePolicy/latest to v' + v + ' (announced: ' + (res.lastAnnouncedVersion || '—') + ').');
+            await loadReleasePolicyOverview();
+            callApi('/cron/run', 'POST', { dryRun: true }).then(renderStats).catch(function () {});
+          } catch (e) {
+            show(rpOut, false, e.message);
           }
         });
       };

@@ -54,6 +54,10 @@ import {
   verifyPlayIntegritySubmission,
 } from './playIntegrity.js';
 import {
+  readReleasePolicyAdminState,
+  syncReleasePolicyFromGitHub,
+} from './releasePolicy.js';
+import {
   generateVipKeys,
   getVipCatalogConfig,
   listVipKeys,
@@ -440,6 +444,41 @@ export default {
       } catch (err) {
         console.error('[worker] /integrity/nonce error:', err);
         return json({ error: 'Could not issue integrity nonce', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/release-policy/admin') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
+      try {
+        const state = await readReleasePolicyAdminState(env);
+        return adminJson({ ok: true, ...state });
+      } catch (err) {
+        console.error('[worker] /release-policy/admin error:', err);
+        return adminJson({ error: 'Failed to load release policy' }, 502);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/release-policy/admin/sync') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: { makeMandatory?: unknown; markAnnounced?: unknown; minimumSupportedVersion?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        /* empty JSON body uses safe defaults */
+      }
+      try {
+        const result = await syncReleasePolicyFromGitHub(env, {
+          makeMandatory: body.makeMandatory === true,
+          markAnnounced: body.markAnnounced !== false,
+          minimumSupportedVersion:
+            typeof body.minimumSupportedVersion === 'string' ? body.minimumSupportedVersion : undefined,
+        });
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        console.error('[worker] /release-policy/admin/sync error:', err);
+        return adminJson({ error: err instanceof Error ? err.message : 'Release sync failed' }, 400);
       }
     }
 

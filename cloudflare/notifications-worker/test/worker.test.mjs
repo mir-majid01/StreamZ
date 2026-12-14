@@ -28,6 +28,11 @@ import {
   validateModelSelection,
 } from '../dist/aiService.js';
 import {
+  formatReleaseNotesSummary,
+  syncReleasePolicyFromGitHub,
+  versionToCode,
+} from '../dist/releasePolicy.js';
+import {
   FREE_KEY_ACTOR,
   FREE_KEY_BATCH_ID,
   FREE_KEY_BATCH_LABEL,
@@ -1081,4 +1086,68 @@ test('Play Integrity nonce, cert digest conversion, monitor vs enforce, and repl
   );
   assert.equal(padFail.allowed, false);
   assert.match(padFail.reason, /^NONCE_MISMATCH:r\d+_n\d+_p\d_s\d$/);
+});
+
+test('syncReleasePolicyFromGitHub verifies SHA-256, preserves signer/minVersion, and guards admin routes', async () => {
+  assert.equal(versionToCode('2.3.23'), 20323);
+  assert.equal(formatReleaseNotesSummary('## Title\n- **Fix:** Device binding'), 'Fix: Device binding');
+
+  const validCert = '9a883be09b1e3c90f26e6c907b86338078d25b6940b484c9992b24b7c7c511d4';
+  const validSha = 'af77cea7dec258442c64ba982f0cd7f7ca680543c8be3f9aacc146bc32655a41';
+  const { docs, fetchFn } = createInMemoryFirestoreFetch(
+    {
+      'releasePolicy/latest': {
+        latestVersion: '2.3.21',
+        latestVersionCode: 20321,
+        minimumSupportedVersion: '2.3.21',
+        minimumSupportedVersionCode: 1,
+        signingCertSha256: validCert,
+      },
+      'config/notificationState': {
+        lastAnnouncedVersion: '2.3.21',
+      },
+    },
+    async (u) => {
+      if (u === 'https://api.github.com/repos/mir-majid01/StreamZ/releases/latest') {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v2.3.23',
+            published_at: '2026-12-14T16:59:00Z',
+            body: "## What's New\n- **Renewal Fix:** Real state shown.",
+            assets: [
+              {
+                name: 'app-release.apk',
+                browser_download_url: 'https://github.com/mir-majid01/StreamZ/releases/download/v2.3.23/app-release.apk',
+                size: 82228602,
+              },
+              {
+                name: 'app-release.apk.sha256',
+                browser_download_url: 'https://github.com/mir-majid01/StreamZ/releases/download/v2.3.23/app-release.apk.sha256',
+                size: 82,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/app-release.apk.sha256')) {
+        return new Response(`${validSha}  app-release.apk\n`, { status: 200 });
+      }
+      return null;
+    },
+  );
+
+  const synced = await syncReleasePolicyFromGitHub(baseEnv, { makeMandatory: false, markAnnounced: true }, fetchFn);
+  assert.equal(synced.policy.latestVersion, '2.3.23');
+  assert.equal(synced.policy.latestVersionCode, 20323);
+  assert.equal(synced.policy.minimumSupportedVersion, '2.3.21');
+  assert.equal(synced.policy.signingCertSha256, validCert);
+  assert.equal(synced.policy.apkSha256, validSha);
+  assert.equal(docs.get('config/notificationState').data.lastAnnouncedVersion, '2.3.23');
+
+  assert.equal((await worker.fetch(new Request('https://w.test/release-policy/admin'), baseEnv)).status, 401);
+  assert.equal(
+    (await worker.fetch(new Request('https://w.test/release-policy/admin/sync', { method: 'POST' }), baseEnv)).status,
+    403,
+  );
 });
