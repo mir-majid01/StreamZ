@@ -274,6 +274,37 @@ export default {
       }
     }
 
+    if (request.method === 'POST' && path === '/ai-chat') {
+      if (!env.NVIDIA_API_KEY) {
+        return json({ error: 'NVIDIA_API_KEY not configured on server' }, 503);
+      }
+      const token = extractBearerToken(request);
+      if (!token) return json({ error: 'Unauthorized' }, 401);
+      const verified = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
+      if (!verified) return json({ error: 'Unauthorized' }, 401);
+      let body: { messages?: Array<{ role: string; content: string }>; model?: string };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.NVIDIA_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: body.model || 'meta/llama-3.3-70b-instruct',
+          messages: body.messages ?? [],
+          temperature: 0.6,
+          max_tokens: 900,
+        }),
+      });
+      const data = await res.json();
+      return json(data, res.status);
+    }
+
     return json({ error: 'Not found' }, 404);
   },
 

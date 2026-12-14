@@ -316,7 +316,92 @@ async function fetchEpornerSearchPage(
   }
 }
 
-const MIXED_FEED_STREAMS = ['all', 'american', 'european', 'latina', 'milf'] as const;
+const MIXED_FEED_STREAMS = ['all', 'american', 'european'] as const;
+
+const mapRedTubeOrdering = (order: AdultSortOrder): string => {
+  switch (order) {
+    case 'most-popular':
+      return 'mostviewed';
+    case 'top-rated':
+      return 'rating';
+    case 'latest':
+    case 'top-weekly':
+    default:
+      return 'newest';
+  }
+};
+
+async function fetchRedTubeSearchPage(
+  query: string,
+  order: AdultSortOrder,
+  page: number,
+): Promise<AdultVideoSearchResult> {
+  const params = new URLSearchParams({
+    data: 'redtube.Videos.searchVideos',
+    output: 'json',
+    thumbsize: 'big',
+    ordering: mapRedTubeOrdering(order),
+    page: String(page),
+  });
+  if (query && query !== 'all' && query !== '__mixed__') {
+    params.set('search', query);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetch(`https://api.redtube.com/?${params.toString()}`, {
+      signal: controller.signal,
+      headers: { 'User-Agent': EPORNER_UA, Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`Catalog HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      count?: number;
+      videos?: Array<{
+        video?: {
+          video_id?: string;
+          title?: string;
+          duration?: string;
+          views?: number;
+          rating?: string;
+          thumb?: string;
+          default_thumb?: string;
+          embed_url?: string;
+        };
+      }>;
+    };
+    const items: AdultVideoItem[] = [];
+    for (const row of data.videos ?? []) {
+      const v = row.video;
+      if (!v) continue;
+      const rawId = String(v.video_id ?? '').trim();
+      const title = String(v.title ?? '').trim();
+      const thumbUrl = safeHttpsUrl(v.default_thumb ?? v.thumb) ?? '';
+      if (!rawId || !title || !thumbUrl) continue;
+      const ratingNum = Number(v.rating ?? 80);
+      const ratingOut = Number.isFinite(ratingNum)
+        ? (Math.min(5, Math.max(1, ratingNum / 20))).toFixed(1)
+        : '4.5';
+      items.push({
+        id: `rt:${rawId}`,
+        title,
+        thumbUrl,
+        durationSec: 0,
+        durationLabel: String(v.duration ?? '0:00'),
+        views: Number(v.views ?? 0),
+        rating: ratingOut,
+        tags: [],
+        embedUrl: safeHttpsUrl(v.embed_url) ?? `https://embed.redtube.com/?id=${rawId}`,
+      });
+    }
+    return {
+      items,
+      page,
+      totalPages: Math.max(1, Math.ceil(Number(data.count ?? 200) / 20)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function interleaveAdultFeeds(lists: AdultVideoItem[][]): AdultVideoItem[] {
   const seen = new Set<string>();
@@ -345,29 +430,130 @@ export async function fetchAdultVideos(options: {
   const order = options.order ?? 'latest';
 
   if (!rawQuery && (!catQuery || catQuery === '__mixed__')) {
-    const settled = await Promise.allSettled(
-      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 10)),
+    const epornerSettled = await Promise.allSettled(
+      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 12)),
     );
-    const successful = settled
+    const epornerOk = epornerSettled
       .filter((r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled')
       .map((r) => r.value);
-    if (successful.length === 0) {
-      throw new Error('Unable to load feed.');
+    if (epornerOk.length > 0) {
+      return {
+        items: interleaveAdultFeeds(epornerOk.map((s) => s.items)),
+        page,
+        totalPages: Math.max(...epornerOk.map((s) => s.totalPages)),
+      };
     }
-    return {
-      items: interleaveAdultFeeds(successful.map((s) => s.items)),
-      page,
-      totalPages: Math.max(...successful.map((s) => s.totalPages)),
-    };
+    const rtSettled = await Promise.allSettled([
+      fetchRedTubeSearchPage('american', order, page),
+      fetchRedTubeSearchPage('european', order, page),
+      fetchRedTubeSearchPage('milf', order, page),
+    ]);
+    const rtOk = rtSettled
+      .filter((r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled')
+      .map((r) => r.value);
+    if (rtOk.length > 0) {
+      return {
+        items: interleaveAdultFeeds(rtOk.map((s) => s.items)),
+        page,
+        totalPages: Math.max(...rtOk.map((s) => s.totalPages)),
+      };
+    }
+    throw new Error('Unable to load feed.');
   }
 
   const q = (rawQuery || catQuery || 'all').slice(0, 80);
-  return fetchEpornerSearchPage(q, order, page, 30);
+  try {
+    return await fetchEpornerSearchPage(q, order, page, 30);
+  } catch {
+    return await fetchRedTubeSearchPage(q, order, page);
+  }
+}
+
+async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultStreams> {
+  const pageUrl = `https://www.redtube.com/${encodeURIComponent(rawId)}`;
+  const headers = {
+    'User-Agent': EPORNER_UA,
+    Referer: pageUrl,
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const res = await fetch(pageUrl, {
+      signal: controller.signal,
+      headers: { 'User-Agent': EPORNER_UA },
+    });
+    if (!res.ok) throw new Error(`Stream page HTTP ${res.status}`);
+    const html = await res.text();
+    const mp4Qualities: AdultStreamQuality[] = [];
+    let hlsUrl: string | null = null;
+
+    const defMatch = html.match(/mediaDefinition\s*:\s*(\[[\s\S]*?\])\s*,\s*\n/);
+    if (defMatch?.[1]) {
+      try {
+        const defs = JSON.parse(defMatch[1]) as Array<{ format?: string; videoUrl?: string }>;
+        await Promise.allSettled(
+          defs.map(async (d) => {
+            if (!d.videoUrl) return;
+            const fullUrl = d.videoUrl.startsWith('/')
+              ? `https://www.redtube.com${d.videoUrl}`
+              : d.videoUrl;
+            const mr = await fetch(fullUrl, { signal: controller.signal, headers });
+            if (!mr.ok) return;
+            const list = (await mr.json()) as Array<{ quality?: string; videoUrl?: string }>;
+            if (Array.isArray(list)) {
+              for (const item of list) {
+                const u = safeHttpsUrl(item.videoUrl);
+                if (!u) continue;
+                if (d.format === 'hls') {
+                  if (!hlsUrl) hlsUrl = u;
+                } else {
+                  const label = String(item.quality || '360p').replace(/(\d+)$/, '$1p');
+                  mp4Qualities.push({ label, url: u, height: parseHeightFromLabel(label) });
+                }
+              }
+            }
+          }),
+        );
+      } catch {
+        /* fall through to HTML regex fallback */
+      }
+    }
+
+    if (mp4Qualities.length === 0 && !hlsUrl) {
+      const fallbackUrls =
+        html.match(/https?:\\?\/\\?\/[^"'\s]+\.mp4[^"'\s]*/gi) ?? [];
+      for (const raw of fallbackUrls) {
+        const clean = raw.replace(/\\\//g, '/').replace(/&amp;/g, '&');
+        if (/ev-ph\.rdtcdn\.com/i.test(clean)) {
+          mp4Qualities.push({ label: '360p', url: clean, height: 360 });
+          break;
+        }
+      }
+    }
+
+    mp4Qualities.sort((a, b) => b.height - a.height);
+    const bestPlaybackUrl = hlsUrl ?? mp4Qualities[0]?.url;
+    if (!bestPlaybackUrl) {
+      throw new Error('No playable stream sources returned.');
+    }
+    return {
+      videoId: `rt:${rawId}`,
+      mp4Qualities,
+      hlsUrl,
+      bestPlaybackUrl,
+      headers,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function resolveAdultVideoStreams(videoId: string): Promise<ResolvedAdultStreams> {
   const cleanId = videoId.trim();
   if (!cleanId) throw new Error('Missing video ID');
+  if (cleanId.startsWith('rt:')) {
+    return resolveRedTubeVideoStreams(cleanId.slice(3));
+  }
   const embedUrl = `https://www.eporner.com/embed/${cleanId}/`;
   const headers = {
     'User-Agent': EPORNER_UA,

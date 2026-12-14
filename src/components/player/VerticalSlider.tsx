@@ -1,6 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { type LayoutChangeEvent, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+} from 'react-native-reanimated';
 import type { Sun } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Icon } from '@/components/ui/icon';
@@ -17,11 +22,14 @@ interface VerticalSliderProps {
 
 const TRACK_HEIGHT_FALLBACK = 140;
 const THUMB_SIZE = 14;
+const EMIT_THROTTLE_MS = 40;
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
 /**
- * RNGH-driven vertical scrubber for brightness/volume. Computes local `y` directly
- * inside the track container with zero async bridge geometry lookup, keeping the
- * thumb responsive without fighting backdrop gestures.
+ * UI-thread Reanimated + RNGH vertical scrubber for brightness/volume.
+ * Fill and thumb animate at 120fps with zero React re-renders during drag;
+ * native system brightness/volume updates are throttled cleanly.
  */
 export const VerticalSlider = ({
   value,
@@ -29,23 +37,48 @@ export const VerticalSlider = ({
   onAdjustChange,
   icon,
 }: VerticalSliderProps) => {
-  const [height, setHeight] = useState(TRACK_HEIGHT_FALLBACK);
   const [dragging, setDragging] = useState(false);
-  const [dragValue, setDragValue] = useState(0);
+  const [pctLabel, setPctLabel] = useState(() => Math.round(clamp01(value) * 100));
 
-  const trackHeightRef = useRef(TRACK_HEIGHT_FALLBACK);
-  const draggingRef = useRef(false);
+  const trackHeightSV = useSharedValue(TRACK_HEIGHT_FALLBACK);
+  const valueSV = useSharedValue(clamp01(value));
+  const draggingSV = useSharedValue(false);
+  const lastEmitAtRef = useRef(0);
+
   const onChangeRef = useRef(onChange);
   const onAdjustChangeRef = useRef(onAdjustChange);
   onChangeRef.current = onChange;
   onAdjustChangeRef.current = onAdjustChange;
 
-  const clamp = (v: number) => Math.min(1, Math.max(0, v));
+  useEffect(() => {
+    if (!draggingSV.value) {
+      valueSV.value = clamp01(value);
+    }
+  }, [value, draggingSV, valueSV]);
 
-  const valueFromLocalY = (y: number) => {
-    const h = trackHeightRef.current;
-    if (h <= 0) return 0;
-    return clamp(1 - y / h);
+  const emitStart = (v: number) => {
+    setDragging(true);
+    setPctLabel(Math.round(v * 100));
+    onAdjustChangeRef.current?.(true);
+    lastEmitAtRef.current = Date.now();
+    onChangeRef.current(v);
+  };
+
+  const emitMove = (v: number) => {
+    const pct = Math.round(v * 100);
+    setPctLabel((prev) => (prev === pct ? prev : pct));
+    const now = Date.now();
+    if (now - lastEmitAtRef.current >= EMIT_THROTTLE_MS) {
+      lastEmitAtRef.current = now;
+      onChangeRef.current(v);
+    }
+  };
+
+  const emitEnd = (v: number) => {
+    setDragging(false);
+    setPctLabel(Math.round(v * 100));
+    onChangeRef.current(v);
+    onAdjustChangeRef.current?.(false);
   };
 
   const panGesture = useMemo(
@@ -53,46 +86,55 @@ export const VerticalSlider = ({
       Gesture.Pan()
         .minDistance(0)
         .hitSlop({ left: 16, right: 16, top: 8, bottom: 8 })
-        .runOnJS(true)
         .onBegin((e) => {
-          draggingRef.current = true;
-          setDragging(true);
-          onAdjustChangeRef.current?.(true);
-          const v = valueFromLocalY(e.y);
-          setDragValue(v);
-          onChangeRef.current(v);
+          'worklet';
+          draggingSV.value = true;
+          const h = trackHeightSV.value;
+          const v = h > 0 ? Math.min(1, Math.max(0, 1 - e.y / h)) : 0;
+          valueSV.value = v;
+          runOnJS(emitStart)(v);
         })
         .onUpdate((e) => {
-          const v = valueFromLocalY(e.y);
-          setDragValue(v);
-          onChangeRef.current(v);
+          'worklet';
+          const h = trackHeightSV.value;
+          const v = h > 0 ? Math.min(1, Math.max(0, 1 - e.y / h)) : 0;
+          valueSV.value = v;
+          runOnJS(emitMove)(v);
         })
         .onFinalize((e) => {
-          if (draggingRef.current) {
-            const v = valueFromLocalY(e.y);
-            onChangeRef.current(v);
+          'worklet';
+          const wasDragging = draggingSV.value;
+          draggingSV.value = false;
+          const h = trackHeightSV.value;
+          const v = h > 0 ? Math.min(1, Math.max(0, 1 - e.y / h)) : valueSV.value;
+          if (wasDragging) {
+            valueSV.value = v;
+            runOnJS(emitEnd)(v);
           }
-          draggingRef.current = false;
-          setDragging(false);
-          onAdjustChangeRef.current?.(false);
         }),
-    [],
+    [draggingSV, trackHeightSV, valueSV],
   );
+
+  const fillStyle = useAnimatedStyle(() => ({
+    height: valueSV.value * trackHeightSV.value,
+  }));
+
+  const thumbStyle = useAnimatedStyle(() => {
+    const h = trackHeightSV.value;
+    const fill = valueSV.value * h;
+    const bottom = Math.min(Math.max(0, h - THUMB_SIZE), Math.max(0, fill - THUMB_SIZE / 2));
+    return {
+      bottom,
+      transform: [{ scale: draggingSV.value ? 1.15 : 1 }],
+    };
+  });
 
   const onLayout = (e: LayoutChangeEvent) => {
     const h = e.nativeEvent.layout.height;
     if (h > 0) {
-      trackHeightRef.current = h;
-      setHeight(h);
+      trackHeightSV.value = h;
     }
   };
-
-  const display = dragging ? dragValue : clamp(value);
-  const fillHeight = display * height;
-  const thumbBottom = Math.min(
-    Math.max(0, height - THUMB_SIZE),
-    Math.max(0, fillHeight - THUMB_SIZE / 2),
-  );
 
   return (
     <VStack space="sm" className="items-center">
@@ -109,7 +151,7 @@ export const VerticalSlider = ({
           }}
         >
           <Text size="2xs" bold className="text-white">
-            {Math.round(display * 100)}%
+            {pctLabel}%
           </Text>
         </Box>
       ) : (
@@ -118,26 +160,38 @@ export const VerticalSlider = ({
       <GestureDetector gesture={panGesture}>
         <View
           onLayout={onLayout}
-          style={{ height: 140, width: 32, justifyContent: 'center', alignItems: 'center' }}
+          style={{ height: 140, width: 34, justifyContent: 'center', alignItems: 'center' }}
           collapsable={false}
         >
-          <Box className="h-full w-1.5 rounded-full bg-muted-foreground/40">
-            <Box
-              className="absolute bottom-0 w-1.5 rounded-full bg-primary"
-              style={{ height: fillHeight }}
+          <Box className="h-full w-1.5 rounded-full bg-muted-foreground/40 overflow-hidden">
+            <Animated.View
               pointerEvents="none"
+              style={[
+                {
+                  position: 'absolute',
+                  bottom: 0,
+                  width: 6,
+                  borderRadius: 999,
+                  backgroundColor: '#E50914',
+                },
+                fillStyle,
+              ]}
             />
           </Box>
-          <Box
-            className="absolute rounded-full bg-primary"
-            style={{
-              width: dragging ? THUMB_SIZE + 2 : THUMB_SIZE,
-              height: dragging ? THUMB_SIZE + 2 : THUMB_SIZE,
-              bottom: thumbBottom,
-              borderWidth: dragging ? 2 : 0,
-              borderColor: '#FFFFFF',
-            }}
+          <Animated.View
             pointerEvents="none"
+            style={[
+              {
+                position: 'absolute',
+                width: THUMB_SIZE,
+                height: THUMB_SIZE,
+                borderRadius: THUMB_SIZE / 2,
+                backgroundColor: '#E50914',
+                borderWidth: dragging ? 2 : 0,
+                borderColor: '#FFFFFF',
+              },
+              thumbStyle,
+            ]}
           />
         </View>
       </GestureDetector>

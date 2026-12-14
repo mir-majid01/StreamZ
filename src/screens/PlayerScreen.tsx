@@ -1777,6 +1777,37 @@ export const PlayerScreen = ({
         extractorSubtitles={extractorSubtitles}
         onPlaybackFailed={playingDownloaded || directPlayback ? undefined : handlePlaybackFailed}
         onPlaybackConfirmed={handlePlaybackConfirmed}
+        onAudioLanguageMismatch={(claimedLanguage, resumeFrom) => {
+          if (playingDownloaded || directPlayback) return;
+          const badId = activeStreamflixSourceId;
+          if (badId) {
+            markTriedStreamflix(badId);
+          }
+          const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
+          const norm = claimedLanguage.trim().toLowerCase();
+          const alt = pool.find(
+            (s) =>
+              s.id !== badId &&
+              !triedStreamflixIdsRef.current.has(s.id) &&
+              s.language?.trim().toLowerCase() === norm,
+          );
+          if (alt) {
+            handleSelectStreamflixSource(alt.id, resumeFrom, { failover: true });
+            return;
+          }
+          toast.show({
+            placement: 'top',
+            duration: 3600,
+            render: ({ id }) => (
+              <Toast nativeID={id} action="warning" variant="solid">
+                <ToastTitle>{claimedLanguage} audio unavailable on this title</ToastTitle>
+                <ToastDescription>
+                  The provider returned an English-only stream for this episode.
+                </ToastDescription>
+              </Toast>
+            ),
+          });
+        }}
         privateVault={privateVault}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}

@@ -18,6 +18,7 @@ export type RootStackParamList = {
   Blocked: undefined;
   Main: undefined;
   Search: undefined;
+  AiAssistant: undefined;
   Downloads: undefined;
   Detail: { item: MediaItem; privateVault?: boolean };
   AdultVault: undefined;

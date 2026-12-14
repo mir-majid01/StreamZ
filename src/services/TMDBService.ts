@@ -360,17 +360,53 @@ class TMDBServiceImpl {
 
   // ── Search ───────────────────────────────────────────────────────────
   async searchMulti(query: string, page = 1): Promise<TMDBResponse<MediaItem>> {
-    const data = await this.request<TMDBResponse<MediaItem>>('/search/multi', {
-      query,
-      page,
-      include_adult: false,
+    const trimmed = query.trim();
+    const aliasRules: [RegExp, string][] = [
+      [/\bbig+\s*bos+\b/i, 'Bigg Boss'],
+      [/\btarak\s*mehta\b/i, 'Taarak Mehta'],
+      [/\bmirzapur\b/i, 'Mirzapur'],
+      [/\bkapil\s*sharma\b/i, 'The Kapil Sharma Show'],
+      [/\bkhatron\s*ke\s*khiladi\b/i, 'Fear Factor: Khatron Ke Khiladi'],
+      [/\banupama+\b/i, 'Anupamaa'],
+    ];
+    const matchedAlias =
+      page === 1
+        ? aliasRules.find(([rx]) => rx.test(trimmed))?.[1]
+        : undefined;
+    const altQuery =
+      matchedAlias && matchedAlias.toLowerCase() !== trimmed.toLowerCase()
+        ? matchedAlias
+        : undefined;
+
+    const [primary, secondary] = await Promise.all([
+      this.request<TMDBResponse<MediaItem>>('/search/multi', {
+        query: trimmed,
+        page,
+        include_adult: false,
+      }),
+      altQuery
+        ? this.request<TMDBResponse<MediaItem>>('/search/multi', {
+            query: altQuery,
+            page: 1,
+            include_adult: false,
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const combined = [
+      ...(secondary?.results ?? []),
+      ...primary.results,
+    ].filter((item) => item.media_type === 'movie' || item.media_type === 'tv');
+    const seen = new Set<string>();
+    const deduped = combined.filter((item) => {
+      const k = `${item.media_type}-${item.id}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
     });
-    // Keep only movies and tv shows (drop person results).
     return {
-      ...data,
-      results: data.results.filter(
-        (item) => item.media_type === 'movie' || item.media_type === 'tv',
-      ),
+      ...primary,
+      results: deduped,
     };
   }
 

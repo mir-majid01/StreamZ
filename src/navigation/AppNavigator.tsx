@@ -11,6 +11,7 @@ import { LoginScreen } from '@/src/screens/LoginScreen';
 import { SubscriptionScreen } from '@/src/screens/SubscriptionScreen';
 import { BlockedScreen } from '@/src/screens/BlockedScreen';
 import { SearchScreen } from '@/src/screens/SearchScreen';
+import { AiAssistantScreen } from '@/src/screens/AiAssistantScreen';
 import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
 import { DetailScreen } from '@/src/screens/DetailScreen';
 import { AdultVaultScreen } from '@/src/screens/AdultVaultScreen';
@@ -164,6 +165,7 @@ export const AppNavigator = () => {
             header, downloads under Settings), so they need stack entries of
             their own. TV renders both inside its side-rail shell instead. */}
         <Stack.Screen name="Search" component={SearchScreen} />
+        <Stack.Screen name="AiAssistant" component={AiAssistantScreen} />
         <Stack.Screen name="Downloads" component={DownloadsScreen} />
         <Stack.Screen
           name="Detail"

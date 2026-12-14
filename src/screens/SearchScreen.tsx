@@ -52,6 +52,7 @@ export const SearchScreen = () => {
   const deviceKind = useDeviceKind();
 
   const [query, setQuery] = useState('');
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'movie' | 'tv'>('all');
   const [results, setResults] = useState<MediaItem[]>([]);
   const [trending, setTrending] = useState<MediaItem[]>([]);
   const [trendingLoading, setTrendingLoading] = useState(true);
@@ -140,7 +141,11 @@ export const SearchScreen = () => {
 
   const hasQuery = debouncedQuery.trim().length > 0;
   const showTrending = !hasQuery;
-  const data = showTrending ? trending : results;
+  const rawData = showTrending ? trending : results;
+  const data =
+    mediaFilter === 'all'
+      ? rawData
+      : rawData.filter((item) => item.media_type === mediaFilter);
 
   const columns = getGridColumns(deviceKind);
   const padding = getHorizontalPadding(deviceKind);
@@ -184,6 +189,37 @@ export const SearchScreen = () => {
             />
           </Input>
         </Box>
+      </HStack>
+
+      <HStack space="sm" className="mb-3">
+        {(
+          [
+            ['all', 'All'],
+            ['movie', 'Movies'],
+            ['tv', 'TV & Serials'],
+          ] as const
+        ).map(([key, label]) => {
+          const active = mediaFilter === key;
+          return (
+            <Focusable
+              key={key}
+              onPress={() => setMediaFilter(key)}
+              className={`rounded-full px-3.5 py-1.5 border ${
+                active
+                  ? 'bg-primary border-primary'
+                  : 'bg-card border-border'
+              }`}
+            >
+              <Text
+                size="xs"
+                bold
+                className={active ? 'text-white' : 'text-muted-foreground'}
+              >
+                {label}
+              </Text>
+            </Focusable>
+          );
+        })}
       </HStack>
 
       {(loading || (showTrending && trendingLoading)) && (

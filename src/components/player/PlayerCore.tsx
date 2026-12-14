@@ -190,6 +190,11 @@ interface PlayerCoreProps {
   onPlayRecommendation?: (item: MediaItem) => void;
   /** Private VIP mode: exclude playback from Continue Watching, Watch History, resume, and telemetry. */
   privateVault?: boolean;
+  /**
+   * Fired when a source claimed a specific audio dub language (e.g. Hindi)
+   * but the loaded media tracks do not include that language at all.
+   */
+  onAudioLanguageMismatch?: (claimedLanguage: string, resumeFrom: number) => void;
 }
 
 /** Android has no PiP concept below API 26; iOS/tvOS support it wherever the
@@ -255,6 +260,7 @@ export const PlayerCore = ({
   isLocalDownload = false,
   onPlayRecommendation,
   privateVault = false,
+  onAudioLanguageMismatch,
 }: PlayerCoreProps) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isFocused = useIsFocused();
@@ -364,6 +370,16 @@ export const PlayerCore = ({
   );
   const manualAudioPickRef = useRef(false);
   const defaultAudioIndexRef = useRef<number | null>(null);
+  const audioMismatchFiredRef = useRef(false);
+  const onAudioLanguageMismatchRef = useRef(onAudioLanguageMismatch);
+  onAudioLanguageMismatchRef.current = onAudioLanguageMismatch;
+  const claimedSourceLanguage = useMemo(() => {
+    const active = streamflixSources?.find((s) => s.id === activeStreamflixSourceId);
+    return active?.language?.trim() || null;
+  }, [streamflixSources, activeStreamflixSourceId]);
+  const claimedSourceLanguageRef = useRef(claimedSourceLanguage);
+  claimedSourceLanguageRef.current = claimedSourceLanguage;
+
   const onAudioTracks = useCallback(
     (data: OnAudioTracksData) => {
       const tracks = data.audioTracks ?? [];
@@ -373,17 +389,41 @@ export const PlayerCore = ({
         defaultAudioIndexRef.current =
           tracks.find((t) => t.selected)?.index ?? tracks[0]?.index ?? 0;
       }
-      if (!manualAudioPickRef.current && audioSettings.preferredLanguage) {
-        const preferred = findPreferredAudioTrackIndex(
-          tracks,
-          audioSettings.preferredLanguage,
-        );
+      const targetLang =
+        claimedSourceLanguageRef.current || audioSettings.preferredLanguage;
+      if (!manualAudioPickRef.current && targetLang) {
+        const preferred = findPreferredAudioTrackIndex(tracks, targetLang);
         if (preferred !== null) {
           setSelectedAudioIndex(preferred);
+          return;
+        }
+      }
+      if (
+        claimedSourceLanguageRef.current &&
+        tracks.length > 0 &&
+        !audioMismatchFiredRef.current
+      ) {
+        const claimedNorm = normalizeAudioLanguageCode(claimedSourceLanguageRef.current);
+        const hasClaimedInTracks = claimedNorm
+          ? findPreferredAudioTrackIndex(tracks, claimedSourceLanguageRef.current) !== null
+          : true;
+        const hasClaimedInHls = claimedNorm
+          ? hlsAudioRenditions.some(
+              (r) =>
+                normalizeAudioLanguageCode(r.language ?? '') === claimedNorm ||
+                normalizeAudioLanguageCode(r.name ?? '') === claimedNorm,
+            )
+          : true;
+        if (!hasClaimedInTracks && !hasClaimedInHls) {
+          audioMismatchFiredRef.current = true;
+          onAudioLanguageMismatchRef.current?.(
+            claimedSourceLanguageRef.current,
+            currentTimeRef.current,
+          );
         }
       }
     },
-    [audioSettings.preferredLanguage],
+    [audioSettings.preferredLanguage, hlsAudioRenditions],
   );
 
   // If the native player omitted ISO language tags on its reported audio tracks
@@ -1618,16 +1658,30 @@ export const PlayerCore = ({
     }
   }, [canHorizontalDrag]);
 
+  const canHorizontalDragRef = useRef(canHorizontalDrag);
+  canHorizontalDragRef.current = canHorizontalDrag;
+  const canHold2xRef = useRef(canHold2x);
+  canHold2xRef.current = canHold2x;
+  const windowWidthRef = useRef(windowWidth);
+  windowWidthRef.current = windowWidth;
+  const commitSeekSecondsRef = useRef(commitSeekSeconds);
+  commitSeekSecondsRef.current = commitSeekSeconds;
+  const handleSurfaceDoubleTapRef = useRef(handleSurfaceDoubleTap);
+  handleSurfaceDoubleTapRef.current = handleSurfaceDoubleTap;
+  const toggleRef = useRef(toggle);
+  toggleRef.current = toggle;
+
   const surfaceGesture = useMemo(() => {
     const horizontalDrag = Gesture.Pan()
-      .enabled(canHorizontalDrag)
+      .enabled(true)
       .activeOffsetX([-HORIZONTAL_DRAG_MIN_X, HORIZONTAL_DRAG_MIN_X])
       .failOffsetY([-HORIZONTAL_DRAG_MAX_Y, HORIZONTAL_DRAG_MAX_Y])
       .runOnJS(true)
       .onStart(() => {
+        setHolding2x(false);
+        if (!canHorizontalDragRef.current) return;
         dragSeekStartRef.current = currentTimeRef.current;
         dragSeekTargetRef.current = currentTimeRef.current;
-        setHolding2x(false);
         setDragSeekPreview({
           startSeconds: currentTimeRef.current,
           targetSeconds: currentTimeRef.current,
@@ -1635,18 +1689,19 @@ export const PlayerCore = ({
         });
       })
       .onUpdate((e) => {
+        if (!canHorizontalDragRef.current) return;
         const preview = computeHorizontalDragTarget({
           startSeconds: dragSeekStartRef.current,
           deltaX: e.translationX,
-          containerWidth: windowWidth,
+          containerWidth: windowWidthRef.current,
           durationSeconds: durationRef.current,
         });
         dragSeekTargetRef.current = preview.targetSeconds;
         setDragSeekPreview(preview);
       })
       .onEnd((_e, success) => {
-        if (success && dragSeekTargetRef.current != null) {
-          commitSeekSeconds(dragSeekTargetRef.current);
+        if (success && canHorizontalDragRef.current && dragSeekTargetRef.current != null) {
+          commitSeekSecondsRef.current(dragSeekTargetRef.current);
         }
       })
       .onFinalize(() => {
@@ -1656,10 +1711,13 @@ export const PlayerCore = ({
 
     const longPress = Gesture.LongPress()
       .minDuration(HOLD_TO_2X_MIN_DURATION_MS)
-      .maxDistance(30)
+      .maxDistance(36)
       .runOnJS(true)
       .onStart(() => {
-        if (canHold2x) setHolding2x(true);
+        if (canHold2xRef.current) setHolding2x(true);
+      })
+      .onEnd(() => {
+        setHolding2x(false);
       })
       .onFinalize(() => {
         setHolding2x(false);
@@ -1671,7 +1729,7 @@ export const PlayerCore = ({
       .maxDuration(250)
       .runOnJS(true)
       .onEnd((e, success) => {
-        if (success) handleSurfaceDoubleTap(e.x);
+        if (success) handleSurfaceDoubleTapRef.current(e.x);
       });
 
     const singleTap = Gesture.Tap()
@@ -1679,21 +1737,14 @@ export const PlayerCore = ({
       .maxDuration(250)
       .runOnJS(true)
       .onEnd((_e, success) => {
-        if (success) toggle();
+        if (success) toggleRef.current();
       });
 
     return Gesture.Race(
       horizontalDrag,
       Gesture.Exclusive(longPress, doubleTap, singleTap),
     );
-  }, [
-    canHorizontalDrag,
-    canHold2x,
-    commitSeekSeconds,
-    handleSurfaceDoubleTap,
-    toggle,
-    windowWidth,
-  ]);
+  }, []);
 
   return (
     <Box className={`flex-1 bg-black ${isTV ? '' : 'overflow-hidden'}`}>

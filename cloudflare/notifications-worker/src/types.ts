@@ -4,6 +4,7 @@ export interface Env {
   FIREBASE_PRIVATE_KEY: string;
   WORKER_ADMIN_SECRET?: string;
   TMDB_API_KEY?: string;
+  NVIDIA_API_KEY?: string;
   KEYS_STOCK_THRESHOLD?: string;
   KEYS_STOCK_COOLDOWN_HOURS?: string;
   ABUSE_ROTATION_THRESHOLD?: string;

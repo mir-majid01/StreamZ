@@ -16,7 +16,8 @@ import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import { Icon } from '@/components/ui/icon';
 import { VStack } from '@/components/ui/vstack';
-import { Search as SearchIcon } from 'lucide-react-native';
+import { HStack } from '@/components/ui/hstack';
+import { Search as SearchIcon, Sparkles } from 'lucide-react-native';
 import { Focusable } from '@/src/components/Focusable';
 import { AppHeader, HEADER_ACTION_SIZE } from '@/src/components/AppHeader';
 import { HeroCarousel } from '@/src/components/HeroCarousel';
@@ -394,23 +395,32 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
           progress={headerProgress}
           topInset={insets.top}
           right={
-            // A control, not a loose glyph: the hero's own scrim starts at
-            // `transparent` at its top edge, so the header strip gets no
-            // contrast from the artwork behind it. The action carries an opaque
-            // brand surface and a hairline border instead, at the header's
-            // minimum touch size.
-            <Focusable
-              onPress={() => navigation.navigate('Search')}
-              accessibilityLabel="Search"
-              className="items-center justify-center rounded-full border border-border bg-card"
-              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-              style={{
-                width: HEADER_ACTION_SIZE,
-                height: HEADER_ACTION_SIZE,
-              }}
-            >
-              <Icon as={SearchIcon} size="xl" className="text-foreground" />
-            </Focusable>
+            <HStack space="sm" className="items-center">
+              <Focusable
+                onPress={() => navigation.navigate('AiAssistant')}
+                accessibilityLabel="StreamZ AI"
+                className="items-center justify-center rounded-full border border-border bg-card"
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                style={{
+                  width: HEADER_ACTION_SIZE,
+                  height: HEADER_ACTION_SIZE,
+                }}
+              >
+                <Icon as={Sparkles} size="lg" className="text-primary" />
+              </Focusable>
+              <Focusable
+                onPress={() => navigation.navigate('Search')}
+                accessibilityLabel="Search"
+                className="items-center justify-center rounded-full border border-border bg-card"
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                style={{
+                  width: HEADER_ACTION_SIZE,
+                  height: HEADER_ACTION_SIZE,
+                }}
+              >
+                <Icon as={SearchIcon} size="xl" className="text-foreground" />
+              </Focusable>
+            </HStack>
           }
         />
       </Box>
