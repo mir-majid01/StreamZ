@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { getAuth, onAuthStateChanged, type User } from '@react-native-firebase/auth';
+import { doc, getFirestore, onSnapshot } from '@react-native-firebase/firestore';
 import { decideGate, routeFor, shouldRevalidate, type GateFacts } from '@/src/firebase/subscriptions/gate';
 import { readConfig, validate, TransportError } from '@/src/firebase/subscriptions/api';
 import {
@@ -265,6 +266,25 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!uid || !ensureFirebase()) return;
+    let firstSnapshot = true;
+    const unsub = onSnapshot(
+      doc(getFirestore(), 'users', uid),
+      () => {
+        if (firstSnapshot) {
+          firstSnapshot = false;
+          return;
+        }
+        void refresh();
+      },
+      () => {
+        /* ignore transient snapshot errors */
+      },
+    );
+    return () => unsub();
+  }, [uid, refresh]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {

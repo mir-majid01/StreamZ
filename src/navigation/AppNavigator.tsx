@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useWindowDimensions } from 'react-native';
+import { AppState, useWindowDimensions } from 'react-native';
 import {
   NavigationContainer,
   DarkTheme,
@@ -123,6 +123,18 @@ export const AppNavigator = () => {
     if (!navigationRef.isReady()) return;
     setRouteName(navigationRef.getCurrentRoute()?.name);
   };
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' || !navigationRef.isReady()) return;
+      const active = navigationRef.getCurrentRoute();
+      const params = active?.params as { privateVault?: boolean } | undefined;
+      if (active?.name === 'AdultVault' || params?.privateVault === true) {
+        navigationRef.reset({ index: 0, routes: [{ name: 'Main' }] });
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   return (
     <NavigationContainer

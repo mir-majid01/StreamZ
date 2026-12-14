@@ -15,7 +15,9 @@ export type CategoryQuery =
   | { kind: 'genreTv'; genreId: number; region: string }
   | { kind: 'providerMovie'; providerId: number; region: string }
   | { kind: 'providerTv'; providerId: number; region: string }
-  | { kind: 'providerMixed'; providerId: number; region: string };
+  | { kind: 'providerMixed'; providerId: number; region: string }
+  | { kind: 'indianOtt' }
+  | { kind: 'indianSerials' };
 
 export const tagMedia = <T extends Movie | TVShow>(
   items: T[],
@@ -115,6 +117,14 @@ export const fetchCategoryPage = async (
         tagMedia(movies.results as Movie[], 'movie'),
         tagMedia(shows.results as TVShow[], 'tv'),
       );
+    }
+    case 'indianOtt': {
+      const res = await TMDBService.discoverIndianOTTShows(page);
+      return tagMedia(res.results, 'tv');
+    }
+    case 'indianSerials': {
+      const res = await TMDBService.discoverIndianSerialsAndReality(page);
+      return tagMedia(res.results, 'tv');
     }
     default:
       return [];

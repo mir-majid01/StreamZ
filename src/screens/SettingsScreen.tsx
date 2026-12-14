@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Children, Fragment } from 'react';
 import {
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -27,6 +28,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Gauge,
@@ -58,6 +60,7 @@ import {
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { useServers } from '@/src/hooks/useServers';
 import { UPDATE_CONFIG, WATCH_PARTY_CONFIG } from '@/src/config/env';
+import { BRAND } from '@/src/config/brand';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { getAudioLanguageLabel } from '@/src/utils/audioTracks';
@@ -523,6 +526,12 @@ export const SettingsScreen = () => {
               onPress={() => void runUpdateCheck()}
             />
           ) : null}
+          <Row
+            icon={ExternalLink}
+            title="Official Website"
+            value="streamz-launchpad.vercel.app"
+            onPress={() => void Linking.openURL(BRAND.websiteUrl)}
+          />
           <Row
             icon={Info}
             title="Disclaimer"

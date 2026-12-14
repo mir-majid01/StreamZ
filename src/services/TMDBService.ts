@@ -324,6 +324,23 @@ class TMDBServiceImpl {
     });
   }
 
+  discoverIndianOTTShows(page = 1) {
+    return this.request<TMDBResponse<TVShow>>('/discover/tv', {
+      with_origin_country: 'IN',
+      with_original_language: 'hi',
+      sort_by: 'popularity.desc',
+      page,
+    });
+  }
+
+  discoverIndianSerialsAndReality(page = 1) {
+    return this.request<TMDBResponse<TVShow>>('/discover/tv', {
+      with_origin_country: 'IN',
+      sort_by: 'vote_count.desc',
+      page,
+    });
+  }
+
   discoverByWatchProvider(
     media: 'movie' | 'tv',
     providerId: number,

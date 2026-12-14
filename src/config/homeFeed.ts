@@ -77,6 +77,20 @@ export const buildHomeFeed = (
     wave: 2,
   },
   {
+    id: 'indian-ott',
+    title: 'Indian OTT & Web Series',
+    variant: 'standard',
+    query: { kind: 'indianOtt' },
+    wave: 2,
+  },
+  {
+    id: 'indian-serials',
+    title: 'Indian TV Serials & Reality',
+    variant: 'standard',
+    query: { kind: 'indianSerials' },
+    wave: 2,
+  },
+  {
     id: 'top-10-tv-worldwide',
     title: 'Top 10 TV Worldwide',
     variant: 'topTen',
@@ -179,6 +193,8 @@ export const buildBrowseChips = (
 ): { label: string; query: CategoryQuery }[] => [
   { label: 'Top 10 Movies', query: { kind: 'popularMovies', region } },
   { label: 'Top 10 TV', query: { kind: 'popularTv', region } },
+  { label: 'Indian OTT', query: { kind: 'indianOtt' } },
+  { label: 'TV Serials', query: { kind: 'indianSerials' } },
   { label: 'Worldwide', query: { kind: 'trendingMovies' } },
   {
     label: 'Netflix',

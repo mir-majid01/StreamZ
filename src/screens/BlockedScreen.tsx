@@ -1,20 +1,30 @@
 import React, { useState } from 'react';
-import { Linking, Pressable } from 'react-native';
+import {
+  ActivityIndicator,
+  Linking,
+  Modal,
+  Pressable,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
-import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { Clock, CloudOff, ShieldX, MessageCircle, Mail, type LucideIcon } from 'lucide-react-native';
+import { Clock, CloudOff, KeyRound, ShieldX, MessageCircle, Mail, X, type LucideIcon } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
+import { Text } from '@/components/ui/text';
 import { StreamZAmbient, StreamZButton, StreamZStateView, StreamZText } from '@/src/components/streamz';
 import { BRAND } from '@/src/config/brand';
-import type { RootStackParamList } from '@/src/navigation/types';
 import { signOut } from '@/src/firebase/auth/googleAuth';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
+import { activate } from '@/src/firebase/subscriptions/api';
+import { formatKeyInput, looksPlausible } from '@/src/firebase/subscriptions/keyFormat';
 import {
   keyOutcomeMessage,
+  keyOutcomeOfActivateResult,
   keyOutcomeOfGate,
+  keyOutcomeOfThrown,
   type KeyState,
 } from '@/src/firebase/subscriptions/keyOutcome';
 
@@ -52,9 +62,12 @@ const HEADLINES: Partial<Record<KeyState, { icon: LucideIcon; title: string }>> 
  */
 export const BlockedScreen = () => {
   const insets = useSafeAreaInsets();
-  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { decision, access, integrityTampered, tamperReasons, refresh } = useSession();
   const [retrying, setRetrying] = useState(false);
+  const [renewOpen, setRenewOpen] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [activating, setActivating] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
 
   if (integrityTampered) {
     return (
@@ -84,13 +97,37 @@ export const BlockedScreen = () => {
   // this the screen offered "Try again" — which can only ever answer "expired" again — and
   // "Sign out", so renewing meant leaving the app to reach support while already holding
   // the replacement key.
-  const canRenew = outcome.state === 'EXPIRED';
+  const canRenew = outcome.state === 'EXPIRED' || outcome.state === 'REVOKED';
 
   const onRetry = async () => {
     if (retrying) return;
     setRetrying(true);
     await refresh();
     setRetrying(false);
+  };
+
+  const onActivateNewKey = async () => {
+    if (activating) return;
+    if (!looksPlausible(keyInput)) {
+      setKeyError('Enter your complete 20-character access key.');
+      return;
+    }
+    setActivating(true);
+    setKeyError(null);
+    try {
+      const result = await activate(keyInput);
+      if (result.code === 'ACTIVATED' || result.code === 'ALREADY_OWNED') {
+        setKeyInput('');
+        setRenewOpen(false);
+        await refresh();
+        return;
+      }
+      setKeyError(keyOutcomeMessage(keyOutcomeOfActivateResult(result)));
+    } catch (e) {
+      setKeyError(keyOutcomeMessage(keyOutcomeOfThrown(e)));
+    } finally {
+      setActivating(false);
+    }
   };
 
   return (
@@ -113,7 +150,10 @@ export const BlockedScreen = () => {
           {canRenew ? (
             <StreamZButton
               label="Enter a new key"
-              onPress={() => navigation.navigate('Subscription', { reason: 'expired' })}
+              onPress={() => {
+                setKeyError(null);
+                setRenewOpen(true);
+              }}
             />
           ) : null}
           <StreamZButton
@@ -150,6 +190,118 @@ export const BlockedScreen = () => {
           </Pressable>
         </HStack>
       </VStack>
+
+      <Modal
+        visible={renewOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRenewOpen(false)}
+      >
+        <View style={styles.backdrop}>
+          <View style={styles.card}>
+            <HStack className="items-center justify-between">
+              <HStack space="sm" className="items-center">
+                <View style={styles.iconPill}>
+                  <KeyRound size={16} color="#E50914" />
+                </View>
+                <VStack>
+                  <Text size="md" bold className="text-white">
+                    Enter New Access Key
+                  </Text>
+                  <Text size="xs" style={{ color: '#9CA3AF' }}>
+                    Activate a replacement subscription key
+                  </Text>
+                </VStack>
+              </HStack>
+              <Pressable onPress={() => setRenewOpen(false)} hitSlop={12}>
+                <X size={20} color="#9CA3AF" />
+              </Pressable>
+            </HStack>
+
+            <TextInput
+              value={keyInput}
+              onChangeText={(txt) => {
+                setKeyInput(formatKeyInput(txt));
+                setKeyError(null);
+              }}
+              placeholder="XXXXX-XXXXX-XXXXX-XXXXX"
+              placeholderTextColor="#52525B"
+              autoCapitalize="characters"
+              autoCorrect={false}
+              editable={!activating}
+              style={styles.input}
+            />
+
+            {keyError ? (
+              <Text size="xs" style={{ color: '#F87171' }}>
+                {keyError}
+              </Text>
+            ) : null}
+
+            <Pressable
+              onPress={() => void onActivateNewKey()}
+              disabled={activating}
+              style={[
+                styles.submitBtn,
+                (!looksPlausible(keyInput) || activating) && styles.submitDisabled,
+              ]}
+            >
+              {activating ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Text size="sm" bold className="text-white">
+                  Activate Key
+                </Text>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </Box>
   );
 };
+
+const styles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.82)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  card: {
+    backgroundColor: '#0D0D11',
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    padding: 18,
+    gap: 14,
+  },
+  iconPill: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: 'rgba(229,9,20,0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  input: {
+    backgroundColor: '#050507',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.16)',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    color: '#FFFFFF',
+    fontSize: 14,
+    letterSpacing: 1,
+  },
+  submitBtn: {
+    backgroundColor: '#E50914',
+    borderRadius: 12,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  submitDisabled: {
+    opacity: 0.45,
+  },
+});
