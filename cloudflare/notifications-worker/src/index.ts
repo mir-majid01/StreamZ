@@ -58,6 +58,21 @@ import {
   syncReleasePolicyFromGitHub,
 } from './releasePolicy.js';
 import {
+  addTelegramPost,
+  cancelTelegramPost,
+  getTelegramAdminOverview,
+  processTelegramUpdate,
+  publishTelegramPostNow,
+  runTelegramAutomation,
+  sendTelegramTestPost,
+  setTelegramCommands,
+  setupTelegramWebhook,
+  updateTelegramConfig,
+  verifyTelegramWebhookSecret,
+  type TelegramConfigUpdate,
+  type TelegramPostInput,
+} from './telegram.js';
+import {
   generateVipKeys,
   getVipCatalogConfig,
   listVipKeys,
@@ -167,6 +182,26 @@ export default {
         ok: true,
         service: 'streamz-notifications-worker',
       });
+    }
+
+    if (request.method === 'POST' && path === '/telegram/webhook') {
+      if (!verifyTelegramWebhookSecret(request, env)) {
+        return json({ error: 'Invalid Telegram webhook secret' }, 401);
+      }
+      let update: Parameters<typeof processTelegramUpdate>[1];
+      try {
+        update = (await request.json()) as Parameters<typeof processTelegramUpdate>[1];
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        await processTelegramUpdate(env, update);
+        return json({ ok: true });
+      } catch (err) {
+        // A non-2xx response asks Telegram to retry delivery.
+        console.error('[worker] /telegram/webhook error:', err);
+        return json({ error: 'Telegram update processing failed' }, 500);
+      }
     }
 
     if (request.method === 'GET' && path === '/admin/status') {
@@ -479,6 +514,169 @@ export default {
       } catch (err) {
         console.error('[worker] /release-policy/admin/sync error:', err);
         return adminJson({ error: err instanceof Error ? err.message : 'Release sync failed' }, 400);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/telegram/overview') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
+      try {
+        const overview = await getTelegramAdminOverview(env);
+        return adminJson({ ok: true, ...overview });
+      } catch (err) {
+        console.error('[worker] /telegram/overview error:', err);
+        return adminJson({ error: 'Failed to load Telegram overview' }, 502);
+      }
+    }
+
+    if (request.method === 'PUT' && path === '/telegram/config') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: TelegramConfigUpdate = {};
+      try {
+        body = (await request.json()) as TelegramConfigUpdate;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const config = await updateTelegramConfig(env, body);
+        return adminJson({ ok: true, config });
+      } catch (err) {
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Telegram config update failed' },
+          400,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/posts') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: TelegramPostInput = {};
+      try {
+        body = (await request.json()) as TelegramPostInput;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const post = await addTelegramPost(env, body);
+        return adminJson({ ok: true, post });
+      } catch (err) {
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not schedule Telegram post' },
+          400,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/posts/cancel') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: { postId?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const post = await cancelTelegramPost(env, typeof body.postId === 'string' ? body.postId : '');
+        return adminJson({ ok: true, post });
+      } catch (err) {
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not cancel Telegram post' },
+          400,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/posts/publish') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: { postId?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+      try {
+        const result = await publishTelegramPostNow(
+          env,
+          typeof body.postId === 'string' ? body.postId : '',
+        );
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        console.error('[worker] /telegram/posts/publish error:', err);
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not publish Telegram post' },
+          502,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/run') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      let body: { dryRun?: unknown; force?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        /* empty body uses safe defaults */
+      }
+      try {
+        const result = await runTelegramAutomation(env, {
+          dryRun: body.dryRun === true,
+          force: body.force === true,
+        });
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        console.error('[worker] /telegram/run error:', err);
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Telegram automation run failed' },
+          502,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/webhook/setup') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      try {
+        const result = await setupTelegramWebhook(env, request.url);
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not configure Telegram webhook' },
+          400,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/commands') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      try {
+        const ok = await setTelegramCommands(env);
+        return adminJson({ ok, commandsSet: ok });
+      } catch (err) {
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not set Telegram commands' },
+          400,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/telegram/test') {
+      const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+      try {
+        const result = await sendTelegramTestPost(env);
+        return adminJson({ ok: true, ...result });
+      } catch (err) {
+        console.error('[worker] /telegram/test error:', err);
+        return adminJson(
+          { error: err instanceof Error ? err.message : 'Could not send Telegram test post' },
+          502,
+        );
       }
     }
 
@@ -1087,6 +1285,11 @@ export default {
     ctx.waitUntil(
       runScheduledChecks(env).catch((err) => {
         console.error('[streamz-notifications-worker] cron error:', err);
+      }),
+    );
+    ctx.waitUntil(
+      runTelegramAutomation(env).catch((err) => {
+        console.error('[streamz-notifications-worker] telegram cron error:', err);
       }),
     );
   },

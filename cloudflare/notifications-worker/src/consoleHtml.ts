@@ -386,6 +386,92 @@ export function renderConsoleHtml(projectId: string): string {
       <div id="rpOut" class="status"></div>
       <div id="rpStats" class="grid-stats"></div>
     </div>
+
+    <div class="card">
+      <h2>7. Telegram Growth Bot</h2>
+      <p class="hint">
+        Schedules channel posts, answers opt-in <strong>/start</strong> messages with official download links, and tracks campaign attribution. Publishing stays off until <strong>TELEGRAM_PUBLISHING_ENABLED</strong> is true in the Worker and the switch below is on. The bot never sends unsolicited DMs.
+      </p>
+      <div id="tgStats" class="grid-stats"></div>
+      <div id="tgOut" class="status"></div>
+      <div class="row">
+        <label>
+          Channel (@username or -100… ID)
+          <input id="tgChannelId" type="text" placeholder="@YourChannel" autocomplete="off" />
+        </label>
+        <label>
+          Publishing Switch
+          <select id="tgEnabled">
+            <option value="false">Paused (safe)</option>
+            <option value="true">Enabled (cron may publish)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Weekly Content Plan
+          <select id="tgWeekly">
+            <option value="true">On (Mon/Wed/Fri feature posts)</option>
+            <option value="false">Off</option>
+          </select>
+        </label>
+        <label>
+          Max Posts Per Day
+          <input id="tgMaxPerDay" type="number" min="1" max="10" value="3" />
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Minimum Gap (hours)
+          <input id="tgMinGap" type="number" min="0" max="72" value="4" />
+        </label>
+        <label>
+          Announce Current Release On Next Run
+          <select id="tgAnnounceFirst">
+            <option value="false">No (seed baseline silently)</option>
+            <option value="true">Yes (post latest release if none announced)</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="tgRefreshBtn" type="button" class="secondary">Refresh Telegram Status</button>
+        <button id="tgSaveConfigBtn" type="button">Save Telegram Config</button>
+      </div>
+      <div class="actions">
+        <button id="tgWebhookBtn" type="button" class="secondary">Configure Webhook &amp; Commands</button>
+        <button id="tgTestBtn" type="button" class="secondary">Send Test Post</button>
+        <button id="tgDryRunBtn" type="button" class="secondary">Dry Run Automation</button>
+        <button id="tgRunBtn" type="button" class="secondary">Publish Due Post Now</button>
+      </div>
+
+      <h3>Schedule Custom Post</h3>
+      <label>
+        Post Text (plain text, up to 3900 characters)
+        <textarea id="tgPostText" placeholder="What's new on StreamZ?"></textarea>
+      </label>
+      <div class="row">
+        <label>
+          Campaign Tag (letters, digits, _ or -)
+          <input id="tgPostCampaign" type="text" placeholder="e.g. weekend_watch_party" autocomplete="off" />
+        </label>
+        <label>
+          Publish At (your local time, optional)
+          <input id="tgPostAt" type="datetime-local" />
+        </label>
+      </div>
+      <div class="actions">
+        <button id="tgAddPostBtn" type="button">Schedule Post</button>
+      </div>
+
+      <h3>Posts</h3>
+      <div id="tgPostsList" class="grid-stats"></div>
+
+      <h3>Campaign Performance</h3>
+      <p class="hint">
+        Share a tracked link to the bot. Each <strong>/start</strong> and button tap is counted per campaign with a keyed hash instead of a raw Telegram user ID.
+      </p>
+      <div id="tgCampaignsList" class="grid-stats"></div>
+    </div>
   </div>
 
   <script>
@@ -409,6 +495,10 @@ export function renderConsoleHtml(projectId: string): string {
       const piEventsList = document.getElementById('piEventsList');
       const rpOut = document.getElementById('rpOut');
       const rpStats = document.getElementById('rpStats');
+      const tgOut = document.getElementById('tgOut');
+      const tgStats = document.getElementById('tgStats');
+      const tgPostsList = document.getElementById('tgPostsList');
+      const tgCampaignsList = document.getElementById('tgCampaignsList');
 
       const defaultDestUrl = location.origin + '/free-key/claim';
       fkDestUrlText.textContent = defaultDestUrl;
@@ -729,6 +819,176 @@ export function renderConsoleHtml(projectId: string): string {
         }
       }
 
+      let tgBotUsername = null;
+
+      function formatTgTime(ms) {
+        if (!ms) return '—';
+        try {
+          return new Date(ms).toLocaleString();
+        } catch (e) {
+          return String(ms);
+        }
+      }
+
+      function toDateTimeLocalValue(ms) {
+        const d = new Date(ms || Date.now());
+        const pad = function (n) { return String(n).padStart(2, '0'); };
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+          'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+      }
+
+      function tgCampaignLink(campaign) {
+        if (!tgBotUsername) return '';
+        return 'https://t.me/' + encodeURIComponent(tgBotUsername) + '?start=' + encodeURIComponent(campaign);
+      }
+
+      function renderTgPosts(posts) {
+        tgPostsList.replaceChildren();
+        const list = (posts || []).slice(0, 15);
+        if (!list.length) {
+          const note = document.createElement('p');
+          note.className = 'empty-note';
+          note.textContent = 'No posts scheduled yet.';
+          tgPostsList.append(note);
+          return;
+        }
+        for (const post of list) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = (post.status || 'scheduled').toUpperCase() + ' · ' + (post.kind || 'custom') + ' · ' + (post.campaign || '');
+          const when = document.createElement('small');
+          when.textContent = post.status === 'published'
+            ? 'Published: ' + formatTgTime(post.publishedAt)
+            : 'Scheduled: ' + formatTgTime(post.publishAt);
+          const preview = document.createElement('strong');
+          preview.style.fontSize = '12px';
+          preview.style.fontWeight = '500';
+          preview.textContent = (post.text || '').slice(0, 140);
+          box.append(top, preview, when);
+          if (post.error) {
+            const err = document.createElement('small');
+            err.style.color = '#fecaca';
+            err.textContent = 'Error: ' + post.error;
+            box.append(err);
+          }
+          if (post.status === 'scheduled' || post.status === 'failed') {
+            const publishBtn = document.createElement('button');
+            publishBtn.type = 'button';
+            publishBtn.className = 'secondary';
+            publishBtn.style.marginTop = '8px';
+            publishBtn.style.padding = '5px 8px';
+            publishBtn.style.fontSize = '11px';
+            publishBtn.textContent = 'Publish now';
+            publishBtn.onclick = function () {
+              withBusy(publishBtn, 'Publishing…', async function () {
+                try {
+                  const res = await callApi('/telegram/posts/publish', 'POST', { postId: post.id });
+                  show(tgOut, true, 'Published to the channel (message ' + res.messageId + ').');
+                  await loadTelegramOverview();
+                } catch (e) {
+                  show(tgOut, false, e.message);
+                }
+              });
+            };
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'secondary';
+            cancelBtn.style.marginTop = '8px';
+            cancelBtn.style.marginLeft = '6px';
+            cancelBtn.style.padding = '5px 8px';
+            cancelBtn.style.fontSize = '11px';
+            cancelBtn.textContent = 'Cancel';
+            cancelBtn.onclick = function () {
+              withBusy(cancelBtn, 'Cancelling…', async function () {
+                try {
+                  await callApi('/telegram/posts/cancel', 'POST', { postId: post.id });
+                  show(tgOut, true, 'Post cancelled.');
+                  await loadTelegramOverview();
+                } catch (e) {
+                  show(tgOut, false, e.message);
+                }
+              });
+            };
+            box.append(publishBtn, cancelBtn);
+          }
+          tgPostsList.append(box);
+        }
+      }
+
+      function renderTgCampaigns(campaigns) {
+        tgCampaignsList.replaceChildren();
+        const list = (campaigns || []).slice(0, 20);
+        if (!list.length) {
+          const note = document.createElement('p');
+          note.className = 'empty-note';
+          note.textContent = 'No campaign activity yet. Share a tracked bot link to start measuring.';
+          tgCampaignsList.append(note);
+          return;
+        }
+        for (const c of list) {
+          const box = document.createElement('div');
+          box.className = 'stat';
+          const top = document.createElement('small');
+          top.textContent = c.campaign || 'unknown';
+          const starts = document.createElement('strong');
+          starts.textContent = String(c.uniqueStarts || 0) + ' unique / ' + String(c.starts || 0) + ' starts';
+          const clicks = document.createElement('small');
+          clicks.style.marginTop = '4px';
+          clicks.textContent = 'Downloads ' + (c.downloadClicks || 0) + ' · Website ' + (c.websiteClicks || 0) +
+            ' · Latest ' + (c.latestClicks || 0) + ' · Support ' + (c.supportClicks || 0);
+          box.append(top, starts, clicks);
+          const link = tgCampaignLink(c.campaign);
+          if (link) {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'secondary';
+            copyBtn.style.marginTop = '8px';
+            copyBtn.style.padding = '5px 8px';
+            copyBtn.style.fontSize = '11px';
+            copyBtn.textContent = 'Copy tracked link';
+            copyBtn.onclick = function () {
+              copyText(link, tgOut, 'Copied campaign link: ' + link);
+            };
+            box.append(copyBtn);
+          }
+          tgCampaignsList.append(box);
+        }
+      }
+
+      async function loadTelegramOverview() {
+        const res = await callApi('/telegram/overview', 'GET');
+        const cfg = res.config || {};
+        tgBotUsername = res.botUsername || null;
+        document.getElementById('tgChannelId').value = res.channelId || cfg.channelId || '';
+        document.getElementById('tgEnabled').value = cfg.enabled ? 'true' : 'false';
+        document.getElementById('tgWeekly').value = cfg.weeklyPlanEnabled ? 'true' : 'false';
+        document.getElementById('tgMaxPerDay').value = String(cfg.maxPostsPerDay ?? 3);
+        document.getElementById('tgMinGap').value = String(cfg.minGapHours ?? 4);
+        document.getElementById('tgAnnounceFirst').value = cfg.announceCurrentReleaseOnFirstRun ? 'true' : 'false';
+        if (!document.getElementById('tgPostAt').value) {
+          document.getElementById('tgPostAt').value = toDateTimeLocalValue(Date.now() + 3600000);
+        }
+        renderStatCards(tgStats, [
+          ['Bot', res.botUsername ? '@' + res.botUsername : '—'],
+          ['Channel', res.channelId || 'not set'],
+          ['Subscribers', res.memberCount == null ? '—' : res.memberCount],
+          ['Publishing', res.publishingGloballyEnabled ? (cfg.enabled ? 'On' : 'Globally on, switch paused') : 'Off (env)'],
+          ['Webhook', res.webhookUrl ? 'Set' : 'Not set'],
+          ['Pending Updates', res.pendingUpdateCount == null ? '—' : res.pendingUpdateCount],
+        ]);
+        if (res.lastError) {
+          const err = document.createElement('p');
+          err.className = 'empty-note';
+          err.style.color = '#fecaca';
+          err.textContent = 'Last webhook error: ' + res.lastError;
+          tgStats.append(err);
+        }
+        renderTgPosts(res.posts || cfg.posts || []);
+        renderTgCampaigns(res.campaigns || []);
+        return res;
+      }
+
       function parseIntField(id, label, min, max) {
         const raw = document.getElementById(id).value.trim();
         if (raw === '') throw new Error(label + ' cannot be empty (' + min + '–' + max + ').');
@@ -758,6 +1018,7 @@ export function renderConsoleHtml(projectId: string): string {
               loadVipOverview(),
               loadPlayIntegrityOverview(),
               loadReleasePolicyOverview(),
+              loadTelegramOverview(),
               callApi('/cron/run', 'POST', { dryRun: true }).then(renderStats),
             ]);
             const errors = results
@@ -994,6 +1255,126 @@ export function renderConsoleHtml(projectId: string): string {
             show(rpOut, true, 'Loaded current releasePolicy/latest.');
           } catch (e) {
             show(rpOut, false, e.message);
+          }
+        });
+      };
+
+      const tgRefreshBtn = document.getElementById('tgRefreshBtn');
+      tgRefreshBtn.onclick = function () {
+        withBusy(tgRefreshBtn, 'Loading…', async function () {
+          try {
+            await loadTelegramOverview();
+            setLockedState(true, 'Unlocked');
+            show(tgOut, true, 'Loaded Telegram bot status, posts and campaigns.');
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgSaveConfigBtn = document.getElementById('tgSaveConfigBtn');
+      tgSaveConfigBtn.onclick = function () {
+        withBusy(tgSaveConfigBtn, 'Saving…', async function () {
+          try {
+            const channelId = document.getElementById('tgChannelId').value.trim();
+            const maxPostsPerDay = parseIntField('tgMaxPerDay', 'Max posts per day', 1, 10);
+            const minGapHours = parseIntField('tgMinGap', 'Minimum gap', 0, 72);
+            await callApi('/telegram/config', 'PUT', {
+              channelId: channelId,
+              enabled: document.getElementById('tgEnabled').value === 'true',
+              weeklyPlanEnabled: document.getElementById('tgWeekly').value === 'true',
+              announceCurrentReleaseOnFirstRun: document.getElementById('tgAnnounceFirst').value === 'true',
+              maxPostsPerDay: maxPostsPerDay,
+              minGapHours: minGapHours,
+            });
+            setLockedState(true, 'Unlocked');
+            show(tgOut, true, 'Saved Telegram config. Publishing also requires TELEGRAM_PUBLISHING_ENABLED=true in the Worker.');
+            await loadTelegramOverview();
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgWebhookBtn = document.getElementById('tgWebhookBtn');
+      tgWebhookBtn.onclick = function () {
+        withBusy(tgWebhookBtn, 'Configuring…', async function () {
+          try {
+            const res = await callApi('/telegram/webhook/setup', 'POST', {});
+            show(tgOut, true, 'Webhook set to ' + res.url + (res.botUsername ? ' for @' + res.botUsername : '') + '. Commands registered: ' + (res.commandsSet ? 'yes' : 'no') + '.');
+            await loadTelegramOverview();
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgTestBtn = document.getElementById('tgTestBtn');
+      tgTestBtn.onclick = function () {
+        withBusy(tgTestBtn, 'Sending…', async function () {
+          try {
+            const res = await callApi('/telegram/test', 'POST', {});
+            show(tgOut, true, 'Test post sent to the channel (message ' + res.messageId + '). Delete it from Telegram if you do not want it public.');
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgDryRunBtn = document.getElementById('tgDryRunBtn');
+      tgDryRunBtn.onclick = function () {
+        withBusy(tgDryRunBtn, 'Checking…', async function () {
+          try {
+            const res = await callApi('/telegram/run', 'POST', { dryRun: true });
+            if (res.post) {
+              show(tgOut, true, 'Dry run would publish: ' + res.post.kind + ' / ' + res.post.campaign + '\\n\\n' + res.post.text);
+            } else {
+              show(tgOut, true, 'Dry run: nothing would publish (' + (res.skippedReason || 'no candidate') + ').');
+            }
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgRunBtn = document.getElementById('tgRunBtn');
+      tgRunBtn.onclick = function () {
+        withBusy(tgRunBtn, 'Publishing…', async function () {
+          try {
+            const res = await callApi('/telegram/run', 'POST', { dryRun: false });
+            if (res.published) {
+              show(tgOut, true, 'Published to the channel (message ' + res.messageId + ').');
+            } else {
+              show(tgOut, true, 'Nothing published (' + (res.skippedReason || 'nothing due') + ').');
+            }
+            await loadTelegramOverview();
+          } catch (e) {
+            show(tgOut, false, e.message);
+          }
+        });
+      };
+
+      const tgAddPostBtn = document.getElementById('tgAddPostBtn');
+      tgAddPostBtn.onclick = function () {
+        withBusy(tgAddPostBtn, 'Scheduling…', async function () {
+          try {
+            const text = document.getElementById('tgPostText').value.trim();
+            if (text.length < 10) throw new Error('Post text must be at least 10 characters.');
+            const campaign = document.getElementById('tgPostCampaign').value.trim();
+            const whenRaw = document.getElementById('tgPostAt').value;
+            const publishAt = whenRaw ? new Date(whenRaw).getTime() : Date.now();
+            if (!Number.isFinite(publishAt)) throw new Error('Publish time is not a valid date.');
+            await callApi('/telegram/posts', 'POST', {
+              text: text,
+              campaign: campaign,
+              publishAt: publishAt,
+            });
+            document.getElementById('tgPostText').value = '';
+            document.getElementById('tgPostCampaign').value = '';
+            show(tgOut, true, 'Post scheduled for ' + formatTgTime(publishAt) + '.');
+            await loadTelegramOverview();
+          } catch (e) {
+            show(tgOut, false, e.message);
           }
         });
       };

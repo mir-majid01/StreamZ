@@ -11,6 +11,19 @@ export interface Env {
   ABUSE_ROTATION_THRESHOLD?: string;
   ENABLE_RELEASE_BROADCAST?: string;
   ENABLE_NEW_MOVIE_BROADCAST?: string;
+
+  // Telegram growth bot. The token, webhook secret and metrics salt are Worker
+  // secrets; the remaining values are non-secret deployment variables.
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_METRICS_SALT?: string;
+  TELEGRAM_PUBLISHING_ENABLED?: string;
+  TELEGRAM_CHANNEL_ID?: string;
+  TELEGRAM_BOT_USERNAME?: string;
+  TELEGRAM_WEBSITE_URL?: string;
+  TELEGRAM_APK_URL?: string;
+  TELEGRAM_SUPPORT_URL?: string;
+  TELEGRAM_PRIVACY_URL?: string;
 }
 
 export type NotificationTopic =
