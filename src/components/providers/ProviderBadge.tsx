@@ -1,5 +1,6 @@
-import { Linking, Pressable, Text, View } from 'react-native';
+import { Linking, Text, View } from 'react-native';
 import { ExternalLink, ChevronRight } from 'lucide-react-native';
+import { Focusable } from '@/src/components/Focusable';
 import { getProviderById } from '@/src/config/streamingProviders';
 import { formatAvailabilityLabel, isSafeHttpsUrl } from '@/src/services/providerDiscovery';
 import { ProviderLogo } from './ProviderLogo';
@@ -12,6 +13,7 @@ import {
   SURFACE,
   TEXT_COLOR,
 } from '@/src/theme/tokens';
+import { TV_FOCUS_BORDER_CLASSNAME, isTV } from '@/src/utils/tv';
 import type { ContentProviderLink } from '@/src/types';
 
 export interface ProviderBadgeInfo {
@@ -19,6 +21,7 @@ export interface ProviderBadgeInfo {
   name: string;
   isSquareIcon?: boolean;
   logoUrl?: string;
+  extraCount?: number;
 }
 
 /**
@@ -28,35 +31,39 @@ export interface ProviderBadgeInfo {
 export const CardProviderBadge = ({ info }: { info: ProviderBadgeInfo }) => {
   const provider = getProviderById(info.providerId);
   const label = provider?.shortName ?? info.name;
+  const extraLabel =
+    info.extraCount && info.extraCount > 0 ? `+${info.extraCount}` : null;
 
   return (
     <View
       pointerEvents="none"
-      accessibilityLabel={`Listed on ${label}`}
+      accessibilityLabel={`Listed on ${label}${
+        extraLabel ? ` and ${info.extraCount} more` : ''
+      }`}
       style={{
         position: 'absolute',
         top: 6,
         left: 6,
-        maxWidth: '82%',
+        maxWidth: '84%',
         flexDirection: 'row',
         alignItems: 'center',
         gap: 4,
-        backgroundColor: 'rgba(10,10,12,0.84)',
+        backgroundColor: 'rgba(8,8,10,0.88)',
         borderWidth: 1,
-        borderColor: 'rgba(255,255,255,0.12)',
+        borderColor: 'rgba(255,255,255,0.16)',
         borderRadius: RADIUS.sm,
-        paddingHorizontal: 5,
-        paddingVertical: 3,
+        paddingHorizontal: 6,
+        paddingVertical: 3.5,
       }}
     >
-      {provider ? (
+      {provider || isSafeHttpsUrl(info.logoUrl) ? (
         <ProviderLogo
-          name={provider.name}
-          logoAsset={provider.logoAsset}
+          name={provider?.name ?? info.name}
+          logoAsset={provider?.logoAsset}
           logoUrl={info.logoUrl}
-          isSquareIcon={provider.isSquareIcon}
-          width={provider.isSquareIcon ? 12 : 30}
-          height={12}
+          isSquareIcon={provider?.isSquareIcon ?? true}
+          width={provider && !provider.isSquareIcon ? 32 : 13}
+          height={13}
           borderRadius={3}
         />
       ) : (
@@ -65,13 +72,26 @@ export const CardProviderBadge = ({ info }: { info: ProviderBadgeInfo }) => {
           style={{
             color: TEXT_COLOR.primary,
             fontFamily: FONT.bodySemiBold,
-            fontSize: 9,
+            fontSize: 9.5,
             letterSpacing: 0.2,
           }}
         >
           {label}
         </Text>
       )}
+      {extraLabel ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: TEXT_COLOR.secondary,
+            fontFamily: FONT.bodySemiBold,
+            fontSize: 9,
+            letterSpacing: 0.1,
+          }}
+        >
+          {extraLabel}
+        </Text>
+      ) : null}
     </View>
   );
 };
@@ -83,9 +103,9 @@ interface TitleProvidersSectionProps {
 }
 
 /**
- * Verified watch-provider section rendered on `DetailScreen`.
+ * Verified watch-provider section rendered on `DetailScreen` / `DetailScreenTV`.
  * Explicitly distinguishes external platform listings from in-app StreamZ
- * streams and unverified associations.
+ * streams and unverified associations, and never implies StreamZ hosts external services.
  */
 export const TitleProvidersSection = ({
   providers,
@@ -94,6 +114,7 @@ export const TitleProvidersSection = ({
 }: TitleProvidersSectionProps) => {
   const verified = providers.filter((p) => p.verified);
   if (verified.length === 0) return null;
+  const hasExternalOnly = verified.every((p) => p.availability !== 'in_app');
 
   return (
     <View
@@ -123,7 +144,7 @@ export const TitleProvidersSection = ({
             letterSpacing: 0.2,
           }}
         >
-          Available on
+          Where to Watch
         </Text>
         <Text
           style={{
@@ -132,7 +153,7 @@ export const TitleProvidersSection = ({
             fontSize: 11,
           }}
         >
-          {regionLabel ? `${regionLabel} · External listings` : 'External platform listings'}
+          {regionLabel ? `${regionLabel} · Verified external` : 'Verified external'}
         </Text>
       </View>
 
@@ -143,11 +164,16 @@ export const TitleProvidersSection = ({
           const availabilityText = formatAvailabilityLabel(link.availability, link.verified);
           const canOpenInApp = Boolean(reg);
           const externalHref = link.externalUrl ?? reg?.externalUrl;
+          const isInApp = link.verified && link.availability === 'in_app';
+          const statusDotColor = !link.verified
+            ? TEXT_COLOR.tertiary
+            : isInApp
+              ? BRAND_COLOR.bright
+              : '#94A3B8';
 
           return (
-            <Pressable
+            <Focusable
               key={link.providerId}
-              accessibilityRole="button"
               accessibilityLabel={`${displayName} — ${availabilityText}`}
               onPress={() => {
                 if (canOpenInApp && reg) {
@@ -156,62 +182,90 @@ export const TitleProvidersSection = ({
                   void Linking.openURL(externalHref).catch(() => {});
                 }
               }}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: SPACE.sm,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                borderRadius: RADIUS.sm,
-                backgroundColor: SURFACE.mid,
-                borderWidth: 1,
-                borderColor: pressed ? BRAND_COLOR.primary : BORDER_COLOR.strong,
-                opacity: pressed ? 0.8 : 1,
-              })}
+              className="rounded-lg"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
             >
-              <ProviderLogo
-                name={displayName}
-                logoAsset={reg?.logoAsset}
-                logoUrl={link.logoUrl}
-                isSquareIcon={reg?.isSquareIcon ?? true}
-                width={reg && !reg.isSquareIcon ? 42 : 22}
-                height={20}
-                borderRadius={4}
-              />
-              <View>
-                <Text
-                  numberOfLines={1}
+              {(focused) => (
+                <View
                   style={{
-                    color: TEXT_COLOR.primary,
-                    fontFamily: FONT.bodyMedium,
-                    fontSize: 12,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: SPACE.sm,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: RADIUS.sm,
+                    backgroundColor: isTV && focused ? SURFACE.high : SURFACE.mid,
+                    borderWidth: isTV && focused ? 2 : 1,
+                    borderColor:
+                      isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.strong,
                   }}
                 >
-                  {reg?.shortName ?? displayName}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color:
-                      link.availability === 'in_app'
-                        ? BRAND_COLOR.bright
-                        : TEXT_COLOR.tertiary,
-                    fontFamily: FONT.body,
-                    fontSize: 10,
-                  }}
-                >
-                  {availabilityText}
-                </Text>
-              </View>
-              {canOpenInApp ? (
-                <ChevronRight size={13} color={TEXT_COLOR.tertiary} />
-              ) : isSafeHttpsUrl(externalHref) ? (
-                <ExternalLink size={12} color={TEXT_COLOR.tertiary} />
-              ) : null}
-            </Pressable>
+                  <ProviderLogo
+                    name={displayName}
+                    logoAsset={reg?.logoAsset}
+                    logoUrl={link.logoUrl}
+                    isSquareIcon={reg?.isSquareIcon ?? true}
+                    width={reg && !reg.isSquareIcon ? 42 : 22}
+                    height={20}
+                    borderRadius={4}
+                  />
+                  <View style={{ gap: 1 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: TEXT_COLOR.primary,
+                        fontFamily: FONT.bodyMedium,
+                        fontSize: 12,
+                      }}
+                    >
+                      {reg?.shortName ?? displayName}
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View
+                        style={{
+                          width: 5,
+                          height: 5,
+                          borderRadius: 99,
+                          backgroundColor: statusDotColor,
+                        }}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: isInApp ? BRAND_COLOR.bright : TEXT_COLOR.tertiary,
+                          fontFamily: FONT.body,
+                          fontSize: 10,
+                        }}
+                      >
+                        {availabilityText}
+                      </Text>
+                    </View>
+                  </View>
+                  {canOpenInApp ? (
+                    <ChevronRight size={13} color={TEXT_COLOR.tertiary} />
+                  ) : isSafeHttpsUrl(externalHref) ? (
+                    <ExternalLink size={12} color={TEXT_COLOR.tertiary} />
+                  ) : null}
+                </View>
+              )}
+            </Focusable>
           );
         })}
       </View>
+
+      {hasExternalOnly ? (
+        <Text
+          style={{
+            color: TEXT_COLOR.tertiary,
+            fontFamily: FONT.body,
+            fontSize: 10.5,
+            lineHeight: 15,
+          }}
+        >
+          Platform badges indicate external catalogue availability via TMDB and do not
+          imply direct hosting inside StreamZ.
+        </Text>
+      ) : null}
     </View>
   );
 };

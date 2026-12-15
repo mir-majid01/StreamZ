@@ -25,6 +25,7 @@ import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { BrowseChips } from '@/src/components/BrowseChips';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { FLOATING_TAB_BAR_CLEARANCE } from '@/src/components/navigation/FloatingTabBar';
 import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
@@ -399,7 +400,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             />
           ))}
         </Box>
-        <Box style={{ height: insets.bottom + 16 }} />
+        <Box style={{ height: insets.bottom + FLOATING_TAB_BAR_CLEARANCE }} />
       </Animated.ScrollView>
 
       <Box className="absolute left-0 right-0 top-0" pointerEvents="box-none">

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Image, Text, View, type ImageSourcePropType, type StyleProp, type ViewStyle } from 'react-native';
-import { FONT, SURFACE, TEXT_COLOR } from '@/src/theme/tokens';
+import { isSafeHttpsUrl } from '@/src/services/providerDiscovery';
+import { BORDER_COLOR, FONT, SURFACE, TEXT_COLOR } from '@/src/theme/tokens';
 
 interface ProviderLogoProps {
   name: string;
@@ -28,7 +29,7 @@ const initialsFor = (name: string): string => {
 /**
  * Renders authentic provider logo artwork with strict aspect preservation
  * (`resizeMode="contain"`). Falls back cleanly from local bundled PNG ->
- * remote TMDB logo URL -> styled monogram if neither loads.
+ * remote verified HTTPS TMDB logo URL -> styled monogram if neither loads.
  *
  * Failure tracking is keyed to the attempted source rather than a boolean so
  * recycled list cards never inherit a prior item's error state.
@@ -47,11 +48,13 @@ export const ProviderLogo = ({
   const [failedLocal, setFailedLocal] = useState<ImageSourcePropType | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
+  const safeRemoteUrl = isSafeHttpsUrl(logoUrl) ? logoUrl : undefined;
   const canUseLocal = Boolean(logoAsset && failedLocal !== logoAsset);
-  const canUseRemote = Boolean(logoUrl && failedUrl !== logoUrl);
+  const canUseRemote = Boolean(safeRemoteUrl && failedUrl !== safeRemoteUrl);
 
-  const imageW = isSquareIcon ? Math.min(width, height) : width;
-  const imageH = isSquareIcon ? Math.min(width, height) : height;
+  const renderSquare = isSquareIcon || (!canUseLocal && canUseRemote);
+  const imageW = renderSquare ? Math.min(width, height) : width;
+  const imageH = renderSquare ? Math.min(width, height) : height;
 
   if (!canUseLocal && !canUseRemote) {
     return (
@@ -63,6 +66,8 @@ export const ProviderLogo = ({
             height: imageH,
             borderRadius,
             backgroundColor: SURFACE.high,
+            borderWidth: 1,
+            borderColor: BORDER_COLOR.subtle,
             alignItems: 'center',
             justifyContent: 'center',
           },
@@ -97,20 +102,21 @@ export const ProviderLogo = ({
       ]}
     >
       <Image
-        source={canUseLocal ? logoAsset! : { uri: logoUrl! }}
+        source={canUseLocal ? logoAsset! : { uri: safeRemoteUrl! }}
         accessibilityLabel={accessibilityLabel ?? `${name} logo`}
         resizeMode="contain"
+        fadeDuration={canUseLocal ? 0 : 150}
         onError={() => {
           if (canUseLocal && logoAsset) {
             setFailedLocal(logoAsset);
-          } else if (logoUrl) {
-            setFailedUrl(logoUrl);
+          } else if (safeRemoteUrl) {
+            setFailedUrl(safeRemoteUrl);
           }
         }}
         style={{
           width: imageW,
           height: imageH,
-          borderRadius: isSquareIcon ? Math.min(borderRadius, Math.round(imageH * 0.22)) : 0,
+          borderRadius: renderSquare ? Math.min(borderRadius, Math.round(imageH * 0.22)) : 0,
         }}
       />
     </View>

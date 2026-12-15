@@ -4,13 +4,13 @@ import {
   FlatList,
   Image,
   Linking,
-  Pressable,
   RefreshControl,
   ScrollView,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { Focusable } from '@/src/components/Focusable';
 import {
   Disc3,
   ExternalLink,
@@ -43,6 +43,7 @@ import {
   SURFACE,
   TEXT_COLOR,
 } from '@/src/theme/tokens';
+import { TV_FOCUS_BORDER_CLASSNAME, isTV } from '@/src/utils/tv';
 
 type MusicTab = 'all' | 'tracks' | 'albums' | 'playlists' | 'artists';
 
@@ -116,48 +117,47 @@ const MusicEntityTile = ({
   const circular = entity.kind === 'artist';
 
   return (
-    <Pressable
-      accessibilityRole="button"
+    <Focusable
       accessibilityLabel={`${entity.title}${entity.subtitle ? `, ${entity.subtitle}` : ''} — Opens externally`}
       onPress={() => onPress(entity)}
-      style={({ pressed }) => ({
-        width: cardSize,
-        gap: 6,
-        opacity: pressed ? 0.78 : 1,
-      })}
+      className="rounded-xl p-1"
+      focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+      style={{ width: cardSize + 8 }}
     >
-      <MusicArtwork
-        url={entity.artworkUrl}
-        size={cardSize}
-        circular={circular}
-        kind={entity.kind}
-      />
-      <Text
-        numberOfLines={2}
-        style={{
-          color: TEXT_COLOR.primary,
-          fontFamily: FONT.bodySemiBold,
-          fontSize: 13,
-          lineHeight: 17,
-          textAlign: circular ? 'center' : 'left',
-        }}
-      >
-        {entity.title}
-      </Text>
-      {entity.subtitle ? (
+      <View style={{ width: cardSize, gap: 6 }}>
+        <MusicArtwork
+          url={entity.artworkUrl}
+          size={cardSize}
+          circular={circular}
+          kind={entity.kind}
+        />
         <Text
-          numberOfLines={1}
+          numberOfLines={2}
           style={{
-            color: TEXT_COLOR.secondary,
-            fontFamily: FONT.body,
-            fontSize: 11,
+            color: TEXT_COLOR.primary,
+            fontFamily: FONT.bodySemiBold,
+            fontSize: 13,
+            lineHeight: 17,
             textAlign: circular ? 'center' : 'left',
           }}
         >
-          {entity.subtitle}
+          {entity.title}
         </Text>
-      ) : null}
-    </Pressable>
+        {entity.subtitle ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: TEXT_COLOR.secondary,
+              fontFamily: FONT.body,
+              fontSize: 11,
+              textAlign: circular ? 'center' : 'left',
+            }}
+          >
+            {entity.subtitle}
+          </Text>
+        ) : null}
+      </View>
+    </Focusable>
   );
 };
 
@@ -168,64 +168,71 @@ const MusicEntityRow = ({
   entity: MusicEntity;
   onPress: (entity: MusicEntity) => void;
 }) => (
-  <Pressable
-    accessibilityRole="button"
+  <Focusable
     accessibilityLabel={`${entity.title}${entity.subtitle ? ` by ${entity.subtitle}` : ''}`}
     onPress={() => onPress(entity)}
-    style={({ pressed }) => ({
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: SPACE.md,
-      paddingHorizontal: SPACE.md,
-      paddingVertical: 10,
-      borderRadius: RADIUS.md,
-      backgroundColor: pressed ? SURFACE.high : SURFACE.low,
-      borderWidth: 1,
-      borderColor: BORDER_COLOR.subtle,
-    })}
+    className="rounded-xl"
+    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
   >
-    <MusicArtwork
-      url={entity.artworkUrl}
-      size={54}
-      circular={entity.kind === 'artist'}
-      kind={entity.kind}
-    />
-    <View style={{ flex: 1, gap: 3 }}>
-      <Text
-        numberOfLines={1}
+    {(focused) => (
+      <View
         style={{
-          color: TEXT_COLOR.primary,
-          fontFamily: FONT.bodySemiBold,
-          fontSize: 14,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: SPACE.md,
+          paddingHorizontal: SPACE.md,
+          paddingVertical: 10,
+          borderRadius: RADIUS.md,
+          backgroundColor: isTV && focused ? SURFACE.high : SURFACE.low,
+          borderWidth: isTV && focused ? 2 : 1,
+          borderColor:
+            isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
         }}
       >
-        {entity.title}
-      </Text>
-      <Text
-        numberOfLines={1}
-        style={{
-          color: TEXT_COLOR.secondary,
-          fontFamily: FONT.body,
-          fontSize: 12,
-        }}
-      >
-        {entity.subtitle}
-      </Text>
-      {entity.metric ? (
-        <Text
-          numberOfLines={1}
-          style={{
-            color: TEXT_COLOR.tertiary,
-            fontFamily: FONT.bodyMedium,
-            fontSize: 11,
-          }}
-        >
-          {entity.metric}
-        </Text>
-      ) : null}
-    </View>
-    <ExternalLink size={15} color={TEXT_COLOR.tertiary} />
-  </Pressable>
+        <MusicArtwork
+          url={entity.artworkUrl}
+          size={54}
+          circular={entity.kind === 'artist'}
+          kind={entity.kind}
+        />
+        <View style={{ flex: 1, gap: 3 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: TEXT_COLOR.primary,
+              fontFamily: FONT.bodySemiBold,
+              fontSize: 14,
+            }}
+          >
+            {entity.title}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: TEXT_COLOR.secondary,
+              fontFamily: FONT.body,
+              fontSize: 12,
+            }}
+          >
+            {entity.subtitle}
+          </Text>
+          {entity.metric ? (
+            <Text
+              numberOfLines={1}
+              style={{
+                color: TEXT_COLOR.tertiary,
+                fontFamily: FONT.bodyMedium,
+                fontSize: 11,
+              }}
+            >
+              {entity.metric}
+            </Text>
+          ) : null}
+        </View>
+        <ExternalLink size={15} color={TEXT_COLOR.tertiary} />
+      </View>
+    )}
+  </Focusable>
 );
 
 const MusicShelf = ({
@@ -271,7 +278,13 @@ const MusicShelf = ({
             {title}
           </Text>
         </View>
-        <Pressable hitSlop={8} onPress={onSeeAll}>
+        <Focusable
+          hitSlop={8}
+          accessibilityLabel={`See all ${title}`}
+          onPress={onSeeAll}
+          className="rounded-md px-2 py-1"
+          focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
+        >
           <Text
             style={{
               color: TEXT_COLOR.secondary,
@@ -281,7 +294,7 @@ const MusicShelf = ({
           >
             See all
           </Text>
-        </Pressable>
+        </Focusable>
       </View>
 
       <FlatList
@@ -419,31 +432,35 @@ export const MusicProviderView = ({
               `Live artists, albums, and playlists for ${provider.name} require configured developer API credentials on the server. StreamZ never fabricates catalogs or claims playback rights it does not have.`}
           </Text>
           {isSafeHttpsUrl(provider.externalUrl) ? (
-            <Pressable
-              accessibilityRole="link"
+            <Focusable
+              accessibilityLabel={`Open ${provider.name}`}
               onPress={openOfficial}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: SPACE.sm,
-                paddingVertical: 13,
-                borderRadius: RADIUS.md,
-                backgroundColor: BRAND_COLOR.primary,
-                opacity: pressed ? 0.8 : 1,
-              })}
+              className="rounded-xl"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
             >
-              <Text
+              <View
                 style={{
-                  color: TEXT_COLOR.primary,
-                  fontFamily: FONT.bodySemiBold,
-                  fontSize: 14,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: SPACE.sm,
+                  paddingVertical: 13,
+                  borderRadius: RADIUS.md,
+                  backgroundColor: BRAND_COLOR.primary,
                 }}
               >
-                Open {provider.name}
-              </Text>
-              <ExternalLink size={15} color={TEXT_COLOR.primary} />
-            </Pressable>
+                <Text
+                  style={{
+                    color: TEXT_COLOR.primary,
+                    fontFamily: FONT.bodySemiBold,
+                    fontSize: 14,
+                  }}
+                >
+                  Open {provider.name}
+                </Text>
+                <ExternalLink size={15} color={TEXT_COLOR.primary} />
+              </View>
+            </Focusable>
           ) : null}
         </View>
       </ScrollView>
@@ -493,9 +510,15 @@ export const MusicProviderView = ({
             }}
           />
           {query.length > 0 ? (
-            <Pressable hitSlop={10} onPress={() => setQuery('')} style={{ padding: 4 }}>
+            <Focusable
+              accessibilityLabel="Clear search"
+              hitSlop={10}
+              onPress={() => setQuery('')}
+              className="rounded-full p-1"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+            >
               <X size={16} color={TEXT_COLOR.secondary} />
-            </Pressable>
+            </Focusable>
           ) : null}
         </View>
       </View>
@@ -519,31 +542,45 @@ export const MusicProviderView = ({
           {MUSIC_TABS.map((t) => {
             const selected = tab === t.key;
             return (
-              <Pressable
+              <Focusable
                 key={t.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
+                accessibilityLabel={`${t.label} music tab`}
                 onPress={() => setTab(t.key)}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
-                  borderRadius: RADIUS.pill,
-                  backgroundColor: selected ? BRAND_COLOR.primary : SURFACE.low,
-                  borderWidth: 1,
-                  borderColor: selected ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
-                  opacity: pressed ? 0.78 : 1,
-                })}
+                className="rounded-full"
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
               >
-                <Text
-                  style={{
-                    color: selected ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
-                    fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
-                    fontSize: 13,
-                  }}
-                >
-                  {t.label}
-                </Text>
-              </Pressable>
+                {(focused) => (
+                  <View
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
+                      borderRadius: RADIUS.pill,
+                      backgroundColor: selected
+                        ? BRAND_COLOR.primary
+                        : isTV && focused
+                          ? SURFACE.high
+                          : SURFACE.low,
+                      borderWidth: isTV && focused ? 2 : 1,
+                      borderColor:
+                        isTV && focused
+                          ? BRAND_COLOR.bright
+                          : selected
+                            ? BRAND_COLOR.primary
+                            : BORDER_COLOR.subtle,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
+                        fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
+                        fontSize: 13,
+                      }}
+                    >
+                      {t.label}
+                    </Text>
+                  </View>
+                )}
+              </Focusable>
             );
           })}
         </ScrollView>

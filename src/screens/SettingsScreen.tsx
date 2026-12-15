@@ -93,6 +93,8 @@ import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import { PARTY_DISPLAY_NAME_MAX } from '@/src/party/displayName';
 import { formatMemoryGb } from '@/src/utils/deviceRecommendations';
+import { FLOATING_TAB_BAR_CLEARANCE } from '@/src/components/navigation/FloatingTabBar';
+import { isTVLayout } from '@/src/utils/tv';
 import { AUTH, FONT, MARK_RAMP, SETTINGS, SURFACE } from '@/src/theme/tokens';
 import type { RootStackParamList } from '@/src/navigation/types';
 
@@ -314,7 +316,14 @@ export const SettingsScreen = () => {
       <ScrollView
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={[styles.content, { paddingTop: insets.top + 8 }]}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingTop: insets.top + 8,
+            paddingBottom:
+              insets.bottom + (isTVLayout ? 30 : FLOATING_TAB_BAR_CLEARANCE),
+          },
+        ]}
       >
         <RiseIn reduced={reduced} distance={14} duration={600}>
           <StreamZText style={styles.title} accessibilityRole="header">

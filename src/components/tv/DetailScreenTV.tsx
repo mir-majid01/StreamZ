@@ -29,7 +29,9 @@ import { Spinner } from '@/components/ui/spinner';
 import { Button, ButtonIcon, ButtonText } from '@/components/ui/button';
 import { Focusable } from '@/src/components/Focusable';
 import { ContentCard } from '@/src/components/ContentCard';
+import { TitleProvidersSection } from '@/src/components/providers/ProviderBadge';
 import { SeasonEpisodePicker } from '@/src/components/SeasonEpisodePicker';
+import type { ContentProviderLink } from '@/src/types';
 import {
   ActionIcon,
   MovieDownloadButton,
@@ -91,6 +93,8 @@ interface DetailScreenTVProps {
   similarLoadingMore: boolean;
   onLoadMoreSimilar: () => void;
   onPressSimilar: (item: MediaItem) => void;
+  watchProviders?: readonly ContentProviderLink[];
+  onOpenProvider?: (providerId: string) => void;
 }
 
 /**
@@ -140,6 +144,8 @@ export const DetailScreenTV = ({
   similarLoadingMore,
   onLoadMoreSimilar,
   onPressSimilar,
+  watchProviders = [],
+  onOpenProvider,
 }: DetailScreenTVProps) => {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -315,6 +321,14 @@ export const DetailScreenTV = ({
                 </Text>
               </Text>
             )}
+
+            {watchProviders.length > 0 && onOpenProvider ? (
+              <TitleProvidersSection
+                providers={watchProviders}
+                regionLabel={watchProviders[0]?.region}
+                onOpenProvider={onOpenProvider}
+              />
+            ) : null}
           </VStack>
         </VStack>
 

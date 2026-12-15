@@ -181,23 +181,31 @@ export const filterProviders = (
   });
 };
 
+import type { ProviderBadgeInfo } from '@/src/components/providers/ProviderBadge';
+
 /**
- * Tags discovered catalogue items with a verified external provider association
- * without claiming the title is hosted directly by StreamZ.
+ * Tags discovered catalogue items with a platform association. Callers whose
+ * region resolution fell back without dynamic `/watch/providers` confirmation
+ * can pass `verified: false` so unverified associations are surfaced honestly.
  */
 export const tagItemsWithProvider = (
   items: readonly MediaItem[],
   providerId: StreamingProviderId,
   region: string,
   tmdbProviderId?: number,
+  options?: { verified?: boolean; availability?: ProviderAvailabilityKind },
 ): MediaItem[] => {
   const provider = getProviderById(providerId);
   if (!provider) return [...items];
 
+  const verified = options?.verified ?? true;
+  const availability: ProviderAvailabilityKind =
+    options?.availability ?? (verified ? 'external' : 'unverified');
+
   const link: ContentProviderLink = {
     providerId,
-    availability: 'external',
-    verified: true,
+    availability,
+    verified,
     tmdbProviderId,
     tmdbProviderName: provider.name,
     externalUrl: provider.externalUrl,
@@ -212,6 +220,33 @@ export const tagItemsWithProvider = (
       providers: [...existing, link],
     };
   });
+};
+
+/**
+ * Resolves the subtle corner badge metadata for a `MediaItem` card, combining
+ * an explicit row-level badge with any multi-provider links attached to the item.
+ */
+export const primaryBadgeForItem = (
+  item: Pick<MediaItem, 'providers'>,
+  explicitBadge?: ProviderBadgeInfo,
+): ProviderBadgeInfo | undefined => {
+  const verifiedLinks = (item.providers ?? []).filter((p) => p.verified);
+  if (explicitBadge) {
+    const extras = verifiedLinks.filter((p) => p.providerId !== explicitBadge.providerId).length;
+    return extras > 0 && !explicitBadge.extraCount
+      ? { ...explicitBadge, extraCount: extras }
+      : explicitBadge;
+  }
+  const primary = verifiedLinks[0];
+  if (!primary) return undefined;
+  const reg = getProviderById(primary.providerId);
+  return {
+    providerId: primary.providerId,
+    name: reg?.shortName ?? primary.tmdbProviderName ?? primary.providerId,
+    isSquareIcon: reg?.isSquareIcon,
+    logoUrl: primary.logoUrl,
+    extraCount: verifiedLinks.length > 1 ? verifiedLinks.length - 1 : undefined,
+  };
 };
 
 /**
@@ -252,11 +287,17 @@ export const buildTitleProviderLinks = (
 
   const seen = new Set<string>();
   const links: ContentProviderLink[] = [];
+  const regionPageUrl = isSafeHttpsUrl(bucket.link) ? bucket.link : undefined;
   for (const entry of entries) {
     const matched = matchRegistryProviderForTmdbEntry(entry);
     const id = matched?.id ?? `tmdb_${entry.provider_id}`;
     if (seen.has(id)) continue;
     seen.add(id);
+
+    const safeLogo =
+      typeof entry.logo_path === 'string' && entry.logo_path.startsWith('/')
+        ? `${TMDB_LOGO_BASE}${entry.logo_path}`
+        : undefined;
 
     links.push({
       providerId: id,
@@ -264,8 +305,8 @@ export const buildTitleProviderLinks = (
       verified: true,
       tmdbProviderId: entry.provider_id,
       tmdbProviderName: matched?.name ?? entry.provider_name,
-      logoUrl: entry.logo_path ? `${TMDB_LOGO_BASE}${entry.logo_path}` : undefined,
-      externalUrl: matched?.externalUrl,
+      logoUrl: safeLogo,
+      externalUrl: matched?.externalUrl ?? regionPageUrl,
       region: chosenRegion,
     });
   }

@@ -1,13 +1,14 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { View, useWindowDimensions } from 'react-native';
-import {
-  BottomTabBar,
-  createBottomTabNavigator,
-} from '@react-navigation/bottom-tabs';
+import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import {
   SafeAreaInsetsContext,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
+import {
+  FloatingTabBar,
+  FLOATING_TAB_BAR_CLEARANCE,
+} from '@/src/components/navigation/FloatingTabBar';
 import { PartySessionBar } from '@/src/components/party/PartySessionBar';
 import { ReopenContinueToast } from '@/src/components/ReopenContinueToast';
 import {
@@ -19,7 +20,7 @@ import { HomeScreen } from '@/src/screens/HomeScreen';
 import { SettingsScreen } from '@/src/screens/SettingsScreen';
 import { LiveTvScreen } from '@/src/screens/LiveTvScreen';
 import { LIVE_TV_CONFIG } from '@/src/config/env';
-import { BACKGROUND, BORDER_COLOR, BRAND_COLOR, TEXT_COLOR } from '@/src/theme/tokens';
+import { BRAND_COLOR, TEXT_COLOR } from '@/src/theme/tokens';
 import { mark } from '@/src/utils/startupTiming';
 import { holdVerticalInsets } from '@/src/utils/shellInsets';
 import { isTablet } from '@/src/utils/responsive';
@@ -63,7 +64,11 @@ const ShellInsetBoundary = ({ children }: { children: ReactNode }) => {
 
 const ReopenToastOverlay = () => {
   const insets = useSafeAreaInsets();
-  return <ReopenContinueToast bottomOffset={64 + Math.max(insets.bottom, 0)} />;
+  return (
+    <ReopenContinueToast
+      bottomOffset={FLOATING_TAB_BAR_CLEARANCE + Math.max(insets.bottom, 8)}
+    />
+  );
 };
 
 export const TabNavigator = () => {
@@ -79,13 +84,11 @@ export const TabNavigator = () => {
       <View style={{ flex: 1 }}>
       <Tab.Navigator
       tabBar={(props) => (
-        <>
-          <PartySessionBar placement="tabs" />
-          <BottomTabBar
-            {...props}
-            insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}
-          />
-        </>
+        <FloatingTabBar
+          {...props}
+          insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}
+          accessoryAbove={<PartySessionBar placement="tabs" />}
+        />
       )}
       screenOptions={{
         headerShown: false,
@@ -94,12 +97,6 @@ export const TabNavigator = () => {
         tabBarLabelPosition: phone ? 'below-icon' : undefined,
         tabBarActiveTintColor: BRAND_COLOR.primary,
         tabBarInactiveTintColor: TEXT_COLOR.tertiary,
-        tabBarStyle: {
-          backgroundColor: BACKGROUND.raised,
-          borderTopColor: BORDER_COLOR.subtle,
-          borderTopWidth: 1,
-          ...(phone ? { paddingHorizontal: 0 } : null),
-        },
       }}
     >
       <Tab.Screen

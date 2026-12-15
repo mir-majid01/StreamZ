@@ -324,9 +324,23 @@ const PROVIDER_BY_ID = new Map<string, StreamingProvider>(
   STREAMING_PROVIDERS.map((p) => [p.id, p]),
 );
 
+export type ProviderDestinationKind = 'video_catalog' | 'music_discovery';
+
 export const getProviderById = (
   id: string | null | undefined,
 ): StreamingProvider | undefined => (id ? PROVIDER_BY_ID.get(id) : undefined);
+
+/**
+ * Single source of truth for routing a provider tile to the appropriate
+ * discovery experience (`video_catalog` for OTT/Regional vs `music_discovery`
+ * for Spotify, YouTube Music, and Apple Music).
+ */
+export const getProviderDestinationKind = (
+  provider: Pick<StreamingProvider, 'category' | 'supportsVideoCatalog'>,
+): ProviderDestinationKind =>
+  provider.category === 'music' || !provider.supportsVideoCatalog
+    ? 'music_discovery'
+    : 'video_catalog';
 
 export const getVideoProviders = (): StreamingProvider[] =>
   ACTIVE_STREAMING_PROVIDERS.filter((p) => p.supportsVideoCatalog);

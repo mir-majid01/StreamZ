@@ -27,6 +27,7 @@ import { HStack } from '@/components/ui/hstack';
 import { VStack } from '@/components/ui/vstack';
 import { Input, InputField, InputSlot, InputIcon } from '@/components/ui/input';
 import { Icon } from '@/components/ui/icon';
+import { FLOATING_TAB_BAR_CLEARANCE } from '@/src/components/navigation/FloatingTabBar';
 import { StreamZErrorState } from '@/src/components/streamz/StreamZStateViews';
 import { StreamZText } from '@/src/components/streamz/StreamZText';
 import {
@@ -524,7 +525,7 @@ export const LiveTvScreen = () => {
           renderItem={renderChannel}
           contentContainerStyle={{
             paddingHorizontal: padding,
-            paddingBottom: insets.bottom + SPACE.xxl,
+            paddingBottom: insets.bottom + FLOATING_TAB_BAR_CLEARANCE,
             paddingTop: SPACE.sm,
             gap: LIVE_TV.rowGap,
           }}
@@ -548,7 +549,7 @@ export const LiveTvScreen = () => {
           renderItem={renderScheduleRow}
           contentContainerStyle={{
             paddingHorizontal: padding,
-            paddingBottom: insets.bottom + SPACE.xxl,
+            paddingBottom: insets.bottom + FLOATING_TAB_BAR_CLEARANCE,
             paddingTop: SPACE.sm,
             gap: LIVE_TV.rowGap,
           }}

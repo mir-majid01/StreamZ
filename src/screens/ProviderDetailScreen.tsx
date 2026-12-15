@@ -4,7 +4,6 @@ import {
   FlatList,
   Image,
   Linking,
-  Pressable,
   RefreshControl,
   ScrollView,
   Text,
@@ -14,7 +13,11 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, ExternalLink, Star } from 'lucide-react-native';
-import { getProviderById } from '@/src/config/streamingProviders';
+import { Focusable } from '@/src/components/Focusable';
+import {
+  getProviderById,
+  getProviderDestinationKind,
+} from '@/src/config/streamingProviders';
 import {
   MusicProviderView,
   ProviderLogo,
@@ -45,6 +48,7 @@ import {
   getHorizontalPadding,
   getLayoutSize,
 } from '@/src/utils/responsive';
+import { TV_FOCUS_BORDER_CLASSNAME, isTV } from '@/src/utils/tv';
 import {
   BORDER_COLOR,
   BRAND_COLOR,
@@ -74,12 +78,12 @@ const VIDEO_TABS: readonly { key: ProviderTab; label: string }[] = [
   { key: 'popular', label: 'Popular' },
 ];
 
-const formatItemMeta = (item: MediaItem): string => {
+const formatItemMeta = (item: MediaItem, includeRating = true): string => {
   const date = getReleaseDate(item);
   const year = date ? date.slice(0, 4) : '';
   const type = item.media_type === 'tv' ? 'TV' : 'Movie';
   const rating =
-    item.vote_average && item.vote_average > 0
+    includeRating && item.vote_average && item.vote_average > 0
       ? `★ ${item.vote_average.toFixed(1)}`
       : '';
   return [year, type, rating].filter(Boolean).join(' · ');
@@ -105,6 +109,7 @@ export const ProviderDetailScreen = ({
     [provider, resolve],
   );
   const tmdbProviderId = resolved?.tmdbProviderId;
+  const isVerifiedListing = Boolean(resolved?.tmdbVerified);
   const queryRegion = resolved?.queryRegion ?? provider?.defaultRegion ?? 'US';
 
   const [tab, setTab] = useState<ProviderTab>('overview');
@@ -188,17 +193,23 @@ export const ProviderDetailScreen = ({
             }).catch(() => null),
           ]);
 
+        const tagOpts = {
+          verified: isVerifiedListing,
+          availability: isVerifiedListing ? ('external' as const) : ('unverified' as const),
+        };
         const taggedMovies = tagItemsWithProvider(
           tagMedia(moviesRes.results as Movie[], 'movie'),
           provider.id,
           queryRegion,
           tmdbProviderId,
+          tagOpts,
         );
         const taggedTv = tagItemsWithProvider(
           tagMedia(tvRes.results as TVShow[], 'tv'),
           provider.id,
           queryRegion,
           tmdbProviderId,
+          tagOpts,
         );
         const recentPool = interleaveByPopularity(
           tagMedia((trendingMoviesRes?.results ?? []) as Movie[], 'movie'),
@@ -211,6 +222,7 @@ export const ProviderDetailScreen = ({
           provider.id,
           queryRegion,
           tmdbProviderId,
+          tagOpts,
         );
 
         const realTotal =
@@ -230,7 +242,7 @@ export const ProviderDetailScreen = ({
         setRefreshing(false);
       }
     },
-    [provider, tmdbProviderId, queryRegion, registryLoading],
+    [provider, tmdbProviderId, queryRegion, registryLoading, isVerifiedListing],
   );
 
   useEffect(() => {
@@ -246,6 +258,10 @@ export const ProviderDetailScreen = ({
     async (targetTab: Exclude<ProviderTab, 'overview'>, page: number) => {
       if (!provider || !tmdbProviderId) return [];
       const recentDate = isoDateDaysAgo(180);
+      const tagOpts = {
+        verified: isVerifiedListing,
+        availability: isVerifiedListing ? ('external' as const) : ('unverified' as const),
+      };
 
       if (targetTab === 'movies') {
         const res = await TMDBService.discoverByWatchProviderOptions(
@@ -258,6 +274,7 @@ export const ProviderDetailScreen = ({
           provider.id,
           queryRegion,
           tmdbProviderId,
+          tagOpts,
         );
       }
       if (targetTab === 'tv') {
@@ -271,6 +288,7 @@ export const ProviderDetailScreen = ({
           provider.id,
           queryRegion,
           tmdbProviderId,
+          tagOpts,
         );
       }
       const [m, t] = await Promise.all([
@@ -295,9 +313,10 @@ export const ProviderDetailScreen = ({
         provider.id,
         queryRegion,
         tmdbProviderId,
+        tagOpts,
       );
     },
-    [provider, tmdbProviderId, queryRegion],
+    [provider, tmdbProviderId, queryRegion, isVerifiedListing],
   );
 
   useEffect(() => {
@@ -436,56 +455,71 @@ export const ProviderDetailScreen = ({
             justifyContent: 'space-between',
           }}
         >
-          <Pressable
-            accessibilityRole="button"
+          <Focusable
             accessibilityLabel="Go back"
             hitSlop={10}
             onPress={() => navigation.goBack()}
-            style={({ pressed }) => ({
-              width: 40,
-              height: 40,
-              borderRadius: RADIUS.pill,
-              backgroundColor: SURFACE.low,
-              borderWidth: 1,
-              borderColor: BORDER_COLOR.subtle,
-              alignItems: 'center',
-              justifyContent: 'center',
-              opacity: pressed ? 0.7 : 1,
-            })}
+            className="rounded-full"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
           >
-            <ArrowLeft size={20} color={TEXT_COLOR.primary} />
-          </Pressable>
+            {(focused) => (
+              <View
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: RADIUS.pill,
+                  backgroundColor: isTV && focused ? SURFACE.high : SURFACE.low,
+                  borderWidth: isTV && focused ? 2 : 1,
+                  borderColor:
+                    isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <ArrowLeft size={20} color={TEXT_COLOR.primary} />
+              </View>
+            )}
+          </Focusable>
 
           {isSafeHttpsUrl(provider.externalUrl) ? (
-            <Pressable
-              accessibilityRole="link"
+            <Focusable
               accessibilityLabel={`Visit ${provider.name}`}
               hitSlop={8}
               onPress={openOfficialSite}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: RADIUS.pill,
-                backgroundColor: SURFACE.low,
-                borderWidth: 1,
-                borderColor: BORDER_COLOR.strong,
-                opacity: pressed ? 0.72 : 1,
-              })}
+              className="rounded-full"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
             >
-              <Text
-                style={{
-                  color: TEXT_COLOR.secondary,
-                  fontFamily: FONT.bodyMedium,
-                  fontSize: 12,
-                }}
-              >
-                Official Site
-              </Text>
-              <ExternalLink size={13} color={TEXT_COLOR.secondary} />
-            </Pressable>
+              {(focused) => (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: RADIUS.pill,
+                    backgroundColor: isTV && focused ? SURFACE.high : SURFACE.low,
+                    borderWidth: isTV && focused ? 2 : 1,
+                    borderColor:
+                      isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.strong,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: focused ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
+                      fontFamily: FONT.bodyMedium,
+                      fontSize: 12,
+                    }}
+                  >
+                    Official Site
+                  </Text>
+                  <ExternalLink
+                    size={13}
+                    color={focused ? TEXT_COLOR.primary : TEXT_COLOR.secondary}
+                  />
+                </View>
+              )}
+            </Focusable>
           ) : null}
         </View>
 
@@ -560,7 +594,8 @@ export const ProviderDetailScreen = ({
       </View>
 
       {/* Music Platforms use a separate non-video discovery experience */}
-      {!provider.supportsVideoCatalog ? (
+      {!provider.supportsVideoCatalog ||
+      getProviderDestinationKind(provider) === 'music_discovery' ? (
         <MusicProviderView
           provider={provider}
           region={queryRegion}
@@ -585,36 +620,53 @@ export const ProviderDetailScreen = ({
                 paddingVertical: SPACE.sm,
               }}
             >
-              {VIDEO_TABS.map((t) => {
+              {VIDEO_TABS.map((t, idx) => {
                 const selected = tab === t.key;
                 return (
-                  <Pressable
+                  <Focusable
                     key={t.key}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
+                    accessibilityLabel={`${t.label} tab`}
+                    hasTVPreferredFocus={isTV && idx === 0}
                     onPress={() => setTab(t.key)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: 14,
-                      paddingVertical: 8,
-                      borderRadius: RADIUS.pill,
-                      backgroundColor: selected ? BRAND_COLOR.primary : SURFACE.low,
-                      borderWidth: 1,
-                      borderColor: selected
-                        ? BRAND_COLOR.primary
-                        : BORDER_COLOR.subtle,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
+                    className="rounded-full"
+                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
                   >
-                    <Text
-                      style={{
-                        color: selected ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
-                        fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
-                        fontSize: 13,
-                      }}
-                    >
-                      {t.label}
-                    </Text>
-                  </Pressable>
+                    {(focused) => (
+                      <View
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: RADIUS.pill,
+                          backgroundColor: selected
+                            ? BRAND_COLOR.primary
+                            : isTV && focused
+                              ? SURFACE.high
+                              : SURFACE.low,
+                          borderWidth: isTV && focused ? 2 : 1,
+                          borderColor:
+                            isTV && focused
+                              ? BRAND_COLOR.bright
+                              : selected
+                                ? BRAND_COLOR.primary
+                                : BORDER_COLOR.subtle,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: selected
+                              ? TEXT_COLOR.primary
+                              : TEXT_COLOR.secondary,
+                            fontFamily: selected
+                              ? FONT.bodySemiBold
+                              : FONT.bodyMedium,
+                            fontSize: 13,
+                          }}
+                        >
+                          {t.label}
+                        </Text>
+                      </View>
+                    )}
+                  </Focusable>
                 );
               })}
             </ScrollView>
@@ -661,121 +713,146 @@ export const ProviderDetailScreen = ({
             >
               {/* Featured Spotlight */}
               {overview.featured ? (
-                <Pressable
-                  accessibilityRole="button"
+                <Focusable
                   accessibilityLabel={`Featured on ${provider.name}: ${getTitle(overview.featured)}`}
                   onPress={() => openDetail(overview.featured!)}
-                  style={({ pressed }) => ({
+                  className="rounded-2xl"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                  style={{
                     marginHorizontal: padding,
                     borderRadius: RADIUS.lg,
                     overflow: 'hidden',
-                    backgroundColor: SURFACE.low,
-                    borderWidth: 1,
-                    borderColor: pressed ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
-                    height: 204,
-                    opacity: pressed ? 0.92 : 1,
-                  })}
+                  }}
                 >
-                  {overview.featured.backdrop_path || overview.featured.poster_path ? (
-                    <Image
-                      source={{
-                        uri: TMDBService.getImageUrl(
-                          overview.featured.backdrop_path ??
-                            overview.featured.poster_path,
-                          'w780',
-                        ),
-                      }}
-                      resizeMode="cover"
-                      style={{ position: 'absolute', width: '100%', height: '100%' }}
-                    />
-                  ) : null}
-                  <LinearGradient
-                    colors={GRADIENT.scrim}
-                    style={{ position: 'absolute', inset: 0 }}
-                  />
-                  <View
-                    style={{
-                      flex: 1,
-                      justifyContent: 'flex-end',
-                      padding: SPACE.lg,
-                      gap: 5,
-                    }}
-                  >
+                  {(focused) => (
                     <View
                       style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: SPACE.sm,
+                        borderRadius: RADIUS.lg,
+                        overflow: 'hidden',
+                        backgroundColor: SURFACE.low,
+                        borderWidth: isTV && focused ? 2 : 1,
+                        borderColor:
+                          isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
+                        height: deviceKind === 'tv' ? 270 : deviceKind === 'tablet' ? 240 : 214,
                       }}
                     >
+                      {overview.featured!.backdrop_path || overview.featured!.poster_path ? (
+                        <Image
+                          source={{
+                            uri: TMDBService.getImageUrl(
+                              overview.featured!.backdrop_path ??
+                                overview.featured!.poster_path,
+                              'w780',
+                            ),
+                          }}
+                          resizeMode="cover"
+                          style={{ position: 'absolute', width: '100%', height: '100%' }}
+                        />
+                      ) : null}
+                      <LinearGradient
+                        colors={GRADIENT.scrim}
+                        style={{ position: 'absolute', inset: 0 }}
+                      />
                       <View
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: RADIUS.sm,
-                          backgroundColor: 'rgba(229,9,20,0.9)',
+                          flex: 1,
+                          justifyContent: 'flex-end',
+                          padding: SPACE.lg,
+                          gap: 5,
                         }}
                       >
-                        <Text
+                        <View
                           style={{
-                            color: TEXT_COLOR.primary,
-                            fontFamily: FONT.bodySemiBold,
-                            fontSize: 10,
-                            letterSpacing: 0.4,
-                            textTransform: 'uppercase',
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: SPACE.sm,
                           }}
                         >
-                          Featured
-                        </Text>
-                      </View>
-                      <Text
-                        style={{
-                          color: TEXT_COLOR.secondary,
-                          fontFamily: FONT.bodyMedium,
-                          fontSize: 11,
-                        }}
-                      >
-                        External listing · {queryRegion}
-                      </Text>
-                    </View>
-                    <Text
-                      numberOfLines={2}
-                      style={{
-                        color: TEXT_COLOR.primary,
-                        fontFamily: FONT.display,
-                        fontSize: 20,
-                        letterSpacing: -0.3,
-                      }}
-                    >
-                      {getTitle(overview.featured)}
-                    </Text>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {overview.featured.vote_average && overview.featured.vote_average > 0 ? (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                          <Star size={12} color="#F5C518" fill="#F5C518" />
+                          <View
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 3,
+                              borderRadius: RADIUS.sm,
+                              backgroundColor: 'rgba(229,9,20,0.92)',
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: TEXT_COLOR.primary,
+                                fontFamily: FONT.bodySemiBold,
+                                fontSize: 10,
+                                letterSpacing: 0.4,
+                                textTransform: 'uppercase',
+                              }}
+                            >
+                              Featured
+                            </Text>
+                          </View>
                           <Text
                             style={{
-                              color: TEXT_COLOR.primary,
-                              fontFamily: FONT.bodySemiBold,
+                              color: TEXT_COLOR.secondary,
+                              fontFamily: FONT.bodyMedium,
+                              fontSize: 11,
+                            }}
+                          >
+                            {isVerifiedListing
+                              ? `External listing · ${queryRegion}`
+                              : `Region fallback · ${queryRegion}`}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={2}
+                          style={{
+                            color: TEXT_COLOR.primary,
+                            fontFamily: FONT.display,
+                            fontSize: deviceKind === 'tv' ? 24 : 20,
+                            letterSpacing: -0.3,
+                          }}
+                        >
+                          {getTitle(overview.featured!)}
+                        </Text>
+                        {overview.featured!.overview ? (
+                          <Text
+                            numberOfLines={2}
+                            style={{
+                              color: TEXT_COLOR.secondary,
+                              fontFamily: FONT.body,
+                              fontSize: 12,
+                              lineHeight: 16,
+                            }}
+                          >
+                            {overview.featured!.overview}
+                          </Text>
+                        ) : null}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          {overview.featured!.vote_average && overview.featured!.vote_average > 0 ? (
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                              <Star size={12} color="#F5C518" fill="#F5C518" />
+                              <Text
+                                style={{
+                                  color: TEXT_COLOR.primary,
+                                  fontFamily: FONT.bodySemiBold,
+                                  fontSize: 12,
+                                }}
+                              >
+                                {overview.featured!.vote_average.toFixed(1)}
+                              </Text>
+                            </View>
+                          ) : null}
+                          <Text
+                            style={{
+                              color: TEXT_COLOR.secondary,
+                              fontFamily: FONT.body,
                               fontSize: 12,
                             }}
                           >
-                            {overview.featured.vote_average.toFixed(1)}
+                            {formatItemMeta(overview.featured!, false)}
                           </Text>
                         </View>
-                      ) : null}
-                      <Text
-                        style={{
-                          color: TEXT_COLOR.secondary,
-                          fontFamily: FONT.body,
-                          fontSize: 12,
-                        }}
-                      >
-                        {formatItemMeta(overview.featured)}
-                      </Text>
+                      </View>
                     </View>
-                  </View>
-                </Pressable>
+                  )}
+                </Focusable>
               ) : null}
 
               {/* Overview Shelves */}

@@ -42,7 +42,7 @@ export const PartySessionBar = ({
     <Box
       className={
         placement === 'tabs'
-          ? 'z-40 border-t border-border bg-card/95 px-4 py-2'
+          ? 'z-40 rounded-2xl border border-border bg-card/95 px-3.5 py-2'
           : 'absolute inset-x-0 bottom-0 z-40 border-t border-border bg-card/95 px-4 pt-2'
       }
       style={

@@ -9,6 +9,7 @@ import { VStack } from '@/components/ui/vstack';
 import { Icon } from '@/components/ui/icon';
 import { Focusable } from '@/src/components/Focusable';
 import { CardProviderBadge, type ProviderBadgeInfo } from '@/src/components/providers/ProviderBadge';
+import { primaryBadgeForItem } from '@/src/services/providerDiscovery';
 import { TMDBService } from '@/src/services/TMDBService';
 import { reportImageFailure } from '@/src/utils/imageHealth';
 import { getTitle, type MediaItem } from '@/src/types';
@@ -67,6 +68,8 @@ export const ContentCard = ({
    */
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const showFallback = !posterUrl || failedUrl === posterUrl;
+
+  const resolvedBadge = primaryBadgeForItem(item, providerBadge);
 
   return (
     <Focusable
@@ -130,8 +133,8 @@ export const ContentCard = ({
             </Box>
           )}
 
-          {providerBadge && !selectable ? (
-            <CardProviderBadge info={providerBadge} />
+          {resolvedBadge && !selectable ? (
+            <CardProviderBadge info={resolvedBadge} />
           ) : null}
 
           {selectable && onRequestDelete ? (

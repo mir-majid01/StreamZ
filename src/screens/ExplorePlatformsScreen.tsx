@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Pressable,
+  Keyboard,
   ScrollView,
   Text,
   TextInput,
@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, RefreshCw, Search, X } from 'lucide-react-native';
+import { Focusable } from '@/src/components/Focusable';
 import {
   ACTIVE_STREAMING_PROVIDERS,
   PROVIDER_FILTER_OPTIONS,
@@ -23,6 +24,7 @@ import { useWatchProviders } from '@/src/hooks/useWatchProviders';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { filterProviders } from '@/src/services/providerDiscovery';
 import { getHorizontalPadding, getLayoutSize } from '@/src/utils/responsive';
+import { TV_FOCUS_BORDER_CLASSNAME, isTV } from '@/src/utils/tv';
 import {
   BORDER_COLOR,
   BRAND_COLOR,
@@ -88,25 +90,31 @@ export const ExplorePlatformsScreen = ({
             minHeight: HEADER.actionTarget,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
+          <Focusable
             accessibilityLabel="Go back"
             hitSlop={10}
             onPress={() => navigation.goBack()}
-            style={({ pressed }) => ({
-              width: 40,
-              height: 40,
-              borderRadius: RADIUS.pill,
-              backgroundColor: SURFACE.low,
-              borderWidth: 1,
-              borderColor: BORDER_COLOR.subtle,
-              alignItems: 'center',
-              justifyContent: 'center',
-              opacity: pressed ? 0.7 : 1,
-            })}
+            className="rounded-full"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
           >
-            <ArrowLeft size={20} color={TEXT_COLOR.primary} />
-          </Pressable>
+            {(focused) => (
+              <View
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: RADIUS.pill,
+                  backgroundColor: isTV && focused ? SURFACE.high : SURFACE.low,
+                  borderWidth: isTV && focused ? 2 : 1,
+                  borderColor:
+                    isTV && focused ? BRAND_COLOR.primary : BORDER_COLOR.subtle,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <ArrowLeft size={20} color={TEXT_COLOR.primary} />
+              </View>
+            )}
+          </Focusable>
 
           <View style={{ flex: 1 }}>
             <Text
@@ -175,15 +183,15 @@ export const ExplorePlatformsScreen = ({
             }}
           />
           {query.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
+            <Focusable
               accessibilityLabel="Clear search"
               hitSlop={10}
               onPress={() => setQuery('')}
-              style={{ padding: 4 }}
+              className="rounded-full p-1"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
             >
               <X size={17} color={TEXT_COLOR.secondary} />
-            </Pressable>
+            </Focusable>
           ) : null}
         </View>
       </View>
@@ -201,36 +209,48 @@ export const ExplorePlatformsScreen = ({
           {PROVIDER_FILTER_OPTIONS.map((opt) => {
             const selected = category === opt.key;
             return (
-              <Pressable
+              <Focusable
                 key={opt.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
+                accessibilityLabel={`${opt.label} category`}
                 onPress={() => setCategory(opt.key)}
-                style={({ pressed }) => ({
-                  minHeight: 36,
-                  paddingHorizontal: 16,
-                  paddingVertical: 8,
-                  borderRadius: RADIUS.pill,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor: selected ? BRAND_COLOR.primary : SURFACE.mid,
-                  borderWidth: 1,
-                  borderColor: selected
-                    ? BRAND_COLOR.primary
-                    : BORDER_COLOR.subtle,
-                  opacity: pressed ? 0.78 : 1,
-                })}
+                className="rounded-full"
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
               >
-                <Text
-                  style={{
-                    color: selected ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
-                    fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
-                    fontSize: 13,
-                  }}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
+                {(focused) => (
+                  <View
+                    style={{
+                      minHeight: 36,
+                      paddingHorizontal: 16,
+                      paddingVertical: 8,
+                      borderRadius: RADIUS.pill,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: selected
+                        ? BRAND_COLOR.primary
+                        : isTV && focused
+                          ? SURFACE.high
+                          : SURFACE.mid,
+                      borderWidth: isTV && focused ? 2 : 1,
+                      borderColor:
+                        isTV && focused
+                          ? BRAND_COLOR.bright
+                          : selected
+                            ? BRAND_COLOR.primary
+                            : BORDER_COLOR.subtle,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
+                        fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
+                        fontSize: 13,
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </View>
+                )}
+              </Focusable>
             );
           })}
         </ScrollView>
@@ -265,33 +285,38 @@ export const ExplorePlatformsScreen = ({
           >
             Live region metadata unavailable. Showing curated platform directory.
           </Text>
-          <Pressable
-            accessibilityRole="button"
+          <Focusable
             accessibilityLabel="Retry loading live platform metadata"
             hitSlop={8}
             onPress={retry}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: RADIUS.sm,
-              backgroundColor: SURFACE.high,
-              opacity: pressed ? 0.7 : 1,
-            })}
+            className="rounded-lg"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
           >
-            <RefreshCw size={12} color={TEXT_COLOR.primary} />
-            <Text
-              style={{
-                color: TEXT_COLOR.primary,
-                fontFamily: FONT.bodyMedium,
-                fontSize: 12,
-              }}
-            >
-              Retry
-            </Text>
-          </Pressable>
+            {(focused) => (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: RADIUS.sm,
+                  backgroundColor: isTV && focused ? BRAND_COLOR.primary : SURFACE.high,
+                }}
+              >
+                <RefreshCw size={12} color={TEXT_COLOR.primary} />
+                <Text
+                  style={{
+                    color: TEXT_COLOR.primary,
+                    fontFamily: FONT.bodyMedium,
+                    fontSize: 12,
+                  }}
+                >
+                  Retry
+                </Text>
+              </View>
+            )}
+          </Focusable>
         </View>
       ) : null}
 
@@ -324,6 +349,7 @@ export const ExplorePlatformsScreen = ({
         numColumns={columns}
         keyExtractor={(item) => item.id}
         keyboardShouldPersistTaps="handled"
+        onScrollBeginDrag={Keyboard.dismiss}
         showsVerticalScrollIndicator={false}
         columnWrapperStyle={columns > 1 ? { gap } : undefined}
         contentContainerStyle={{
@@ -332,13 +358,14 @@ export const ExplorePlatformsScreen = ({
           gap,
           flexGrow: filtered.length === 0 ? 1 : undefined,
         }}
-        renderItem={({ item }) => {
+        renderItem={({ item, index }) => {
           const resolved = resolve(item);
           return (
             <ProviderCard
               provider={item}
               tmdbLogoUrl={resolved.tmdbLogoUrl}
               width={cardWidth}
+              hasTVPreferredFocus={isTV && index === 0}
               onPress={openProvider}
             />
           );

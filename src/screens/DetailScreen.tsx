@@ -1119,6 +1119,12 @@ export const DetailScreen = ({
         onPressSimilar={(picked) =>
           navigation.push('Detail', { item: picked, privateVault })
         }
+        watchProviders={privateVault ? [] : watchProviders}
+        onOpenProvider={(pid) =>
+          navigation.navigate('ProviderDetail', {
+            providerId: pid as StreamingProviderId,
+          })
+        }
       />
       <DownloadQualitySheet
         visible={downloadTarget != null}

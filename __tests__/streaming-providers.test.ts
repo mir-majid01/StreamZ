@@ -4,6 +4,7 @@ import {
   ACTIVE_STREAMING_PROVIDERS,
   STREAMING_PROVIDERS,
   getProviderById,
+  getProviderDestinationKind,
   getProvidersByCategory,
   getVideoProviders,
 } from '@/src/config/streamingProviders';
@@ -17,6 +18,7 @@ import {
   isSafeHttpsUrl,
   matchRegistryProviderForTmdbEntry,
   normalizeProviderName,
+  primaryBadgeForItem,
   resolveProviderForRegion,
   tagItemsWithProvider,
 } from '@/src/services/providerDiscovery';
@@ -303,6 +305,61 @@ describe('navigation & HomeScreen placement wiring', () => {
       'workers.dev',
     ]) {
       expect(netsec).toContain(`<domain includeSubdomains="true">${host}</domain>`);
+    }
+  });
+
+  it('routes providers deterministically by capability, preserves honest verification, and supports TV D-pad focus', () => {
+    for (const p of ACTIVE_STREAMING_PROVIDERS) {
+      expect(getProviderDestinationKind(p)).toBe(
+        p.category === 'music' ? 'music_discovery' : 'video_catalog',
+      );
+    }
+
+    const fallbackTagged = tagItemsWithProvider([movie(9, 'Fallback')], 'zee5', 'IN', 232, {
+      verified: false,
+      availability: 'unverified',
+    });
+    expect(fallbackTagged[0].providers?.[0]).toMatchObject({
+      providerId: 'zee5',
+      verified: false,
+      availability: 'unverified',
+    });
+    expect(primaryBadgeForItem(fallbackTagged[0])).toBeUndefined();
+
+    const multiTagged = tagItemsWithProvider(
+      tagItemsWithProvider([movie(10, 'Multi')], 'netflix', 'IN', 8),
+      'prime_video',
+      'IN',
+      119,
+    );
+    expect(primaryBadgeForItem(multiTagged[0])).toMatchObject({
+      providerId: 'netflix',
+      extraCount: 1,
+    });
+
+    const logoSrc = readFileSync(
+      path.join(ROOT, 'src/components/providers/ProviderLogo.tsx'),
+      'utf8',
+    );
+    expect(logoSrc).toContain('isSafeHttpsUrl');
+
+    const detailTv = readFileSync(
+      path.join(ROOT, 'src/components/tv/DetailScreenTV.tsx'),
+      'utf8',
+    );
+    expect(detailTv).toContain('<TitleProvidersSection');
+
+    for (const rel of [
+      'src/components/providers/StreamingPlatformsRow.tsx',
+      'src/components/providers/ProviderCard.tsx',
+      'src/components/providers/ProviderBadge.tsx',
+      'src/screens/ExplorePlatformsScreen.tsx',
+      'src/screens/ProviderDetailScreen.tsx',
+      'src/components/providers/MusicProviderView.tsx',
+    ]) {
+      const src = readFileSync(path.join(ROOT, rel), 'utf8');
+      expect(src).toContain('Focusable');
+      expect(src).toContain('TV_FOCUS_BORDER_CLASSNAME');
     }
   });
 });
