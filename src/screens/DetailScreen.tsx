@@ -89,6 +89,9 @@ import { getGridColumns } from '@/src/utils/responsive';
 import { SeasonEpisodePicker } from '@/src/components/SeasonEpisodePicker';
 import { Focusable } from '@/src/components/Focusable';
 import { useDetailData, useSeasonEpisodes } from '@/src/hooks/useDetailData';
+import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
+import { TitleProvidersSection } from '@/src/components/providers/ProviderBadge';
+import type { StreamingProviderId } from '@/src/config/streamingProviders';
 import { useMyList } from '@/src/hooks/useMyList';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { TMDBService } from '@/src/services/TMDBService';
@@ -126,6 +129,7 @@ export const DetailScreen = ({
   const deviceKind = useDeviceKind();
   const movie = isMovie(item);
 
+  const { region } = useCatalogRegion();
   const {
     loading,
     error,
@@ -138,7 +142,8 @@ export const DetailScreen = ({
     crew,
     certification,
     logoPath,
-  } = useDetailData(item);
+    watchProviders,
+  } = useDetailData(item, region);
   const { isInList, toggle } = useMyList();
   const { servers, activeServer } = useServers();
   const { enqueue, getJobFor, resume, remove, pause } = useDownloads();
@@ -1343,6 +1348,18 @@ export const DetailScreen = ({
               </Text>
             </Text>
           )}
+
+          {!privateVault && watchProviders.length > 0 ? (
+            <TitleProvidersSection
+              providers={watchProviders}
+              regionLabel={watchProviders[0]?.region}
+              onOpenProvider={(pid) =>
+                navigation.navigate('ProviderDetail', {
+                  providerId: pid as StreamingProviderId,
+                })
+              }
+            />
+          ) : null}
 
           {!privateVault && (
             <HStack className="mt-2 justify-around">

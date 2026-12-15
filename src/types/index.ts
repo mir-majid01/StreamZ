@@ -1,3 +1,42 @@
+export type ProviderAvailabilityKind = 'in_app' | 'external' | 'unverified';
+
+export interface ContentProviderLink {
+  providerId: string;
+  availability: ProviderAvailabilityKind;
+  verified: boolean;
+  tmdbProviderId?: number;
+  tmdbProviderName?: string;
+  logoUrl?: string;
+  externalUrl?: string;
+  region?: string;
+}
+
+export interface WatchProviderEntry {
+  provider_id: number;
+  provider_name: string;
+  logo_path: string | null;
+  display_priority?: number;
+  display_priorities?: Record<string, number>;
+}
+
+export interface WatchProvidersResponse {
+  results: WatchProviderEntry[];
+}
+
+export interface TitleWatchProviderRegion {
+  link?: string;
+  flatrate?: WatchProviderEntry[];
+  free?: WatchProviderEntry[];
+  ads?: WatchProviderEntry[];
+  rent?: WatchProviderEntry[];
+  buy?: WatchProviderEntry[];
+}
+
+export interface TitleWatchProvidersResponse {
+  id: number;
+  results: Record<string, TitleWatchProviderRegion>;
+}
+
 export interface Movie {
   id: number;
   title: string;
@@ -9,6 +48,7 @@ export interface Movie {
   popularity?: number;
   genre_ids?: number[];
   media_type?: 'movie';
+  providers?: ContentProviderLink[];
 }
 
 export interface TVShow {
@@ -22,6 +62,7 @@ export interface TVShow {
   popularity?: number;
   genre_ids?: number[];
   media_type?: 'tv';
+  providers?: ContentProviderLink[];
 }
 
 export type MediaItem = Movie | TVShow;

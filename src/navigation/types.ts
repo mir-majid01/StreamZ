@@ -4,6 +4,7 @@ import type {
   LiveChannel,
   LiveStream,
 } from '@/src/services/DaddyLiveService';
+import type { StreamingProviderId } from '@/src/config/streamingProviders';
 import type { MediaItem } from '@/src/types';
 
 export type RootStackParamList = {
@@ -20,6 +21,8 @@ export type RootStackParamList = {
   Search: undefined;
   AiAssistant: undefined;
   Downloads: undefined;
+  ExplorePlatforms: undefined;
+  ProviderDetail: { providerId: StreamingProviderId };
   Detail: { item: MediaItem; privateVault?: boolean };
   AdultVault: undefined;
   ViewMore: { title: string; query: CategoryQuery };

@@ -33,6 +33,13 @@ import {
   versionToCode,
 } from '../dist/releasePolicy.js';
 import {
+  checkMusicRateLimits,
+  getMusicCatalog,
+  normalizeMusicRegion,
+  resetMusicCachesForTest,
+  sanitizeMusicQuery,
+} from '../dist/musicCatalog.js';
+import {
   FREE_KEY_ACTOR,
   FREE_KEY_BATCH_ID,
   FREE_KEY_BATCH_LABEL,
@@ -1150,4 +1157,376 @@ test('syncReleasePolicyFromGitHub verifies SHA-256, preserves signer/minVersion,
     (await worker.fetch(new Request('https://w.test/release-policy/admin/sync', { method: 'POST' }), baseEnv)).status,
     403,
   );
+});
+
+test('/music/catalog requires auth, validates params, maps Apple, YouTube & Spotify catalogs', async () => {
+  resetMusicCachesForTest();
+
+  // Unauthenticated caller must receive 401
+  const unauthRes = await worker.fetch(
+    new Request('https://w.test/music/catalog?provider=apple_music&region=IN'),
+    baseEnv,
+  );
+  assert.equal(unauthRes.status, 401);
+
+  assert.equal(normalizeMusicRegion('us'), 'US');
+  assert.equal(normalizeMusicRegion('invalid'), 'IN');
+  assert.equal(sanitizeMusicQuery('  arijit\nsingh\t '), 'arijit singh');
+
+  // Spotify anonymous embed bootstrap, 401 token refresh, searchDesktop & fetchPlaylist mapping
+  let spotifyEmbedCalls = 0;
+  let spotifySearchAttempt = 0;
+  const spotifyFetch = async (u, init = {}) => {
+    const s = String(u);
+    if (s.includes('open.spotify.com/embed/track/')) {
+      spotifyEmbedCalls += 1;
+      const tok = spotifyEmbedCalls === 1 ? 'anon-tok-1' : 'anon-tok-2';
+      return new Response(
+        `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+          props: {
+            pageProps: {
+              state: {
+                settings: {
+                  session: { accessToken: tok, accessTokenExpirationTimestampMs: 9_999_999_999_999, isAnonymous: true },
+                },
+              },
+            },
+          },
+        })}</script></html>`,
+        { status: 200 },
+      );
+    }
+    if (s.includes('open.spotify.com/embed/playlist/')) {
+      return new Response(
+        `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+          props: {
+            pageProps: {
+              state: {
+                data: {
+                  entity: {
+                    id: '37i9dQZEVXbLZ52XmnySJg',
+                    uri: 'spotify:playlist:37i9dQZEVXbLZ52XmnySJg',
+                    title: 'Top 50 - India',
+                    subtitle: 'Spotify Embed',
+                    visualIdentity: { image: [{ url: 'https://charts-images.scdn.co/top50in.jpg', maxWidth: 300 }] },
+                    trackList: [
+                      {
+                        uri: 'spotify:track:embed123',
+                        title: 'Embed Song',
+                        subtitle: 'Embed Artist',
+                        audioPreview: { url: 'https://p.scdn.co/mp3-preview/abc' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        })}</script></html>`,
+        { status: 200 },
+      );
+    }
+    if (s.includes('api-partner.spotify.com/pathfinder/v1/query')) {
+      const auth = init.headers?.Authorization ?? '';
+      const parsed = new URL(s);
+      const op = parsed.searchParams.get('operationName');
+      if (op === 'searchDesktop') {
+        spotifySearchAttempt += 1;
+        if (spotifySearchAttempt === 1 && auth === 'Bearer anon-tok-1') {
+          return new Response('', { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              searchV2: {
+                tracksV2: {
+                  items: [
+                    {
+                      item: {
+                        data: {
+                          __typename: 'Track',
+                          uri: 'spotify:track:trk12345678901234567890',
+                          name: 'Kesariya',
+                          playcount: '420000000',
+                          artists: { items: [{ profile: { name: 'Arijit Singh' } }] },
+                          albumOfTrack: {
+                            uri: 'spotify:album:alb12345678901234567890',
+                            name: 'Brahmastra',
+                            coverArt: {
+                              sources: [
+                                { url: 'https://i.scdn.co/image/cov300', width: 300, height: 300 },
+                                { url: 'http://insecure.example/bad.jpg', width: 640, height: 640 },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+                albumsV2: {
+                  items: [
+                    {
+                      data: {
+                        __typename: 'Album',
+                        uri: 'spotify:album:alb12345678901234567890',
+                        name: 'Brahmastra',
+                        type: 'ALBUM',
+                        date: { year: 2022 },
+                        artists: { items: [{ profile: { name: 'Pritam' } }] },
+                        coverArt: { sources: [{ url: 'https://i.scdn.co/image/alb300', width: 300 }] },
+                      },
+                    },
+                  ],
+                },
+                playlists: {
+                  items: [
+                    {
+                      data: {
+                        __typename: 'Playlist',
+                        uri: 'spotify:playlist:pl12345678901234567890',
+                        name: 'Bollywood Romance',
+                        ownerV2: { data: { name: 'Spotify' } },
+                        images: {
+                          items: [{ sources: [{ url: 'https://image-cdn-ak.spotifycdn.com/image/pl1', width: 300 }] }],
+                        },
+                      },
+                    },
+                  ],
+                },
+                artists: {
+                  items: [
+                    {
+                      data: {
+                        __typename: 'Artist',
+                        uri: 'spotify:artist:art12345678901234567890',
+                        profile: { name: 'Arijit Singh' },
+                        onPlatformReputationTrait: { verification: { isVerified: true } },
+                        visuals: {
+                          avatarImage: { sources: [{ url: 'https://i.scdn.co/image/art320', width: 320 }] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (op === 'fetchPlaylist') {
+        const vars = JSON.parse(parsed.searchParams.get('variables') ?? '{}');
+        if (vars.uri === 'spotify:playlist:37i9dQZEVXbLZ52XmnySJg') {
+          // Simulate PersistedQueryNotFound on primary chart to verify tier-2 embed fallback!
+          return new Response(
+            JSON.stringify({ errors: [{ message: 'PersistedQueryNotFound' }] }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              playlistV2: {
+                uri: vars.uri,
+                name: 'Editorial Mix',
+                followers: 1500000,
+                ownerV2: { data: { name: 'Spotify' } },
+                images: { items: [{ sources: [{ url: 'https://i.scdn.co/image/ed1', width: 300 }] }] },
+                content: { items: [] },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+    }
+    throw new Error(`Unexpected Spotify mock fetch: ${s}`);
+  };
+
+  const spotifySearch = await getMusicCatalog(
+    baseEnv,
+    { provider: 'spotify', region: 'IN', query: 'Arijit', nowMs: 500_000 },
+    spotifyFetch,
+  );
+  assert.equal(spotifySearch.configured, true);
+  assert.equal(spotifyEmbedCalls, 2); // refreshed cleanly after 401
+  assert.equal(spotifySearch.tracks[0].title, 'Kesariya');
+  assert.equal(spotifySearch.tracks[0].artworkUrl, 'https://i.scdn.co/image/cov300');
+  assert.equal(spotifySearch.tracks[0].metric, '420M plays');
+  assert.equal(spotifySearch.tracks[0].externalUrl, 'https://open.spotify.com/track/trk12345678901234567890');
+  assert.equal(spotifySearch.albums[0].releaseDate, '2022');
+  assert.equal(spotifySearch.artists[0].subtitle, 'Verified Artist');
+  assert.equal(spotifySearch.playlists[0].artworkUrl, 'https://image-cdn-ak.spotifycdn.com/image/pl1');
+
+  // Browse mode reuses valid token & falls back to embed playlist cleanly when fetchPlaylist fails
+  const spotifyBrowse = await getMusicCatalog(
+    baseEnv,
+    { provider: 'spotify', region: 'IN', nowMs: 600_000 },
+    spotifyFetch,
+  );
+  assert.equal(spotifyBrowse.configured, true);
+  assert.equal(spotifyEmbedCalls, 2);
+  assert.ok(spotifyBrowse.tracks.some((t) => t.id === 'embed123' && t.previewUrl === 'https://p.scdn.co/mp3-preview/abc'));
+  assert.ok(spotifyBrowse.playlists.some((p) => p.title === 'Top 50 - India'));
+  assert.ok(spotifyBrowse.artists.some((a) => a.title === 'Arijit Singh'));
+
+  // Apple Music RSS mapping & HTTPS validation
+  const appleRes = await getMusicCatalog(
+    baseEnv,
+    { provider: 'apple_music', region: 'IN', nowMs: 1_000_000 },
+    async (u) => {
+      const s = String(u);
+      if (s.includes('/songs.json')) {
+        return new Response(
+          JSON.stringify({
+            feed: {
+              results: [
+                {
+                  id: 's1',
+                  name: 'Test Track',
+                  artistName: 'Test Artist',
+                  artistId: 'a1',
+                  artistUrl: 'https://music.apple.com/in/artist/test/1',
+                  artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg',
+                  url: 'https://music.apple.com/in/album/test/1',
+                  genres: [{ name: 'Bollywood' }],
+                },
+                {
+                  id: 'bad',
+                  name: 'Insecure HTTP Track',
+                  url: 'http://music.apple.com/insecure',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (s.includes('/albums.json')) {
+        return new Response(
+          JSON.stringify({
+            feed: {
+              results: [
+                {
+                  id: 'al1',
+                  name: 'Test Album',
+                  artistName: 'Test Artist',
+                  artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg',
+                  url: 'https://music.apple.com/in/album/al1',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          feed: {
+            results: [
+              {
+                id: 'pl1',
+                name: 'Top Hits India',
+                artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/p/100x100SC.png',
+                url: 'https://music.apple.com/in/playlist/pl1',
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  );
+  assert.equal(appleRes.configured, true);
+  assert.equal(appleRes.tracks.length, 1);
+  assert.equal(appleRes.tracks[0].artworkUrl, 'https://is1-ssl.mzstatic.com/image/thumb/x/300x300bb.jpg');
+  assert.equal(appleRes.albums.length, 1);
+  assert.equal(appleRes.playlists.length, 1);
+  assert.equal(appleRes.artists.length, 1);
+
+  // YouTube Music mapping & secret redaction on upstream failure
+  const ytEnv = { ...baseEnv, YOUTUBE_API_KEY: 'AIzaTestSecretKeyShouldNeverLeak' };
+  const ytRes = await getMusicCatalog(
+    ytEnv,
+    { provider: 'youtube_music', region: 'IN', nowMs: 2_000_000 },
+    async (u) => {
+      const s = String(u);
+      if (s.includes('/videos?')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'vid123',
+                snippet: {
+                  title: 'Track &amp; Soul',
+                  channelId: 'UCabc',
+                  channelTitle: 'Artist Official',
+                  thumbnails: { high: { url: 'https://i.ytimg.com/vi/vid123/hqdefault.jpg' } },
+                },
+                statistics: { viewCount: '2500000' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (s.includes('/channels?')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'UCabc',
+                snippet: {
+                  title: 'Artist Official',
+                  thumbnails: { high: { url: 'https://yt3.ggpht.com/avatar=s240' } },
+                },
+                statistics: { subscriberCount: '1200000' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: { playlistId: 'PLxyz' },
+              snippet: {
+                title: 'Top Mix',
+                channelTitle: 'Curator',
+                thumbnails: { high: { url: 'https://i.ytimg.com/vi/x/hqdefault.jpg' } },
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  );
+  assert.equal(ytRes.configured, true);
+  assert.equal(ytRes.tracks[0].title, 'Track & Soul');
+  assert.equal(ytRes.tracks[0].externalUrl, 'https://music.youtube.com/watch?v=vid123');
+  assert.equal(ytRes.tracks[0].metric, '2.5M views');
+  assert.equal(ytRes.artists[0].metric, '1.2M subscribers');
+  assert.equal(ytRes.playlists[0].externalUrl, 'https://music.youtube.com/playlist?list=PLxyz');
+
+  await assert.rejects(
+    () =>
+      getMusicCatalog(
+        ytEnv,
+        { provider: 'youtube_music', region: 'US', query: 'err', nowMs: 3_000_000 },
+        async () => {
+          throw new Error(`Fetch failed for key=${ytEnv.YOUTUBE_API_KEY}`);
+        },
+      ),
+    (err) => !String(err.message).includes('AIzaTestSecretKeyShouldNeverLeak'),
+  );
+
+  // Rate limit kicks in at > 30 requests/minute per UID
+  for (let i = 0; i < 30; i += 1) {
+    assert.equal(checkMusicRateLimits('u-music', '1.2.3.4', 5_000_000).allowed, true);
+  }
+  assert.equal(checkMusicRateLimits('u-music', '1.2.3.4', 5_000_000).allowed, false);
 });

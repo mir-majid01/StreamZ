@@ -33,11 +33,19 @@
     <domain includeSubdomains="true">githubusercontent.com</domain>
   </domain-config>
 
-  <!-- Backend notification/AI worker, NVIDIA NIM AI provider, and public research APIs. -->
+  <!-- Backend notification/AI worker, NVIDIA NIM AI provider, and public research/music APIs. -->
   <domain-config cleartextTrafficPermitted="false">
     <domain includeSubdomains="true">workers.dev</domain>
     <domain includeSubdomains="true">nvidia.com</domain>
     <domain includeSubdomains="true">tvmaze.com</domain>
     <domain includeSubdomains="true">wikipedia.org</domain>
+    <domain includeSubdomains="true">apple.com</domain>
+    <domain includeSubdomains="true">mzstatic.com</domain>
+    <domain includeSubdomains="true">youtube.com</domain>
+    <domain includeSubdomains="true">ytimg.com</domain>
+    <domain includeSubdomains="true">ggpht.com</domain>
+    <domain includeSubdomains="true">spotify.com</domain>
+    <domain includeSubdomains="true">scdn.co</domain>
+    <domain includeSubdomains="true">spotifycdn.com</domain>
   </domain-config>
 </network-security-config>

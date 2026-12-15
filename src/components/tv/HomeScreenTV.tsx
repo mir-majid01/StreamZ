@@ -6,7 +6,9 @@ import { HeroBannerTV } from '@/src/components/tv/HeroBannerTV';
 import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
+import type { StreamingProvider } from '@/src/config/streamingProviders';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
 import type { HomeRow } from '@/src/hooks/useHomeData';
 import type { CategoryQuery } from '@/src/services/categories';
@@ -40,6 +42,8 @@ interface HomeScreenTVProps {
   setMyListSelecting: (value: boolean) => void;
   onViewMore: (row: HomeRow) => void;
   onSelectGenre: (title: string, query: CategoryQuery) => void;
+  onOpenPlatforms?: () => void;
+  onSelectProvider?: (provider: StreamingProvider) => void;
   /** Sidebar handle, forwarded down to `HeroBannerTV` for its Left hand-off. */
   sidebarRef?: RefObject<TVSideNavHandle | null>;
 }
@@ -87,6 +91,8 @@ export const HomeScreenTV = ({
   setMyListSelecting,
   onViewMore,
   onSelectGenre,
+  onOpenPlatforms,
+  onSelectProvider,
   sidebarRef,
 }: HomeScreenTVProps) => {
   const [paneSize, setPaneSize] = useState({ width: 0, height: 0 });
@@ -174,6 +180,14 @@ export const HomeScreenTV = ({
                 onEnterSelection={() => setHistorySelecting(true)}
                 onExitSelection={() => setHistorySelecting(false)}
                 onConfirmDelete={onRemoveHistory}
+              />
+            ) : null}
+
+            {onOpenPlatforms && onSelectProvider ? (
+              <StreamingPlatformsRow
+                deviceKind="tv"
+                onSelectProvider={onSelectProvider}
+                onViewAll={onOpenPlatforms}
               />
             ) : null}
 

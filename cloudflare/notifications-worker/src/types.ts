@@ -6,6 +6,9 @@ export interface Env {
   FREE_KEY_SIGNING_SECRET?: string;
   TMDB_API_KEY?: string;
   NVIDIA_API_KEY?: string;
+  YOUTUBE_API_KEY?: string;
+  SPOTIFY_CLIENT_ID?: string;
+  SPOTIFY_CLIENT_SECRET?: string;
   KEYS_STOCK_THRESHOLD?: string;
   KEYS_STOCK_COOLDOWN_HOURS?: string;
   ABUSE_ROTATION_THRESHOLD?: string;

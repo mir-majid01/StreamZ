@@ -73,6 +73,14 @@ import {
   type TelegramPostInput,
 } from './telegram.js';
 import {
+  checkMusicRateLimits,
+  getMusicCatalog,
+  normalizeMusicRegion,
+  sanitizeMusicQuery,
+  SUPPORTED_MUSIC_PROVIDERS,
+  type MusicProviderId,
+} from './musicCatalog.js';
+import {
   generateVipKeys,
   getVipCatalogConfig,
   listVipKeys,
@@ -1275,6 +1283,46 @@ export default {
       } catch (err) {
         console.error('[worker] /ai-chat error:', requestId, err);
         return json({ error: 'Upstream AI request failed', code: 'TIMEOUT_OR_NETWORK', requestId }, 504);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/music/catalog') {
+      const token = extractBearerToken(request);
+      if (!token) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      const verified = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
+      if (!verified) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+
+      const clientIp = request.headers.get('cf-connecting-ip') ?? '';
+      const rl = checkMusicRateLimits(verified.uid, clientIp);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Rate limit exceeded. Please wait a moment.', code: 'RATE_LIMITED' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSec) },
+        );
+      }
+
+      const rawProvider = (url.searchParams.get('provider') ?? '').trim();
+      if (!SUPPORTED_MUSIC_PROVIDERS.has(rawProvider as MusicProviderId)) {
+        return json({ error: 'Unsupported music provider', code: 'BAD_REQUEST' }, 400);
+      }
+      const region = normalizeMusicRegion(url.searchParams.get('region'));
+      const query = sanitizeMusicQuery(url.searchParams.get('q'));
+
+      try {
+        const result = await getMusicCatalog(env, {
+          provider: rawProvider as MusicProviderId,
+          region,
+          query,
+        });
+        return json(result, 200, { 'Cache-Control': 'no-store' });
+      } catch (err) {
+        console.error('[worker] /music/catalog error:', err instanceof Error ? err.message : err);
+        return json(
+          { error: 'Could not load music catalog right now.', code: 'UPSTREAM_ERROR' },
+          502,
+          { 'Cache-Control': 'no-store' },
+        );
       }
     }
 

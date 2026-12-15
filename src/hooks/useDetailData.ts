@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { pickTrailerKey, TMDBService } from '@/src/services/TMDBService';
+import { buildTitleProviderLinks } from '@/src/services/providerDiscovery';
 import {
   isMovie,
   type CastMember,
+  type ContentProviderLink,
   type CrewMember,
   type Episode,
   type MediaItem,
@@ -24,9 +26,10 @@ interface DetailState {
   crew: CrewMember[];
   certification: string | null;
   logoPath: string | null;
+  watchProviders: ContentProviderLink[];
 }
 
-export const useDetailData = (item: MediaItem) => {
+export const useDetailData = (item: MediaItem, preferredRegion = 'US') => {
   const movie = isMovie(item);
   const [state, setState] = useState<DetailState>({
     loading: true,
@@ -40,6 +43,7 @@ export const useDetailData = (item: MediaItem) => {
     crew: [],
     certification: null,
     logoPath: null,
+    watchProviders: [],
   });
 
   useEffect(() => {
@@ -47,7 +51,7 @@ export const useDetailData = (item: MediaItem) => {
     const run = async () => {
       try {
         if (movie) {
-          const [details, videos, similar, credits, certification, images] =
+          const [details, videos, similar, credits, certification, images, wp] =
             await Promise.all([
               TMDBService.getMovieDetails(item.id),
               TMDBService.getMovieVideos(item.id),
@@ -55,6 +59,7 @@ export const useDetailData = (item: MediaItem) => {
               TMDBService.getMovieCredits(item.id),
               TMDBService.getCertification(item.id, 'movie'),
               TMDBService.getMovieImages(item.id),
+              TMDBService.getTitleWatchProviders(item.id, 'movie').catch(() => null),
             ]);
           if (cancelled) return;
           setState({
@@ -72,9 +77,10 @@ export const useDetailData = (item: MediaItem) => {
             crew: credits.crew ?? [],
             certification,
             logoPath: TMDBService.pickLogoPath(images.logos),
+            watchProviders: buildTitleProviderLinks(wp, preferredRegion),
           });
         } else {
-          const [details, videos, similar, credits, certification, images] =
+          const [details, videos, similar, credits, certification, images, wp] =
             await Promise.all([
               TMDBService.getTVShowDetails(item.id),
               TMDBService.getTVShowVideos(item.id),
@@ -82,6 +88,7 @@ export const useDetailData = (item: MediaItem) => {
               TMDBService.getTVShowCredits(item.id),
               TMDBService.getCertification(item.id, 'tv'),
               TMDBService.getTVImages(item.id),
+              TMDBService.getTitleWatchProviders(item.id, 'tv').catch(() => null),
             ]);
           if (cancelled) return;
           const seasons = (details.seasons ?? []).filter(
@@ -99,6 +106,7 @@ export const useDetailData = (item: MediaItem) => {
             crew: credits.crew ?? [],
             certification,
             logoPath: TMDBService.pickLogoPath(images.logos),
+            watchProviders: buildTitleProviderLinks(wp, preferredRegion),
           });
         }
       } catch (err) {
@@ -114,7 +122,7 @@ export const useDetailData = (item: MediaItem) => {
     return () => {
       cancelled = true;
     };
-  }, [item.id, movie]);
+  }, [item.id, movie, preferredRegion]);
 
   return state;
 };

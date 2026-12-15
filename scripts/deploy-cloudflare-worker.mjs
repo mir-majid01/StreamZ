@@ -131,6 +131,9 @@ const secrets = {
   FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL?.trim(),
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY?.trim(),
   WORKER_ADMIN_SECRET: process.env.WORKER_ADMIN_SECRET?.trim(),
+  YOUTUBE_API_KEY: process.env.YOUTUBE_API_KEY?.trim(),
+  SPOTIFY_CLIENT_ID: process.env.SPOTIFY_CLIENT_ID?.trim(),
+  SPOTIFY_CLIENT_SECRET: process.env.SPOTIFY_CLIENT_SECRET?.trim(),
 };
 
 for (const [name, text] of Object.entries(secrets)) {

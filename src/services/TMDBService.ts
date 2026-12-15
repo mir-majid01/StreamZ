@@ -13,9 +13,11 @@ import {
   SeasonDetails,
   TmdbImage,
   TMDBResponse,
+  TitleWatchProvidersResponse,
   TVShow,
   TVShowDetails,
   VideoResponse,
+  WatchProvidersResponse,
 } from '@/src/types';
 
 type QueryParams = Record<string, string | number | boolean | undefined>;
@@ -347,15 +349,56 @@ class TMDBServiceImpl {
     page = 1,
     region = 'US',
   ) {
+    return this.discoverByWatchProviderOptions(media, providerId, {
+      page,
+      region,
+      sortBy: 'popularity.desc',
+    });
+  }
+
+  discoverByWatchProviderOptions(
+    media: 'movie' | 'tv',
+    providerId: number,
+    options: {
+      page?: number;
+      region?: string;
+      sortBy?: string;
+      monetizationTypes?: string;
+      releaseDateGte?: string;
+      minVoteCount?: number;
+    } = {},
+  ) {
     const path = media === 'movie' ? '/discover/movie' : '/discover/tv';
-    return this.request<TMDBResponse<Movie | TVShow>>(path, {
+    const region = options.region ?? 'US';
+    const params: QueryParams = {
       with_watch_providers: providerId,
       watch_region: region,
       region,
-      with_watch_monetization_types: 'flatrate',
-      sort_by: 'popularity.desc',
-      page,
+      with_watch_monetization_types: options.monetizationTypes ?? 'flatrate|free|ads',
+      sort_by: options.sortBy ?? 'popularity.desc',
+      page: options.page ?? 1,
+    };
+    if (options.releaseDateGte) {
+      if (media === 'movie') {
+        params['primary_release_date.gte'] = options.releaseDateGte;
+      } else {
+        params['first_air_date.gte'] = options.releaseDateGte;
+      }
+    }
+    if (options.minVoteCount != null) {
+      params['vote_count.gte'] = options.minVoteCount;
+    }
+    return this.request<TMDBResponse<Movie | TVShow>>(path, params);
+  }
+
+  getWatchProviders(media: 'movie' | 'tv', watchRegion?: string) {
+    return this.request<WatchProvidersResponse>(`/watch/providers/${media}`, {
+      watch_region: watchRegion,
     });
+  }
+
+  getTitleWatchProviders(id: number, media: 'movie' | 'tv') {
+    return this.request<TitleWatchProvidersResponse>(`/${media}/${id}/watch/providers`);
   }
 
   // ── Search ───────────────────────────────────────────────────────────

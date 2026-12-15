@@ -7,6 +7,7 @@ import { Heading } from '@/components/ui/heading';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { ContentCard } from '@/src/components/ContentCard';
+import type { ProviderBadgeInfo } from '@/src/components/providers/ProviderBadge';
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { Focusable } from '@/src/components/Focusable';
 import { getTitle, type MediaItem } from '@/src/types';
@@ -25,6 +26,8 @@ interface ContentRowProps {
   getProgress?: (item: MediaItem) => number | undefined;
   /** Optional caption lookup (e.g. "S1 E3" for TV Continue Watching). */
   getCaption?: (item: MediaItem) => string | undefined;
+  /** Optional subtle provider badge lookup for verified platform rows. */
+  getProviderBadge?: (item: MediaItem) => ProviderBadgeInfo | undefined;
   /** When provided, renders a "View More" affordance in the header. */
   onViewMore?: () => void;
 
@@ -50,6 +53,7 @@ export const ContentRow = ({
   onItemLongPress,
   getProgress,
   getCaption,
+  getProviderBadge,
   onViewMore,
   selectionEnabled = false,
   onEnterSelection,
@@ -128,6 +132,7 @@ export const ContentRow = ({
             }
             progress={getProgress?.(item)}
             caption={getCaption?.(item)}
+            providerBadge={getProviderBadge?.(item)}
             selectable={selectionEnabled}
             onRequestDelete={
               onConfirmDelete ? (it) => setPendingDelete(it) : undefined

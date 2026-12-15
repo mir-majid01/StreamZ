@@ -18,6 +18,8 @@ import { AdultVaultScreen } from '@/src/screens/AdultVaultScreen';
 import { PlayerScreen } from '@/src/screens/PlayerScreen';
 import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
+import { ExplorePlatformsScreen } from '@/src/screens/ExplorePlatformsScreen';
+import { ProviderDetailScreen } from '@/src/screens/ProviderDetailScreen';
 import { AudioSettingsScreen } from '@/src/screens/AudioSettingsScreen';
 import { SubtitleSettingsScreen } from '@/src/screens/SubtitleSettingsScreen';
 import { ServerSettingsScreen } from '@/src/screens/ServerSettingsScreen';
@@ -175,6 +177,8 @@ export const AppNavigator = () => {
           options={{ animation: 'slide_from_bottom' }}
         />
         <Stack.Screen name="ViewMore" component={ViewMoreScreen} />
+        <Stack.Screen name="ExplorePlatforms" component={ExplorePlatformsScreen} />
+        <Stack.Screen name="ProviderDetail" component={ProviderDetailScreen} />
         <Stack.Screen name="AudioSettings" component={AudioSettingsScreen} />
         <Stack.Screen
           name="SubtitleSettings"

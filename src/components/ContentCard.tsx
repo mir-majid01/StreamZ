@@ -8,6 +8,7 @@ import { Center } from '@/components/ui/center';
 import { VStack } from '@/components/ui/vstack';
 import { Icon } from '@/components/ui/icon';
 import { Focusable } from '@/src/components/Focusable';
+import { CardProviderBadge, type ProviderBadgeInfo } from '@/src/components/providers/ProviderBadge';
 import { TMDBService } from '@/src/services/TMDBService';
 import { reportImageFailure } from '@/src/utils/imageHealth';
 import { getTitle, type MediaItem } from '@/src/types';
@@ -25,6 +26,10 @@ interface ContentCardProps {
   progress?: number;
   /** Optional secondary line under the title (e.g. "S1 E3"). */
   caption?: string;
+  /** Optional subtle provider logo pill pinned top-left when verified. */
+  providerBadge?: ProviderBadgeInfo;
+  /** Optional muted metadata line beneath the title (year · type · rating). */
+  subtitleMeta?: string;
   /**
    * When true, an "X" overlay is rendered in the top-right corner. Tapping it
    * calls `onRequestDelete` (typically the parent row's delete-with-confirm
@@ -43,6 +48,8 @@ export const ContentCard = ({
   showTitle = true,
   progress,
   caption,
+  providerBadge,
+  subtitleMeta,
   selectable = false,
   onRequestDelete,
 }: ContentCardProps) => {
@@ -123,6 +130,10 @@ export const ContentCard = ({
             </Box>
           )}
 
+          {providerBadge && !selectable ? (
+            <CardProviderBadge info={providerBadge} />
+          ) : null}
+
           {selectable && onRequestDelete ? (
             <Pressable
               onPress={() => onRequestDelete(item)}
@@ -136,13 +147,25 @@ export const ContentCard = ({
           ) : null}
         </Box>
         {showTitle ? (
-          <Text
-            size="xs"
-            className="text-foreground"
-            numberOfLines={2}
-          >
-            {getTitle(item)}
-          </Text>
+          <VStack space="xs">
+            <Text
+              size="xs"
+              className="text-foreground"
+              numberOfLines={2}
+            >
+              {getTitle(item)}
+            </Text>
+            {subtitleMeta ? (
+              <Text
+                size="xs"
+                className="text-muted-foreground"
+                style={{ fontSize: 10, lineHeight: 13 }}
+                numberOfLines={1}
+              >
+                {subtitleMeta}
+              </Text>
+            ) : null}
+          </VStack>
         ) : null}
       </VStack>
     </Focusable>

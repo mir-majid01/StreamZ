@@ -25,6 +25,7 @@ import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { BrowseChips } from '@/src/components/BrowseChips';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
@@ -264,6 +265,10 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         onSelectGenre={(title, query) =>
           navigation.navigate('ViewMore', { title, query })
         }
+        onOpenPlatforms={() => navigation.navigate('ExplorePlatforms')}
+        onSelectProvider={(provider) =>
+          navigation.navigate('ProviderDetail', { providerId: provider.id })
+        }
         sidebarRef={sidebarRef}
       />
     );
@@ -308,12 +313,12 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             </Box>
           ) : null}
 
-          <BrowseChips
+          <StreamingPlatformsRow
             deviceKind={deviceKind}
-            onSelect={(title, query) =>
-              navigation.navigate('ViewMore', { title, query })
+            onSelectProvider={(provider) =>
+              navigation.navigate('ProviderDetail', { providerId: provider.id })
             }
-            onRegionPress={() => navigation.navigate('RegionSettings')}
+            onViewAll={() => navigation.navigate('ExplorePlatforms')}
           />
 
           <GenreGrid
@@ -321,6 +326,14 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             onSelect={(title, query) =>
               navigation.navigate('ViewMore', { title, query })
             }
+          />
+
+          <BrowseChips
+            deviceKind={deviceKind}
+            onSelect={(title, query) =>
+              navigation.navigate('ViewMore', { title, query })
+            }
+            onRegionPress={() => navigation.navigate('RegionSettings')}
           />
 
           {continueItems.length > 0 && (
