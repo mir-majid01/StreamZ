@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Modal, StyleSheet } from 'react-native';
 import {
   AlertCircle,
@@ -44,7 +44,7 @@ interface SeasonEpisodePickerProps {
   downloadStatusFor?: (episode: Episode) => EpisodeDownloadState | undefined;
 }
 
-export const SeasonEpisodePicker = ({
+export const SeasonEpisodePicker = memo(({
   seasons,
   selectedSeason,
   onSelectSeason,
@@ -146,86 +146,114 @@ export const SeasonEpisodePicker = ({
         </Center>
       ) : (
         <VStack space="lg">
-          {episodes.map((ep) => {
-            const still = TMDBService.getImageUrl(ep.still_path, 'w300');
-            const dl = downloadStatusFor?.(ep);
-            // Unreleased episodes get a non-interactive row + "Coming {date}"
-            // caption and no download button — there's no stream to fetch.
-            const coming = getComingSoon({ releaseDate: ep.air_date });
-
-            const info = (
-              <HStack space="md" className="items-center">
-                <Box className="h-20 w-32 overflow-hidden rounded-md bg-card">
-                  {still ? (
-                    <Image
-                      source={{ uri: still }}
-                      alt={ep.name}
-                      resizeMode="cover"
-                      className="h-full w-full"
-                    />
-                  ) : (
-                    <Center className="h-full w-full">
-                      <Icon as={Play} className="text-muted-foreground" />
-                    </Center>
-                  )}
-                </Box>
-                <VStack className="flex-1">
-                  <Heading size="sm" className="text-foreground" numberOfLines={1}>
-                    {ep.episode_number}. {ep.name}
-                  </Heading>
-                  {coming.comingSoon ? (
-                    <Text size="xs" className="text-muted-foreground">
-                      {coming.label}
-                    </Text>
-                  ) : (
-                    !!ep.runtime && (
-                      <Text size="xs" className="text-muted-foreground">
-                        {ep.runtime} min
-                      </Text>
-                    )
-                  )}
-                  {!!ep.overview && (
-                    <Text
-                      size="xs"
-                      className="mt-1 text-muted-foreground"
-                      numberOfLines={2}
-                    >
-                      {ep.overview}
-                    </Text>
-                  )}
-                </VStack>
-              </HStack>
-            );
-
-            return (
-              <HStack key={ep.id} space="md" className="items-center">
-                {coming.comingSoon ? (
-                  <Box className="flex-1 rounded-lg opacity-70">{info}</Box>
-                ) : (
-                  <Focusable
-                    onPress={() => onPlayEpisode(ep)}
-                    className="flex-1 rounded-lg"
-                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-                  >
-                    {info}
-                  </Focusable>
-                )}
-                {onDownloadEpisode && !coming.comingSoon && (
-                  <EpisodeDownloadButton
-                    state={dl}
-                    onPress={() => onDownloadEpisode(ep)}
-                  />
-                )}
-              </HStack>
-            );
-          })}
+          {episodes.map((ep) => (
+            <EpisodeRow
+              key={ep.id}
+              ep={ep}
+              dl={downloadStatusFor?.(ep)}
+              onPlayEpisode={onPlayEpisode}
+              onDownloadEpisode={onDownloadEpisode}
+            />
+          ))}
         </VStack>
       )}
     </VStack>
   );
-};
+});
 
-const EpisodeDownloadButton = ({
+const EpisodeRow = memo(({
+  ep,
+  dl,
+  onPlayEpisode,
+  onDownloadEpisode,
+}: {
+  ep: Episode;
+  dl: EpisodeDownloadState | undefined;
+  onPlayEpisode: (episode: Episode) => void;
+  onDownloadEpisode?: (episode: Episode) => void;
+}) => {
+  const still = TMDBService.getImageUrl(ep.still_path, 'w300');
+  // Unreleased episodes get a non-interactive row + "Coming {date}"
+  // caption and no download button — there's no stream to fetch.
+  const coming = getComingSoon({ releaseDate: ep.air_date });
+
+  const handlePlay = useCallback(() => {
+    onPlayEpisode(ep);
+  }, [ep, onPlayEpisode]);
+
+  const handleDownload = useCallback(() => {
+    onDownloadEpisode?.(ep);
+  }, [ep, onDownloadEpisode]);
+
+  const info = (
+    <HStack space="md" className="items-center">
+      <Box className="h-20 w-32 overflow-hidden rounded-md bg-card">
+        {still ? (
+          <Image
+            source={{ uri: still }}
+            alt={ep.name}
+            resizeMode="cover"
+            fadeDuration={0}
+            className="h-full w-full"
+          />
+        ) : (
+          <Center className="h-full w-full">
+            <Icon as={Play} className="text-muted-foreground" />
+          </Center>
+        )}
+      </Box>
+      <VStack className="flex-1">
+        <Heading size="sm" className="text-foreground" numberOfLines={1}>
+          {ep.episode_number}. {ep.name}
+        </Heading>
+        {coming.comingSoon ? (
+          <Text size="xs" className="text-muted-foreground">
+            {coming.label}
+          </Text>
+        ) : (
+          !!ep.runtime && (
+            <Text size="xs" className="text-muted-foreground">
+              {ep.runtime} min
+            </Text>
+          )
+        )}
+        {!!ep.overview && (
+          <Text
+            size="xs"
+            className="mt-1 text-muted-foreground"
+            numberOfLines={2}
+          >
+            {ep.overview}
+          </Text>
+        )}
+      </VStack>
+    </HStack>
+  );
+
+  return (
+    <HStack space="md" className="items-center">
+      {coming.comingSoon ? (
+        <Box className="flex-1 rounded-lg opacity-70">{info}</Box>
+      ) : (
+        <Focusable
+          onPress={handlePlay}
+          className="flex-1 rounded-lg"
+          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+        >
+          {info}
+        </Focusable>
+      )}
+      {onDownloadEpisode && !coming.comingSoon && (
+        <EpisodeDownloadButton
+          state={dl}
+          onPress={handleDownload}
+        />
+      )}
+    </HStack>
+  );
+});
+
+const EpisodeDownloadButton = memo(({
   state,
   onPress,
 }: {
@@ -271,4 +299,4 @@ const EpisodeDownloadButton = ({
       </VStack>
     </Focusable>
   );
-};
+});

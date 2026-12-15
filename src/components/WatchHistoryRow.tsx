@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ContentRow } from '@/src/components/ContentRow';
 import type { MediaItem } from '@/src/types';
 import type { DeviceKind } from '@/src/utils/responsive';
@@ -16,7 +17,7 @@ interface WatchHistoryRowProps {
   onConfirmDelete: (item: MediaItem) => void;
 }
 
-export const WatchHistoryRow = ({
+export const WatchHistoryRow = memo(function WatchHistoryRow({
   items,
   deviceKind,
   layoutWidth,
@@ -28,7 +29,7 @@ export const WatchHistoryRow = ({
   onEnterSelection,
   onExitSelection,
   onConfirmDelete,
-}: WatchHistoryRowProps) => {
+}: WatchHistoryRowProps) {
   if (!items.length) return null;
   return (
     <ContentRow
@@ -47,4 +48,4 @@ export const WatchHistoryRow = ({
       confirmTitle="Remove from Watch History?"
     />
   );
-};
+});

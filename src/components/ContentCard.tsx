@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useCallback, useState } from 'react';
 import { Pressable } from 'react-native';
 import { X } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
@@ -40,7 +40,7 @@ interface ContentCardProps {
   onRequestDelete?: (item: MediaItem) => void;
 }
 
-export const ContentCard = ({
+export const ContentCard = memo(function ContentCard({
   item,
   width,
   onPress,
@@ -53,7 +53,7 @@ export const ContentCard = ({
   subtitleMeta,
   selectable = false,
   onRequestDelete,
-}: ContentCardProps) => {
+}: ContentCardProps) {
   const posterUrl = TMDBService.getImageUrl(item.poster_path, 'w300');
   const height = width * POSTER_ASPECT_RATIO;
   /**
@@ -71,18 +71,28 @@ export const ContentCard = ({
 
   const resolvedBadge = primaryBadgeForItem(item, providerBadge);
 
+  const handlePress = useCallback(() => {
+    if (selectable) {
+      // In selection mode, tapping the card body does nothing so the
+      // user can't accidentally play something while trying to prune the
+      // row.
+      return;
+    }
+    onPress(item);
+  }, [selectable, onPress, item]);
+
+  const handleLongPress = useCallback(() => {
+    onLongPress?.(item);
+  }, [onLongPress, item]);
+
+  const handleDeletePress = useCallback(() => {
+    onRequestDelete?.(item);
+  }, [onRequestDelete, item]);
+
   return (
     <Focusable
-      onPress={() => {
-        if (selectable) {
-          // In selection mode, tapping the card body does nothing so the
-          // user can't accidentally play something while trying to prune the
-          // row.
-          return;
-        }
-        onPress(item);
-      }}
-      onLongPress={onLongPress ? () => onLongPress(item) : undefined}
+      onPress={handlePress}
+      onLongPress={onLongPress ? handleLongPress : undefined}
       hasTVPreferredFocus={hasTVPreferredFocus}
       className="rounded-md"
       focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
@@ -107,6 +117,7 @@ export const ContentCard = ({
               source={{ uri: posterUrl }}
               alt={getTitle(item)}
               resizeMode="cover"
+              fadeDuration={0}
               className="h-full w-full"
               onError={() => {
                 setFailedUrl(posterUrl);
@@ -139,7 +150,7 @@ export const ContentCard = ({
 
           {selectable && onRequestDelete ? (
             <Pressable
-              onPress={() => onRequestDelete(item)}
+              onPress={handleDeletePress}
               hitSlop={12}
               style={{ position: 'absolute', top: 4, right: 4, zIndex: 20 }}
             >
@@ -173,4 +184,4 @@ export const ContentCard = ({
       </VStack>
     </Focusable>
   );
-};
+});

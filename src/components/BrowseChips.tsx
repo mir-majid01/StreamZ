@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { Globe } from 'lucide-react-native';
 import { ScrollView } from '@/components/ui/scroll-view';
 import { Box } from '@/components/ui/box';
@@ -18,14 +19,14 @@ interface BrowseChipsProps {
   onRegionPress: () => void;
 }
 
-export const BrowseChips = ({
+export const BrowseChips = memo(function BrowseChips({
   deviceKind,
   onSelect,
   onRegionPress,
-}: BrowseChipsProps) => {
+}: BrowseChipsProps) {
   const padding = getHorizontalPadding(deviceKind);
   const { region } = useCatalogRegion();
-  const chips = buildBrowseChips(region);
+  const chips = useMemo(() => buildBrowseChips(region), [region]);
 
   return (
     <Box className="mb-4">
@@ -66,4 +67,4 @@ export const BrowseChips = ({
       </ScrollView>
     </Box>
   );
-};
+});

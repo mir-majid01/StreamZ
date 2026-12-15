@@ -252,11 +252,54 @@ describe('StreamflixService resilience and negative caching', () => {
     const third = await StreamflixService.resolveSource(candidates[1]);
     expect(third).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(StreamflixService.isExtractorUnavailable('vidzee')).toBe(true);
+  });
+
+  it('skips negative-cached extractors in subsequent listSources and PlayerScreen checks', async () => {
+    const fetchMock = jest.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not found',
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await StreamflixService.resolveSource({
+      id: 'vidzee-hindi',
+      name: 'Hindi (Vidzee)',
+      kind: 'hls' as const,
+      uri: '',
+      headers: {},
+      subtitles: [],
+      extractor: 'vidzee' as const,
+      extractUrl: 'https://player.vidzee.wtf/api/server?id=550&sr=9',
+    });
+    expect(StreamflixService.isExtractorUnavailable('vidzee')).toBe(true);
+
+    const listed = await StreamflixService.listSources({
+      tmdbId: 550,
+      mediaType: 'movie',
+      title: 'Fight Club',
+    });
+    expect(listed.some((s) => s.extractor === 'vidzee')).toBe(false);
+
+    const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
+    expect(player).toContain('StreamflixService.isExtractorUnavailable(current.extractor)');
   });
 
   it('classifies stream URL probe responses without holding dead CDNs', async () => {
     const responses = [
-      { ok: true, status: 206, body: { cancel: async () => {} } },
+      {
+        ok: true,
+        status: 206,
+        headers: { get: () => 'application/vnd.apple.mpegurl' },
+        body: { cancel: async () => {} },
+      },
+      {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+        body: { cancel: async () => {} },
+      },
       { ok: false, status: 502, body: { cancel: async () => {} } },
       { ok: false, status: 403, body: { cancel: async () => {} } },
       { ok: false, status: 416, body: { cancel: async () => {} } },
@@ -274,6 +317,9 @@ describe('StreamflixService resilience and negative caching', () => {
       }),
     );
     await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/html-trap.mp4', {}),
+    ).resolves.toBe('dead');
+    await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
     ).resolves.toBe('dead');
     await expect(
@@ -282,6 +328,43 @@ describe('StreamflixService resilience and negative caching', () => {
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/tiny.m3u8', {}),
     ).resolves.toBe('uncertain');
+  });
+
+  it('does not block listSources on stalled Hexa/VidLink once Vidrock has a direct stream', async () => {
+    jest.useFakeTimers();
+    try {
+      const packed = Buffer.concat([
+        Buffer.alloc(12),
+        Buffer.from('https://cdn.vidrock.example/master.m3u8'),
+      ]).toString('base64');
+      const fetchMock = jest.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('vidrock.net/api/movie/550')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              Lyra: { url: packed, language: 'English', type: 'hls' },
+            }),
+          });
+        }
+        return new Promise(() => {});
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const pending = StreamflixService.listSources({
+        tmdbId: 550,
+        mediaType: 'movie',
+        title: 'Fight Club',
+      });
+      await jest.advanceTimersByTimeAsync(1500);
+      const sources = await pending;
+      expect(
+        sources.some((s) => s.extractor === 'vidrock' && s.uri.includes('cdn.vidrock.example')),
+      ).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('keeps automatic failover session-scoped without overwriting the saved server', () => {

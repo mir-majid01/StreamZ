@@ -31,21 +31,22 @@ const ENC_DEC_API = 'https://enc-dec.app/api';
 const STREAM_KEY = hexToBytes(
   '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f',
 );
-const REQUEST_TIMEOUT_MS = 6000;
-const VIDROCK_LIST_TIMEOUT_MS = 4500;
-const HEXA_TIMEOUT_MS = 4500;
-const VIDLINK_TIMEOUT_MS = 4500;
-const MEOWTV_TIMEOUT_MS = 4500;
-const VIDEASY_REQUEST_TIMEOUT_MS = 3500;
-const VIDZEE_KEY_TIMEOUT_MS = 2500;
-const VIDZEE_KEY_NEGATIVE_TTL_MS = 60000;
+const REQUEST_TIMEOUT_MS = 4500;
+const VIDROCK_LIST_TIMEOUT_MS = 3200;
+const PICK_ATLAS_TIMEOUT_MS = 2200;
+const HEXA_TIMEOUT_MS = 2500;
+const VIDLINK_TIMEOUT_MS = 3500;
+const MEOWTV_TIMEOUT_MS = 3000;
+const VIDEASY_REQUEST_TIMEOUT_MS = 2200;
+const VIDZEE_KEY_TIMEOUT_MS = 2200;
+const VIDZEE_KEY_NEGATIVE_TTL_MS = 120000;
 const VIDEASY_NEGATIVE_TTL_MS = 120000;
 const HEXA_TOKEN_TTL_MS = 8 * 60 * 1000;
 const HEXA_TOKEN_MAX_USES = 18;
-const HEXA_NEGATIVE_TTL_MS = 60000;
+const HEXA_NEGATIVE_TTL_MS = 180000;
 const MEOWTV_TICKET_TTL_MS = 8 * 60 * 1000;
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 2800;
+const PROBE_TIMEOUT_MS = 2000;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 const DESKTOP_USER_AGENT =
@@ -230,7 +231,13 @@ const probeStreamUrl = async (
     // Headers received — stop reading the body right away.
     void res.body?.cancel?.().catch(() => {});
     controller.abort();
-    if (res.ok) return 'ok';
+    if (res.ok) {
+      const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+        return 'dead';
+      }
+      return 'ok';
+    }
     if (res.status === 403 || res.status === 405 || res.status === 416) {
       return 'uncertain';
     }
@@ -253,7 +260,7 @@ const pickAtlasMp4 = async (
     const res = await streamflixFetch(
       listUrl,
       { headers: { Referer: `${MAIN_URL}/`, Origin: MAIN_URL } },
-      VIDROCK_LIST_TIMEOUT_MS,
+      PICK_ATLAS_TIMEOUT_MS,
       signal,
     );
     if (!res.ok) {
@@ -1051,10 +1058,23 @@ const listVidlinkApi = async (
   return out;
 };
 
+const isExtractorUnavailable = (
+  extractor: StreamflixSource['extractor'],
+): boolean => {
+  const now = Date.now();
+  if (extractor === 'videasy') return now < videasyFailedUntil;
+  if (extractor === 'vidzee') return now < vidzeeKeyFailedUntil;
+  if (extractor === 'hexa') return now < hexaTokenFailedUntil;
+  if (extractor === 'meowtv') return now < meowTicketFailedUntil;
+  return false;
+};
+
 const MEOWTV_SERVERS = [
   { id: 'english', name: 'English', language: 'English' },
   { id: 'hindi', name: 'Hindi', language: 'Hindi' },
   { id: 'acme', name: 'Acme' },
+  { id: 'dcloud', name: 'Dcloud' },
+  { id: 'tik', name: 'TCloud' },
 ] as const;
 
 const getMeowTicket = async (signal?: AbortSignal): Promise<string | null> => {
@@ -1212,6 +1232,37 @@ const safeList = async (
   }
 };
 
+const SECONDARY_LIST_GRACE_MS = 1200;
+
+const settleWithin = <T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> =>
+  new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+
 const listSources = async (
   req: StreamflixResolveRequest,
   signal?: AbortSignal,
@@ -1227,24 +1278,38 @@ const listSources = async (
     req.tmdbId,
     req.mediaType === 'tv' ? `${req.season}x${req.episode}` : 'movie',
   );
-  // Keep synchronous candidate sources intact even if one remote lister stalls;
-  // only honor an explicit caller abort before returning.
-  const settled = await Promise.allSettled([
-    safeList('vidrock', () => listVidrock(req, signal), signal),
-    safeList('hexa', () => listHexa(req, signal), signal),
-    safeList('vidlink', () => listVidlinkApi(req, signal), signal),
-  ]);
-  const [vidrock, hexa, vidlink] = settled.map((r) =>
-    r.status === 'fulfilled' ? r.value : [],
-  );
+  // Start primary direct lister alongside Hexa and VidLink. As soon as Vidrock
+  // returns playable sources, cap how long slow/failing secondary listers can
+  // hold playback preparation before the app starts resolving a stream.
+  const vidrockPromise = safeList('vidrock', () => listVidrock(req, signal), signal);
+  const hexaPromise = safeList('hexa', () => listHexa(req, signal), signal);
+  const vidlinkPromise = safeList('vidlink', () => listVidlinkApi(req, signal), signal);
+
+  const vidrock = await vidrockPromise;
   if (signal?.aborted) {
     const err = new Error('Aborted');
     err.name = 'AbortError';
     throw err;
   }
-  const meowtv = listMeowTv(req);
-  const videasy = listVideasy(req);
-  const vidzee = listVidzee(req);
+
+  const secondaryWait =
+    vidrock.length > 0
+      ? settleWithin(
+          Promise.all([hexaPromise, vidlinkPromise]),
+          SECONDARY_LIST_GRACE_MS,
+          [[], []] as [StreamflixSource[], StreamflixSource[]],
+        )
+      : Promise.all([hexaPromise, vidlinkPromise]);
+
+  const [hexa, vidlink] = await secondaryWait;
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const meowtv = isExtractorUnavailable('meowtv') ? [] : listMeowTv(req);
+  const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
+  const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
   const sources = [...vidrock, ...hexa, ...vidlink, ...meowtv, ...videasy, ...vidzee];
   log(
     'list: ok',
@@ -1461,5 +1526,6 @@ export const StreamflixService = {
   probeStreamUrl,
   probeLanguageDubs,
   flattenAlternates,
+  isExtractorUnavailable,
   resetTransientCaches,
 };

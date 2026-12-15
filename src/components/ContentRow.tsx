@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useCallback, useState } from 'react';
 import { FlatList } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
@@ -44,7 +44,9 @@ interface ContentRowProps {
   confirmTitle?: string;
 }
 
-export const ContentRow = ({
+const ROW_ITEM_GAP = 12;
+
+export const ContentRow = memo(function ContentRow({
   title,
   data,
   deviceKind,
@@ -60,13 +62,73 @@ export const ContentRow = ({
   onExitSelection,
   onConfirmDelete,
   confirmTitle = 'Remove from list?',
-}: ContentRowProps) => {
+}: ContentRowProps) {
   const [pendingDelete, setPendingDelete] = useState<MediaItem | null>(null);
-  if (!data.length) return null;
-
   const cardWidth = getCardWidth(deviceKind, screenWidth);
   const padding = getHorizontalPadding(deviceKind);
   const isTv = deviceKind === 'tv';
+
+  const handleRequestDelete = useCallback((it: MediaItem) => {
+    setPendingDelete(it);
+  }, []);
+
+  const handleLongPress = useCallback(
+    (it: MediaItem) => {
+      if (onEnterSelection) {
+        if (!selectionEnabled) onEnterSelection();
+        return;
+      }
+      onItemLongPress?.(it);
+    },
+    [onEnterSelection, selectionEnabled, onItemLongPress],
+  );
+
+  const keyExtractor = useCallback(
+    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    [],
+  );
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<MediaItem> | null | undefined, index: number) => ({
+      length: cardWidth + ROW_ITEM_GAP,
+      offset: (cardWidth + ROW_ITEM_GAP) * index,
+      index,
+    }),
+    [cardWidth],
+  );
+
+  const renderItem = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard
+        item={item}
+        width={cardWidth}
+        onPress={onItemPress}
+        onLongPress={
+          onEnterSelection || onItemLongPress ? handleLongPress : undefined
+        }
+        progress={getProgress?.(item)}
+        caption={getCaption?.(item)}
+        providerBadge={getProviderBadge?.(item)}
+        selectable={selectionEnabled}
+        onRequestDelete={onConfirmDelete ? handleRequestDelete : undefined}
+      />
+    ),
+    [
+      cardWidth,
+      onItemPress,
+      onEnterSelection,
+      onItemLongPress,
+      handleLongPress,
+      getProgress,
+      getCaption,
+      getProviderBadge,
+      selectionEnabled,
+      onConfirmDelete,
+      handleRequestDelete,
+    ],
+  );
+
+  if (!data.length) return null;
 
   return (
     <Box className={isTv ? 'mb-10' : 'mb-6'}>
@@ -115,30 +177,16 @@ export const ContentRow = ({
       <FlatList
         horizontal
         data={data}
-        keyExtractor={(item) => `${item.media_type ?? ''}-${item.id}`}
+        keyExtractor={keyExtractor}
+        getItemLayout={getItemLayout}
+        initialNumToRender={4}
+        maxToRenderPerBatch={4}
+        windowSize={3}
+        updateCellsBatchingPeriod={40}
+        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ paddingHorizontal: padding, gap: 12 }}
-        renderItem={({ item }) => (
-          <ContentCard
-            item={item}
-            width={cardWidth}
-            onPress={onItemPress}
-            onLongPress={
-              onEnterSelection
-                ? () => {
-                    if (!selectionEnabled) onEnterSelection();
-                  }
-                : onItemLongPress
-            }
-            progress={getProgress?.(item)}
-            caption={getCaption?.(item)}
-            providerBadge={getProviderBadge?.(item)}
-            selectable={selectionEnabled}
-            onRequestDelete={
-              onConfirmDelete ? (it) => setPendingDelete(it) : undefined
-            }
-          />
-        )}
+        contentContainerStyle={{ paddingHorizontal: padding, gap: ROW_ITEM_GAP }}
+        renderItem={renderItem}
       />
 
       <ConfirmDialog
@@ -159,4 +207,4 @@ export const ContentRow = ({
       />
     </Box>
   );
-};
+});

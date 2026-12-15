@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ImageBackground } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { CalendarClock, Play, Plus, Check } from 'lucide-react-native';
@@ -31,7 +32,7 @@ interface HeroBannerProps {
   comingSoonLabel?: string;
 }
 
-export const HeroBanner = ({
+export const HeroBanner = memo(function HeroBanner({
   item,
   deviceKind,
   height,
@@ -40,21 +41,21 @@ export const HeroBanner = ({
   onToggleList,
   onPress,
   comingSoonLabel,
-}: HeroBannerProps) => {
+}: HeroBannerProps) {
   const backdrop = TMDBService.getImageUrl(
     item.backdrop_path ?? item.poster_path,
     'w780',
   );
   const logoPath = useTitleLogo(item);
-  const logoUrl = TMDBService.getImageUrl(logoPath, 'w780');
+  const logoUrl = TMDBService.getImageUrl(logoPath, 'w500');
   const padding = deviceKind === 'phone' ? 16 : 32;
-  const logoHeight = deviceKind === 'phone' ? 140 : 200;
 
   return (
     <Box style={{ height }} className="w-full">
       <ImageBackground
         source={{ uri: backdrop }}
         resizeMode="cover"
+        fadeDuration={0}
         style={{ flex: 1, justifyContent: 'flex-end' }}
       >
         <LinearGradient
@@ -67,6 +68,7 @@ export const HeroBanner = ({
               source={{ uri: logoUrl }}
               alt={getTitle(item)}
               resizeMode="contain"
+              fadeDuration={0}
               className="h-30 w-80"
             />
           ) : (
@@ -129,4 +131,4 @@ export const HeroBanner = ({
       </ImageBackground>
     </Box>
   );
-};
+});

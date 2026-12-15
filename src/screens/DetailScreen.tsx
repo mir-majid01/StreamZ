@@ -285,23 +285,26 @@ export const DetailScreen = ({
 
   const firstEpisode = episodes[0];
 
-  const play = (opts?: {
-    season?: number;
-    episode?: number;
-    label?: string;
-  }) => {
-    navigation.navigate('Player', {
-      item,
-      title: opts?.label ?? getTitle(item),
-      season: opts?.season,
-      episode: opts?.episode,
-      subtitle:
-        opts?.season != null && opts?.episode != null
-          ? `S${opts.season} E${opts.episode}`
-          : undefined,
-      privateVault,
-    });
-  };
+  const play = useCallback(
+    (opts?: {
+      season?: number;
+      episode?: number;
+      label?: string;
+    }) => {
+      navigation.navigate('Player', {
+        item,
+        title: opts?.label ?? getTitle(item),
+        season: opts?.season,
+        episode: opts?.episode,
+        subtitle:
+          opts?.season != null && opts?.episode != null
+            ? `S${opts.season} E${opts.episode}`
+            : undefined,
+        privateVault,
+      });
+    },
+    [item, navigation, privateVault],
+  );
 
   const onShare = async () => {
     try {
@@ -955,6 +958,20 @@ export const DetailScreen = ({
     [getJobFor, item, resolvingEpisodeKey],
   );
 
+  const openSimilar = useCallback(
+    (picked: MediaItem) => navigation.push('Detail', { item: picked, privateVault }),
+    [navigation, privateVault],
+  );
+  const playEpisode = useCallback(
+    (ep: Episode) =>
+      play({
+        season: ep.season_number,
+        episode: ep.episode_number,
+        label: `${getTitle(item)} — ${ep.name}`,
+      }),
+    [item, play],
+  );
+
   const heroHeight = deviceKind === 'phone' ? height * 0.30 : height * 0.30;
   const backdrop = TMDBService.getImageUrl(
     item.backdrop_path ?? item.poster_path,
@@ -1017,28 +1034,38 @@ export const DetailScreen = ({
   const similarCardWidth =
     (width - gridPadding * 2 - gridGap * (columns - 1)) / columns;
 
-  const handlePaginationScroll = useCallback(
-    (offsetY: number, layoutHeight: number, contentHeight: number) => {
-      if (tab !== 'similar') return;
-      const distanceToEnd = contentHeight - (offsetY + layoutHeight);
-      if (distanceToEnd < 400) loadMoreSimilar();
-    },
-    [tab, loadMoreSimilar],
-  );
-
   // Sticky back button + scroll-revealed title header: `scrollY` mirrors the
   // ScrollView's offset, `titleY` is the (one-time, via onLayout) content
   // offset of the logo/title block below the hero — once `scrollY` passes
   // it, the sticky header's title fades in and gains a solid backdrop.
+  // Pagination runs strictly when crossing the threshold on the Similar tab,
+  // avoiding per-frame runOnJS crossings across the UI/JS bridge.
   const scrollY = useSharedValue(0);
   const titleY = useSharedValue(Number.MAX_SAFE_INTEGER);
+  const isSimilarTabSV = useSharedValue(tab === 'similar');
+  const lastPaginationHeightSV = useSharedValue(0);
+  useEffect(() => {
+    isSimilarTabSV.value = tab === 'similar';
+  }, [tab, isSimilarTabSV]);
+  useEffect(() => {
+    if (!similarLoadingMore) {
+      lastPaginationHeightSV.value = 0;
+    }
+  }, [similarItems.length, similarLoadingMore, lastPaginationHeightSV]);
+
   const onScroll = useAnimatedScrollHandler((event) => {
     scrollY.value = event.contentOffset.y;
-    runOnJS(handlePaginationScroll)(
-      event.contentOffset.y,
-      event.layoutMeasurement.height,
-      event.contentSize.height,
-    );
+    if (!isSimilarTabSV.value) return;
+    const distanceToEnd =
+      event.contentSize.height -
+      (event.contentOffset.y + event.layoutMeasurement.height);
+    if (
+      distanceToEnd < 400 &&
+      event.contentSize.height !== lastPaginationHeightSV.value
+    ) {
+      lastPaginationHeightSV.value = event.contentSize.height;
+      runOnJS(loadMoreSimilar)();
+    }
   });
   const onTitleLayout = useCallback(
     (e: LayoutChangeEvent) => {
@@ -1429,13 +1456,7 @@ export const DetailScreen = ({
               onSelectSeason={setSelectedSeason}
               episodes={episodes}
               loadingEpisodes={loadingEpisodes}
-              onPlayEpisode={(ep: Episode) =>
-                play({
-                  season: ep.season_number,
-                  episode: ep.episode_number,
-                  label: `${getTitle(item)} — ${ep.name}`,
-                })
-              }
+              onPlayEpisode={playEpisode}
               onDownloadEpisode={onDownloadEpisode}
               downloadStatusFor={episodeDownloadStatus}
             />
@@ -1453,9 +1474,7 @@ export const DetailScreen = ({
                     key={`${i.media_type ?? ''}-${i.id}`}
                     item={i}
                     width={similarCardWidth}
-                    onPress={(picked) =>
-                      navigation.push('Detail', { item: picked, privateVault })
-                    }
+                    onPress={openSimilar}
                   />
                 ))}
               </Box>

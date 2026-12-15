@@ -348,6 +348,10 @@ export const ExplorePlatformsScreen = ({
         key={`providers-cols-${columns}`}
         numColumns={columns}
         keyExtractor={(item) => item.id}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        windowSize={5}
+        removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         onScrollBeginDrag={Keyboard.dismiss}
         showsVerticalScrollIndicator={false}

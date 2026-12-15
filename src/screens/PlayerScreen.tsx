@@ -121,10 +121,10 @@ const DEV_NAV_RAIL_WIDTH = 256;
  * can leave the native player in `loading` forever without ever firing an
  * error, and nothing else would fail over.
  */
-const PLAYBACK_STARTUP_BUDGET_MS = 9_000;
+const PLAYBACK_STARTUP_BUDGET_MS = 7_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
-const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 18;
+const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 12;
 
 /** How many WebView servers to race concurrently during Smart Play failover. */
 const WEBVIEW_RACE_CONCURRENCY = 3;
@@ -163,7 +163,12 @@ export const PlayerScreen = ({
   // sleep during playback (or while paused/buffering). Released on unmount.
   useKeepAwake('flick-player');
 
-  const { servers, activeServer: configuredServer, setActive } = useServers();
+  const {
+    servers,
+    activeServer: configuredServer,
+    loaded: serversLoaded,
+    setActive,
+  } = useServers();
   // Session-only active server override used by automatic Smart Play failover
   // so cycling fallback servers never overwrites the user's saved primary server.
   const [sessionServerId, setSessionServerId] = useState<string | null>(null);
@@ -174,6 +179,10 @@ export const PlayerScreen = ({
         : undefined) ?? configuredServer,
     [servers, sessionServerId, configuredServer],
   );
+  const activeServerRef = useRef(activeServer);
+  activeServerRef.current = activeServer;
+  const itemRef = useRef(item);
+  itemRef.current = item;
   const {
     jobs,
     getJob,
@@ -716,10 +725,16 @@ export const PlayerScreen = ({
     if (!gateAuthorized) return;
     if (playingDownloaded) return;
     if (resolvedRef.current || source || noSource || waitingForHost) return;
+    if (!activeServer.id) {
+      if (serversLoaded) setNoSource(true);
+      return;
+    }
     if (!usingRestResolver) return;
     let cancelled = false;
     const effectController = new AbortController();
     const providerTag = usingFlixquest ? '[FlixQuest]' : '[Streamflix]';
+    const currentServer = activeServerRef.current;
+    const currentItem = itemRef.current;
     const run = async () => {
       const listOnce = (budgetMs: number) =>
         withinBudget(
@@ -728,9 +743,9 @@ export const PlayerScreen = ({
               ? FlixQuestService.listSources(
                   {
                     providerId:
-                      activeServer.scraperProviderId ||
-                      activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
-                    tmdbId: item.id,
+                      currentServer.scraperProviderId ||
+                      currentServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                    tmdbId: currentItem.id,
                     mediaType: type,
                     season,
                     episode,
@@ -739,11 +754,11 @@ export const PlayerScreen = ({
                 )
               : StreamflixService.listSources(
                   {
-                    tmdbId: item.id,
+                    tmdbId: currentItem.id,
                     mediaType: type,
                     season,
                     episode,
-                    title: getTitle(item),
+                    title: getTitle(currentItem),
                     year,
                     imdbId: imdbIdForListingRef.current,
                   },
@@ -753,7 +768,7 @@ export const PlayerScreen = ({
           effectController.signal,
         );
       try {
-        const targetKey = `${activeServer.id}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+        const targetKey = `${currentServer.id}:${currentItem.id}:${type}:${season ?? ''}:${episode ?? ''}`;
         const cachedList =
           listedCacheRef.current?.key === targetKey
             ? listedCacheRef.current.sources
@@ -901,7 +916,11 @@ export const PlayerScreen = ({
           const current = order[cursor];
 
           if (current.uri) {
-            if (usingFlixquest || preferredStreamflixSourceId === current.id) {
+            if (
+              usingFlixquest ||
+              (preferredStreamflixSourceId === current.id &&
+                Boolean(explicitDubAttemptRef.current))
+            ) {
               const outcome = await tryCandidate(
                 current,
                 budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
@@ -937,7 +956,7 @@ export const PlayerScreen = ({
                 if (status === 'ok') return { status: 'ok', value: candidate };
                 if (status === 'dead') {
                   deadDirectIds.add(candidate.id);
-                } else if (!fallbackUncertainDirect) {
+                } else if (status === 'uncertain' && !fallbackUncertainDirect) {
                   fallbackUncertainDirect = candidate;
                 }
                 return { status: 'miss' };
@@ -965,17 +984,20 @@ export const PlayerScreen = ({
             continue;
           }
 
-          if (timedOutExtractors.has(current.extractor)) {
+          if (
+            timedOutExtractors.has(current.extractor) ||
+            StreamflixService.isExtractorUnavailable(current.extractor)
+          ) {
             markTriedStreamflixRef.current(current.id);
             cursor += 1;
             continue;
           }
 
           const isRequestedOrSameLangDub =
-            preferredStreamflixSourceId === current.id ||
-            (Boolean(explicitDubAttemptRef.current) &&
-              Boolean(pickedLang) &&
-              current.language?.trim().toLowerCase() === pickedLang);
+            Boolean(explicitDubAttemptRef.current) &&
+            (preferredStreamflixSourceId === current.id ||
+              (Boolean(pickedLang) &&
+                current.language?.trim().toLowerCase() === pickedLang));
 
           if (isRequestedOrSameLangDub) {
             const outcome = await tryCandidate(
@@ -1014,10 +1036,15 @@ export const PlayerScreen = ({
             end < order.length &&
             batch.length < CANDIDATE_CONCURRENCY &&
             !order[end].uri &&
-            !timedOutExtractors.has(order[end].extractor)
+            !timedOutExtractors.has(order[end].extractor) &&
+            !StreamflixService.isExtractorUnavailable(order[end].extractor)
           ) {
             batch.push(order[end]);
             end += 1;
+          }
+          if (batch.length === 0) {
+            cursor = Math.max(end, cursor + 1);
+            continue;
           }
 
           setTryingStreamflixSource({ id: batch[0].id, name: batch[0].name });
@@ -1082,7 +1109,12 @@ export const PlayerScreen = ({
             );
           }
           for (const [extractor, count] of batchCountByExtractor) {
-            if (count >= 2 && retryCountByExtractor.get(extractor) === count) {
+            if (
+              StreamflixService.isExtractorUnavailable(
+                extractor as StreamflixSource['extractor'],
+              ) ||
+              (count >= 2 && retryCountByExtractor.get(extractor) === count)
+            ) {
               timedOutExtractors.add(extractor);
             }
           }
@@ -1137,21 +1169,24 @@ export const PlayerScreen = ({
       effectController.abort();
     };
   }, [
+    gateAuthorized,
     playingDownloaded,
     source,
     noSource,
     waitingForHost,
+    serversLoaded,
     smartPlayEnabled,
     usingRestResolver,
     usingFlixquest,
-    activeServer,
-    item,
+    activeServer.id,
+    activeServer.scraperProviderId,
+    item.id,
     type,
     season,
     episode,
     year,
-    // Deliberately not `imdbId`: the id is read from `imdbIdForListingRef` when the call
-    // is made, so an answer that lands after the budget does not cancel the attempt.
+    // Deliberately not `imdbId` or mutable `activeServer`/`item` refs: an unrelated
+    // background server refresh or late IMDb enrichment must not cancel the active attempt.
     preferredStreamflixSourceId,
   ]);
 

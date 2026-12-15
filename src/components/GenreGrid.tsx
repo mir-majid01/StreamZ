@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ScrollView } from 'react-native';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { FlatList } from 'react-native';
 import {
   Baby,
   Clapperboard,
@@ -75,7 +75,10 @@ const ICON_BY_NAME: Record<string, LucideIcon> = {
 const iconFor = (name: string): LucideIcon =>
   ICON_BY_NAME[name.trim().toLowerCase()] ?? Clapperboard;
 
-export const GenreGrid = ({ deviceKind, onSelect }: GenreGridProps) => {
+const GENRE_COL_WIDTH = 176;
+const GENRE_COL_GAP = 8;
+
+export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: GenreGridProps) {
   const padding = getHorizontalPadding(deviceKind);
   const { region } = useCatalogRegion();
   const [kind, setKind] = useState<GenreKind>('movie');
@@ -104,6 +107,54 @@ export const GenreGrid = ({ deviceKind, onSelect }: GenreGridProps) => {
     }
     return cols;
   }, [genres]);
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<Genre[]> | null | undefined, index: number) => ({
+      length: GENRE_COL_WIDTH + GENRE_COL_GAP,
+      offset: (GENRE_COL_WIDTH + GENRE_COL_GAP) * index,
+      index,
+    }),
+    [],
+  );
+
+  const renderColumn = useCallback(
+    ({ item: col }: { item: Genre[] }) => (
+      <VStack space="sm" className="w-44">
+        {col.map((genre) => (
+          <Focusable
+            key={genre.id}
+            onPress={() =>
+              onSelect(genre.name, {
+                kind: kind === 'movie' ? 'genreMovie' : 'genreTv',
+                genreId: genre.id,
+                region,
+              })
+            }
+            className="rounded-xl border border-border bg-card px-3 py-3"
+            focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
+          >
+            <HStack space="sm" className="items-center">
+              <Box className="h-8 w-8 items-center justify-center rounded-lg bg-primary/15">
+                <Icon
+                  as={iconFor(genre.name)}
+                  size="sm"
+                  className="text-primary"
+                />
+              </Box>
+              <Text
+                size="sm"
+                className="flex-1 text-foreground"
+                numberOfLines={1}
+              >
+                {genre.name}
+              </Text>
+            </HStack>
+          </Focusable>
+        ))}
+      </VStack>
+    ),
+    [kind, region, onSelect],
+  );
 
   if (!movieGenres.length && !tvGenres.length) return null;
 
@@ -160,51 +211,22 @@ export const GenreGrid = ({ deviceKind, onSelect }: GenreGridProps) => {
         </HStack>
       </HStack>
 
-      <ScrollView
+      <FlatList
         horizontal
+        data={columns}
+        keyExtractor={(col, idx) => `${kind}-${col[0]?.id ?? idx}`}
+        getItemLayout={getItemLayout}
+        initialNumToRender={4}
+        maxToRenderPerBatch={4}
+        windowSize={3}
+        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{
           paddingHorizontal: padding,
-          gap: 8,
-          flexDirection: 'row',
+          gap: GENRE_COL_GAP,
         }}
-      >
-        {columns.map((col, colIndex) => (
-          <VStack key={`col-${colIndex}`} space="sm" className="w-44">
-            {col.map((genre) => (
-              <Focusable
-                key={genre.id}
-                onPress={() =>
-                  onSelect(genre.name, {
-                    kind: kind === 'movie' ? 'genreMovie' : 'genreTv',
-                    genreId: genre.id,
-                    region,
-                  })
-                }
-                className="rounded-xl border border-border bg-card px-3 py-3"
-                focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
-              >
-                <HStack space="sm" className="items-center">
-                  <Box className="h-8 w-8 items-center justify-center rounded-lg bg-primary/15">
-                    <Icon
-                      as={iconFor(genre.name)}
-                      size="sm"
-                      className="text-primary"
-                    />
-                  </Box>
-                  <Text
-                    size="sm"
-                    className="flex-1 text-foreground"
-                    numberOfLines={1}
-                  >
-                    {genre.name}
-                  </Text>
-                </HStack>
-              </Focusable>
-            ))}
-          </VStack>
-        ))}
-      </ScrollView>
+        renderItem={renderColumn}
+      />
     </Box>
   );
-};
+});

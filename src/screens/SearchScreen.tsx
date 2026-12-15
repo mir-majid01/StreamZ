@@ -108,7 +108,19 @@ export const SearchScreen = () => {
       .finally(() => {
         if (!cancelled) setTrendingLoading(false);
       });
-    return () => {
+    const keyExtractor = useCallback(
+    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    [],
+  );
+
+  const renderSearchCard = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
+
+  return () => {
       cancelled = true;
     };
   }, []);
@@ -134,7 +146,19 @@ export const SearchScreen = () => {
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    return () => {
+    const keyExtractor = useCallback(
+    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    [],
+  );
+
+  const renderSearchCard = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
+
+  return () => {
       cancelled = true;
     };
   }, [debouncedQuery]);
@@ -151,6 +175,18 @@ export const SearchScreen = () => {
   const padding = getHorizontalPadding(deviceKind);
   const gap = 12;
   const cardWidth = (width - padding * 2 - gap * (columns - 1)) / columns;
+
+  const keyExtractor = useCallback(
+    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    [],
+  );
+
+  const renderSearchCard = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
 
   return (
     <Box
@@ -200,7 +236,19 @@ export const SearchScreen = () => {
           ] as const
         ).map(([key, label]) => {
           const active = mediaFilter === key;
-          return (
+          const keyExtractor = useCallback(
+    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    [],
+  );
+
+  const renderSearchCard = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
+
+  return (
             <Focusable
               key={key}
               onPress={() => setMediaFilter(key)}
@@ -239,7 +287,12 @@ export const SearchScreen = () => {
           data={data}
           key={columns}
           numColumns={columns}
-          keyExtractor={(item) => `${item.media_type ?? ''}-${item.id}`}
+          keyExtractor={keyExtractor}
+          initialNumToRender={9}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          updateCellsBatchingPeriod={40}
+          removeClippedSubviews
           columnWrapperStyle={{ gap }}
           contentContainerStyle={{ gap, paddingBottom: insets.bottom + 16 }}
           showsVerticalScrollIndicator={false}
@@ -251,13 +304,7 @@ export const SearchScreen = () => {
               </Heading>
             ) : null
           }
-          renderItem={({ item }) => (
-            <ContentCard
-              item={item}
-              width={cardWidth}
-              onPress={openDetail}
-            />
-          )}
+          renderItem={renderSearchCard}
           ListEmptyComponent={
             hasQuery ? (
               <Center className="mt-20">

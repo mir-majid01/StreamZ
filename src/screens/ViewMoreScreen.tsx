@@ -78,7 +78,19 @@ export const ViewMoreScreen = ({
       .catch(() => {
         if (!cancelled) setRemoteMatches(null);
       });
-    return () => {
+    const openDetail = useCallback(
+    (item: MediaItem) => navigation.push('Detail', { item }),
+    [navigation],
+  );
+
+  const renderGridItem = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
+
+  return () => {
       cancelled = true;
     };
   }, [debouncedFilter]);
@@ -104,6 +116,18 @@ export const ViewMoreScreen = ({
   const padding = getHorizontalPadding(deviceKind);
   const gap = 12;
   const cardWidth = (width - padding * 2 - gap * (columns - 1)) / columns;
+
+  const openDetail = useCallback(
+    (item: MediaItem) => navigation.push('Detail', { item }),
+    [navigation],
+  );
+
+  const renderGridItem = useCallback(
+    ({ item }: { item: MediaItem }) => (
+      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
+    ),
+    [cardWidth, openDetail],
+  );
 
   return (
     <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
@@ -151,6 +175,11 @@ export const ViewMoreScreen = ({
           key={columns}
           numColumns={columns}
           keyExtractor={keyOf}
+          initialNumToRender={9}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          updateCellsBatchingPeriod={40}
+          removeClippedSubviews
           columnWrapperStyle={{ gap }}
           contentContainerStyle={{
             gap,
@@ -160,13 +189,7 @@ export const ViewMoreScreen = ({
           showsVerticalScrollIndicator={false}
           onEndReached={onEndReached}
           onEndReachedThreshold={0.5}
-          renderItem={({ item }) => (
-            <ContentCard
-              item={item}
-              width={cardWidth}
-              onPress={(i) => navigation.push('Detail', { item: i })}
-            />
-          )}
+          renderItem={renderGridItem}
           ListFooterComponent={
             loadingMore ? (
               <Center className="py-6">

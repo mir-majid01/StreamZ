@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { useWindowDimensions } from 'react-native';
-import { RefreshControl } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { RefreshControl, useWindowDimensions } from 'react-native';
 import Animated, {
   clamp,
   useAnimatedScrollHandler,
@@ -30,11 +29,13 @@ import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
-import { useHomeData } from '@/src/hooks/useHomeData';
+import { useHomeData, type HomeRow } from '@/src/hooks/useHomeData';
 import { useMyList } from '@/src/hooks/useMyList';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
 import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
+import type { StreamingProvider } from '@/src/config/streamingProviders';
+import type { CategoryQuery } from '@/src/services/categories';
 import { getReleaseDate, getTitle, type MediaItem } from '@/src/types';
 import { getComingSoon } from '@/src/utils/comingSoon';
 import { getLayoutSize } from '@/src/utils/responsive';
@@ -113,36 +114,306 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
     );
   });
 
-  const openDetail = (item: MediaItem) => navigation.navigate('Detail', { item });
+  const openDetail = useCallback(
+    (item: MediaItem) => navigation.navigate('Detail', { item }),
+    [navigation],
+  );
 
-  const play = (item: MediaItem, resumeFrom?: number) =>
-    navigation.navigate('Player', {
-      item,
-      title: getTitle(item),
-      resumeFrom,
-    });
+  const play = useCallback(
+    (item: MediaItem, resumeFrom?: number) =>
+      navigation.navigate('Player', {
+        item,
+        title: getTitle(item),
+        resumeFrom,
+      }),
+    [navigation],
+  );
 
-  const playContinue = (item: MediaItem) => {
-    const entry = continueWatching.find(
-      (e) =>
-        e.item.id === item.id &&
-        (e.item.media_type ?? 'movie') === (item.media_type ?? 'movie'),
-    );
-    // For TV, hand the Player the latest watched season/episode so it resumes
-    // that exact episode. For movies, `entry.season`/`entry.episode` are
-    // undefined and Player treats it as a movie source.
-    navigation.navigate('Player', {
-      item,
-      title: getTitle(item),
-      season: entry?.season,
-      episode: entry?.episode,
-      subtitle:
-        entry?.season != null && entry?.episode != null
-          ? `S${entry.season} E${entry.episode}`
-          : undefined,
-      resumeFrom: entry?.position,
-    });
-  };
+  const continueMap = useMemo(() => {
+    const map = new Map<string, (typeof continueWatching)[number]>();
+    for (const e of continueWatching) {
+      map.set(`${e.item.media_type ?? 'movie'}:${e.item.id}`, e);
+    }
+    return map;
+  }, [continueWatching]);
+
+  const playContinue = useCallback(
+    (item: MediaItem) => {
+      const entry = continueMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      navigation.navigate('Player', {
+        item,
+        title: getTitle(item),
+        season: entry?.season,
+        episode: entry?.episode,
+        subtitle:
+          entry?.season != null && entry?.episode != null
+            ? `S${entry.season} E${entry.episode}`
+            : undefined,
+        resumeFrom: entry?.position,
+      });
+    },
+    [continueMap, navigation],
+  );
+
+  const historyMap = useMemo(() => {
+    const map = new Map<string, (typeof watchHistory)[number]>();
+    for (const e of watchHistory) {
+      map.set(`${e.item.media_type ?? 'movie'}:${e.item.id}`, e);
+    }
+    return map;
+  }, [watchHistory]);
+
+  const playHistory = useCallback(
+    (item: MediaItem) => {
+      const entry = historyMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      navigation.navigate('Player', {
+        item,
+        title: getTitle(item),
+        season: entry?.season,
+        episode: entry?.episode,
+        subtitle:
+          entry?.season != null && entry?.episode != null
+            ? `S${entry.season} E${entry.episode}`
+            : undefined,
+        resumeFrom: entry && !entry.completed && entry.position > 0 ? entry.position : undefined,
+      });
+    },
+    [historyMap, navigation],
+  );
+
+  const continueItems = useMemo(
+    () => continueWatching.map((e) => e.item),
+    [continueWatching],
+  );
+  const continueProgress = useCallback(
+    (item: MediaItem) => {
+      const entry = continueMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      if (!entry || entry.duration <= 0) return undefined;
+      return entry.position / entry.duration;
+    },
+    [continueMap],
+  );
+  const continueCaption = useCallback(
+    (item: MediaItem) => {
+      if ((item.media_type ?? 'movie') !== 'tv') return undefined;
+      const entry = continueMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      if (!entry || entry.season == null || entry.episode == null) return undefined;
+      return `S${entry.season} E${entry.episode}`;
+    },
+    [continueMap],
+  );
+
+  const historyItems = useMemo(
+    () => watchHistory.map((e) => e.item),
+    [watchHistory],
+  );
+  const historyProgress = useCallback(
+    (item: MediaItem) => {
+      const entry = historyMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      if (!entry || entry.duration <= 0) return undefined;
+      return entry.completed ? 1 : entry.position / entry.duration;
+    },
+    [historyMap],
+  );
+  const historyCaption = useCallback(
+    (item: MediaItem) => {
+      const entry = historyMap.get(`${item.media_type ?? 'movie'}:${item.id}`);
+      if (!entry) return undefined;
+      if ((item.media_type ?? 'movie') === 'tv' && entry.season != null && entry.episode != null) {
+        return entry.completed ? `S${entry.season} E${entry.episode} · Watched` : `S${entry.season} E${entry.episode}`;
+      }
+      return entry.completed ? 'Watched' : undefined;
+    },
+    [historyMap],
+  );
+
+  const getHeroComingSoonLabel = useCallback((item: MediaItem): string | undefined => {
+    const c = getComingSoon({ releaseDate: getReleaseDate(item) });
+    return c.comingSoon ? c.label : undefined;
+  }, []);
+
+  const heroHeight = layout.height * 0.6;
+  const openPlatforms = useCallback(
+    () => navigation.navigate('ExplorePlatforms'),
+    [navigation],
+  );
+  const selectProvider = useCallback(
+    (provider: StreamingProvider) =>
+      navigation.navigate('ProviderDetail', { providerId: provider.id }),
+    [navigation],
+  );
+  const selectCategory = useCallback(
+    (title: string, query: CategoryQuery) =>
+      navigation.navigate('ViewMore', { title, query }),
+    [navigation],
+  );
+  const openRegionSettings = useCallback(
+    () => navigation.navigate('RegionSettings'),
+    [navigation],
+  );
+  const openMyList = useCallback(() => navigation.navigate('MyList'), [navigation]);
+  const openWatchHistory = useCallback(
+    () => navigation.navigate('WatchHistory'),
+    [navigation],
+  );
+  const enterCwSelection = useCallback(() => setCwSelecting(true), []);
+  const exitCwSelection = useCallback(() => setCwSelecting(false), []);
+  const enterMyListSelection = useCallback(() => setMyListSelecting(true), []);
+  const exitMyListSelection = useCallback(() => setMyListSelecting(false), []);
+  const enterHistorySelection = useCallback(() => setHistorySelecting(true), []);
+  const exitHistorySelection = useCallback(() => setHistorySelecting(false), []);
+  const handlePlayHero = useCallback((item: MediaItem) => play(item), [play]);
+
+  const listHeader = useMemo(
+    () => (
+      <Box>
+        <Box className="relative">
+          <HeroCarousel
+            items={hero}
+            deviceKind={deviceKind}
+            height={heroHeight}
+            width={layout.width}
+            isInList={isInList}
+            onPlay={handlePlayHero}
+            onToggleList={toggle}
+            onPress={openDetail}
+            getComingSoonLabel={getHeroComingSoonLabel}
+          />
+        </Box>
+
+        <Box className="mt-4">
+          {/* A partially-loaded feed says which half is missing and why, instead
+              of either hiding it or blanking out the rows that did arrive. */}
+          {notice ? (
+            <Box className="mx-4 mb-3 rounded-md border border-border bg-card px-3 py-2">
+              <Text size="xs" className="text-muted-foreground">
+                {notice}
+              </Text>
+            </Box>
+          ) : null}
+
+          <StreamingPlatformsRow
+            deviceKind={deviceKind}
+            onSelectProvider={selectProvider}
+            onViewAll={openPlatforms}
+          />
+
+          <GenreGrid deviceKind={deviceKind} onSelect={selectCategory} />
+
+          <BrowseChips
+            deviceKind={deviceKind}
+            onSelect={selectCategory}
+            onRegionPress={openRegionSettings}
+          />
+
+          {continueItems.length > 0 && (
+            <ContentRow
+              title="Continue Watching"
+              data={continueItems}
+              deviceKind={deviceKind}
+              screenWidth={layout.width}
+              onItemPress={playContinue}
+              getProgress={continueProgress}
+              getCaption={continueCaption}
+              selectionEnabled={cwSelecting}
+              onEnterSelection={enterCwSelection}
+              onExitSelection={exitCwSelection}
+              onConfirmDelete={removeContinue}
+              confirmTitle="Remove from Continue Watching?"
+            />
+          )}
+
+          {myList.length > 0 && (
+            <ContentRow
+              title="My List"
+              data={myList}
+              deviceKind={deviceKind}
+              screenWidth={layout.width}
+              onItemPress={openDetail}
+              onViewMore={openMyList}
+              selectionEnabled={myListSelecting}
+              onEnterSelection={enterMyListSelection}
+              onExitSelection={exitMyListSelection}
+              onConfirmDelete={toggle}
+              confirmTitle="Remove from My List?"
+            />
+          )}
+
+          <WatchHistoryRow
+            items={historyItems}
+            deviceKind={deviceKind}
+            layoutWidth={layout.width}
+            onItemPress={playHistory}
+            onViewMore={openWatchHistory}
+            getProgress={historyProgress}
+            getCaption={historyCaption}
+            selectionEnabled={historySelecting}
+            onEnterSelection={enterHistorySelection}
+            onExitSelection={exitHistorySelection}
+            onConfirmDelete={removeHistory}
+          />
+        </Box>
+      </Box>
+    ),
+    [
+      hero,
+      deviceKind,
+      heroHeight,
+      layout.width,
+      isInList,
+      handlePlayHero,
+      toggle,
+      openDetail,
+      getHeroComingSoonLabel,
+      notice,
+      selectProvider,
+      openPlatforms,
+      selectCategory,
+      openRegionSettings,
+      continueItems,
+      playContinue,
+      continueProgress,
+      continueCaption,
+      cwSelecting,
+      enterCwSelection,
+      exitCwSelection,
+      removeContinue,
+      myList,
+      openMyList,
+      myListSelecting,
+      enterMyListSelection,
+      exitMyListSelection,
+      historyItems,
+      playHistory,
+      openWatchHistory,
+      historyProgress,
+      historyCaption,
+      historySelecting,
+      enterHistorySelection,
+      exitHistorySelection,
+      removeHistory,
+    ],
+  );
+
+  const renderCatalogRow = useCallback(
+    ({ item: row }: { item: HomeRow }) => (
+      <CatalogRow
+        row={row}
+        deviceKind={deviceKind}
+        screenWidth={layout.width}
+        onItemPress={openDetail}
+        onViewMore={() =>
+          navigation.navigate('ViewMore', {
+            title: row.title,
+            query: row.query,
+          })
+        }
+      />
+    ),
+    [deviceKind, layout.width, openDetail, navigation],
+  );
+
+  const rowKeyExtractor = useCallback((row: HomeRow) => row.id, []);
 
   if (loading) {
     return (
@@ -169,69 +440,6 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
     );
   }
 
-  const heroHeight = layout.height * 0.6;
-  const continueItems = continueWatching.map((e) => e.item);
-  const findContinueEntry = (item: MediaItem) =>
-    continueWatching.find(
-      (e) =>
-        e.item.id === item.id &&
-        (e.item.media_type ?? 'movie') === (item.media_type ?? 'movie'),
-    );
-  const continueProgress = (item: MediaItem) => {
-    const entry = findContinueEntry(item);
-    if (!entry || entry.duration <= 0) return undefined;
-    return entry.position / entry.duration;
-  };
-  const continueCaption = (item: MediaItem) => {
-    if ((item.media_type ?? 'movie') !== 'tv') return undefined;
-    const entry = findContinueEntry(item);
-    if (!entry || entry.season == null || entry.episode == null) return undefined;
-    return `S${entry.season} E${entry.episode}`;
-  };
-
-  const historyItems = watchHistory.map((e) => e.item);
-  const findHistoryEntry = (item: MediaItem) =>
-    watchHistory.find(
-      (e) =>
-        e.item.id === item.id &&
-        (e.item.media_type ?? 'movie') === (item.media_type ?? 'movie'),
-    );
-  const playHistory = (item: MediaItem) => {
-    const entry = findHistoryEntry(item);
-    navigation.navigate('Player', {
-      item,
-      title: getTitle(item),
-      season: entry?.season,
-      episode: entry?.episode,
-      subtitle:
-        entry?.season != null && entry?.episode != null
-          ? `S${entry.season} E${entry.episode}`
-          : undefined,
-      resumeFrom: entry && !entry.completed && entry.position > 0 ? entry.position : undefined,
-    });
-  };
-  const historyProgress = (item: MediaItem) => {
-    const entry = findHistoryEntry(item);
-    if (!entry || entry.duration <= 0) return undefined;
-    return entry.completed ? 1 : entry.position / entry.duration;
-  };
-  const historyCaption = (item: MediaItem) => {
-    const entry = findHistoryEntry(item);
-    if (!entry) return undefined;
-    if ((item.media_type ?? 'movie') === 'tv' && entry.season != null && entry.episode != null) {
-      return entry.completed ? `S${entry.season} E${entry.episode} · Watched` : `S${entry.season} E${entry.episode}`;
-    }
-    return entry.completed ? 'Watched' : undefined;
-  };
-
-  // Trending / Popular endpoints only return `MediaItem` (no TMDB `status`)
-  // so we detect "coming soon" purely from the release/first-air date here.
-  // The Detail screen re-checks with `status` once details are fetched.
-  const getHeroComingSoonLabel = (item: MediaItem): string | undefined => {
-    const c = getComingSoon({ releaseDate: getReleaseDate(item) });
-    return c.comingSoon ? c.label : undefined;
-  };
-
   if (deviceKind === 'tv') {
     return (
       <HomeScreenTV
@@ -240,7 +448,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         continueItems={continueItems}
         myList={myList}
         isInList={isInList}
-        onPlay={(item) => play(item)}
+        onPlay={handlePlayHero}
         onToggleList={toggle}
         onPress={openDetail}
         getComingSoonLabel={getHeroComingSoonLabel}
@@ -253,7 +461,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         getHistoryProgress={historyProgress}
         getHistoryCaption={historyCaption}
         onRemoveHistory={removeHistory}
-        onOpenHistory={() => navigation.navigate('WatchHistory')}
+        onOpenHistory={openWatchHistory}
         historySelecting={historySelecting}
         setHistorySelecting={setHistorySelecting}
         cwSelecting={cwSelecting}
@@ -263,13 +471,9 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         onViewMore={(row) =>
           navigation.navigate('ViewMore', { title: row.title, query: row.query })
         }
-        onSelectGenre={(title, query) =>
-          navigation.navigate('ViewMore', { title, query })
-        }
-        onOpenPlatforms={() => navigation.navigate('ExplorePlatforms')}
-        onSelectProvider={(provider) =>
-          navigation.navigate('ProviderDetail', { providerId: provider.id })
-        }
+        onSelectGenre={selectCategory}
+        onOpenPlatforms={openPlatforms}
+        onSelectProvider={selectProvider}
         sidebarRef={sidebarRef}
       />
     );
@@ -277,7 +481,19 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
 
   return (
     <Box className="flex-1 bg-background">
-      <Animated.ScrollView
+      <Animated.FlatList
+        data={rows}
+        keyExtractor={rowKeyExtractor}
+        renderItem={renderCatalogRow}
+        ListHeaderComponent={listHeader}
+        ListFooterComponent={
+          <Box style={{ height: insets.bottom + FLOATING_TAB_BAR_CLEARANCE }} />
+        }
+        initialNumToRender={3}
+        maxToRenderPerBatch={2}
+        windowSize={5}
+        updateCellsBatchingPeriod={40}
+        removeClippedSubviews
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
         scrollEventThrottle={16}
@@ -288,120 +504,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             tintColor="#E50914"
           />
         }
-      >
-        <Box className="relative">
-          <HeroCarousel
-            items={hero}
-            deviceKind={deviceKind}
-            height={heroHeight}
-            width={layout.width}
-            isInList={isInList}
-            onPlay={(item) => play(item)}
-            onToggleList={toggle}
-            onPress={openDetail}
-            getComingSoonLabel={getHeroComingSoonLabel}
-          />
-        </Box>
-
-        <Box className="mt-4">
-          {/* A partially-loaded feed says which half is missing and why, instead
-              of either hiding it or blanking out the rows that did arrive. */}
-          {notice ? (
-            <Box className="mx-4 mb-3 rounded-md border border-border bg-card px-3 py-2">
-              <Text size="xs" className="text-muted-foreground">
-                {notice}
-              </Text>
-            </Box>
-          ) : null}
-
-          <StreamingPlatformsRow
-            deviceKind={deviceKind}
-            onSelectProvider={(provider) =>
-              navigation.navigate('ProviderDetail', { providerId: provider.id })
-            }
-            onViewAll={() => navigation.navigate('ExplorePlatforms')}
-          />
-
-          <GenreGrid
-            deviceKind={deviceKind}
-            onSelect={(title, query) =>
-              navigation.navigate('ViewMore', { title, query })
-            }
-          />
-
-          <BrowseChips
-            deviceKind={deviceKind}
-            onSelect={(title, query) =>
-              navigation.navigate('ViewMore', { title, query })
-            }
-            onRegionPress={() => navigation.navigate('RegionSettings')}
-          />
-
-          {continueItems.length > 0 && (
-            <ContentRow
-              title="Continue Watching"
-              data={continueItems}
-              deviceKind={deviceKind}
-              screenWidth={layout.width}
-              onItemPress={playContinue}
-              getProgress={continueProgress}
-              getCaption={continueCaption}
-              selectionEnabled={cwSelecting}
-              onEnterSelection={() => setCwSelecting(true)}
-              onExitSelection={() => setCwSelecting(false)}
-              onConfirmDelete={(item) => removeContinue(item)}
-              confirmTitle="Remove from Continue Watching?"
-            />
-          )}
-
-          {myList.length > 0 && (
-            <ContentRow
-              title="My List"
-              data={myList}
-              deviceKind={deviceKind}
-              screenWidth={layout.width}
-              onItemPress={openDetail}
-              onViewMore={() => navigation.navigate('MyList')}
-              selectionEnabled={myListSelecting}
-              onEnterSelection={() => setMyListSelecting(true)}
-              onExitSelection={() => setMyListSelecting(false)}
-              onConfirmDelete={(item) => toggle(item)}
-              confirmTitle="Remove from My List?"
-            />
-          )}
-
-          <WatchHistoryRow
-            items={historyItems}
-            deviceKind={deviceKind}
-            layoutWidth={layout.width}
-            onItemPress={playHistory}
-            onViewMore={() => navigation.navigate('WatchHistory')}
-            getProgress={historyProgress}
-            getCaption={historyCaption}
-            selectionEnabled={historySelecting}
-            onEnterSelection={() => setHistorySelecting(true)}
-            onExitSelection={() => setHistorySelecting(false)}
-            onConfirmDelete={(item) => removeHistory(item)}
-          />
-
-          {rows.map((row) => (
-            <CatalogRow
-              key={row.id}
-              row={row}
-              deviceKind={deviceKind}
-              screenWidth={layout.width}
-              onItemPress={openDetail}
-              onViewMore={() =>
-                navigation.navigate('ViewMore', {
-                  title: row.title,
-                  query: row.query,
-                })
-              }
-            />
-          ))}
-        </Box>
-        <Box style={{ height: insets.bottom + FLOATING_TAB_BAR_CLEARANCE }} />
-      </Animated.ScrollView>
+      />
 
       <Box className="absolute left-0 right-0 top-0" pointerEvents="box-none">
         <AppHeader

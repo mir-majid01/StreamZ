@@ -1,3 +1,4 @@
+import { memo, useCallback, useMemo } from 'react';
 import { ContentRow } from '@/src/components/ContentRow';
 import { TopTenRow } from '@/src/components/TopTenRow';
 import type { ProviderBadgeInfo } from '@/src/components/providers/ProviderBadge';
@@ -34,14 +35,18 @@ const providerBadgeForRow = (row: HomeRow): ProviderBadgeInfo | undefined => {
   };
 };
 
-export const CatalogRow = ({
+export const CatalogRow = memo(function CatalogRow({
   row,
   deviceKind,
   screenWidth,
   onItemPress,
   onViewMore,
-}: CatalogRowProps) => {
-  const rowBadge = providerBadgeForRow(row);
+}: CatalogRowProps) {
+  const rowBadge = useMemo(() => providerBadgeForRow(row), [row]);
+  const getProviderBadge = useCallback(
+    () => rowBadge,
+    [rowBadge],
+  );
   return row.variant === 'topTen' ? (
     <TopTenRow
       title={row.title}
@@ -58,8 +63,8 @@ export const CatalogRow = ({
       deviceKind={deviceKind}
       screenWidth={screenWidth}
       onItemPress={onItemPress}
-      getProviderBadge={rowBadge ? () => rowBadge : undefined}
+      getProviderBadge={rowBadge ? getProviderBadge : undefined}
       onViewMore={onViewMore}
     />
   );
-};
+});

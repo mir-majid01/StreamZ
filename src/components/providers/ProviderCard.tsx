@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Text, View } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import type { StreamingProvider } from '@/src/config/streamingProviders';
@@ -29,14 +30,14 @@ interface ProviderCardProps {
  * `ExplorePlatformsScreen`. Enforces uniform card height, authentic aspect
  * ratios, category badges, and Android TV D-pad focus rings.
  */
-export const ProviderCard = ({
+export const ProviderCard = memo(function ProviderCard({
   provider,
   tmdbLogoUrl,
   contentCount,
   width,
   hasTVPreferredFocus,
   onPress,
-}: ProviderCardProps) => {
+}: ProviderCardProps) {
   const countLabel = formatProviderCount(contentCount);
   const isMusic = provider.category === 'music';
 
@@ -153,4 +154,4 @@ export const ProviderCard = ({
       )}
     </Focusable>
   );
-};
+});

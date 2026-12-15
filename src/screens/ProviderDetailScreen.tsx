@@ -898,6 +898,10 @@ export const ProviderDetailScreen = ({
                       horizontal
                       data={section.items}
                       keyExtractor={itemKey}
+                      initialNumToRender={4}
+                      maxToRenderPerBatch={4}
+                      windowSize={3}
+                      removeClippedSubviews
                       showsHorizontalScrollIndicator={false}
                       contentContainerStyle={{
                         paddingHorizontal: padding,
@@ -942,6 +946,10 @@ export const ProviderDetailScreen = ({
               key={`provider-grid-${tab}-${columns}`}
               numColumns={columns}
               keyExtractor={itemKey}
+              initialNumToRender={9}
+              maxToRenderPerBatch={6}
+              windowSize={5}
+              removeClippedSubviews
               columnWrapperStyle={{ gap }}
               showsVerticalScrollIndicator={false}
               onEndReached={onEndReached}

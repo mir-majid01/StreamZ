@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { FlatList } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
@@ -27,14 +27,10 @@ interface TopTenRowProps {
 }
 
 const STROKE_OFFSETS = [
-  [-1, -1],
-  [0, -1],
-  [1, -1],
   [-1, 0],
   [1, 0],
-  [-1, 1],
+  [0, -1],
   [0, 1],
-  [1, 1],
 ] as const;
 
 interface StrokedDigitProps {
@@ -109,13 +105,13 @@ interface RankedPosterProps {
   onPress: (item: MediaItem) => void;
 }
 
-const RankedPoster = ({
+const RankedPoster = memo(function RankedPoster({
   item,
   rank,
   cardWidth,
   isTv,
   onPress,
-}: RankedPosterProps) => {
+}: RankedPosterProps) {
   const posterHeight = cardWidth * POSTER_ASPECT_RATIO;
   const isTen = rank === 10;
   const fontSize = posterHeight * (isTv ? 1.02 : 0.98);
@@ -147,7 +143,7 @@ const RankedPoster = ({
       </Box>
     </Box>
   );
-};
+});
 
 export const TopTenRow = memo(function TopTenRow({
   title,
@@ -157,12 +153,30 @@ export const TopTenRow = memo(function TopTenRow({
   onItemPress,
   onViewMore,
 }: TopTenRowProps) {
-  if (!data.length) return null;
-
   const cardWidth = getTopTenCardWidth(deviceKind, screenWidth);
   const padding = getHorizontalPadding(deviceKind);
   const isTv = deviceKind === 'tv';
-  const ranked = data.slice(0, 10);
+  const ranked = useMemo(() => data.slice(0, 10), [data]);
+
+  const keyExtractor = useCallback(
+    (item: MediaItem, index: number) => `${item.media_type ?? ''}-${item.id}-${index}`,
+    [],
+  );
+
+  const renderItem = useCallback(
+    ({ item, index }: { item: MediaItem; index: number }) => (
+      <RankedPoster
+        item={item}
+        rank={index + 1}
+        cardWidth={cardWidth}
+        isTv={isTv}
+        onPress={onItemPress}
+      />
+    ),
+    [cardWidth, isTv, onItemPress],
+  );
+
+  if (!data.length) return null;
 
   return (
     <Box className={isTv ? 'mb-10' : 'mb-6'}>
@@ -196,20 +210,15 @@ export const TopTenRow = memo(function TopTenRow({
       <FlatList
         horizontal
         data={ranked}
-        keyExtractor={(item, index) =>
-          `${item.media_type ?? ''}-${item.id}-${index}`
-        }
+        keyExtractor={keyExtractor}
+        initialNumToRender={4}
+        maxToRenderPerBatch={4}
+        windowSize={3}
+        updateCellsBatchingPeriod={40}
+        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ paddingHorizontal: padding, gap: 8 }}
-        renderItem={({ item, index }) => (
-          <RankedPoster
-            item={item}
-            rank={index + 1}
-            cardWidth={cardWidth}
-            isTv={isTv}
-            onPress={onItemPress}
-          />
-        )}
+        renderItem={renderItem}
       />
     </Box>
   );
