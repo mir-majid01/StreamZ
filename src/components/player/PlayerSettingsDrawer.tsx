@@ -32,6 +32,7 @@ import {
   type AudioTrackOption,
 } from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
+import type { StreamQualitySourceOption } from '@/src/utils/streamQuality';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
 /** Session-only — resets to `1` (Normal) every time a new video is opened,
@@ -128,6 +129,11 @@ interface PlayerSettingsDrawerProps {
   /** `null` means "Auto" (master ABR). */
   selectedVariantUri: string | null;
   onSelectQuality: (variant: Variant | null) => void;
+  /** Alternative resolution-labeled stream sources for single-bitrate streams. */
+  qualitySources?: StreamQualitySourceOption[];
+  onSelectQualitySource?: (sourceId: string) => void;
+  /** Current stream pixel height label measured after player load (e.g. `"720p"`). */
+  currentResolutionLabel?: string | null;
   aspect: VideoAspect;
   onSelectAspect: (next: VideoAspect) => void;
   playbackRate: PlaybackSpeed;
@@ -180,6 +186,9 @@ export const PlayerSettingsDrawer = ({
   variants,
   selectedVariantUri,
   onSelectQuality,
+  qualitySources = [],
+  onSelectQualitySource,
+  currentResolutionLabel,
   aspect,
   onSelectAspect,
   playbackRate,
@@ -211,10 +220,19 @@ export const PlayerSettingsDrawer = ({
 
   const activeServerName =
     servers.find((s) => s.id === activeServerId)?.name ?? 'Unknown';
+  const activeQualitySource = qualitySources.find((q) => q.active);
   const qualityValue =
-    selectedVariantUri == null
-      ? 'Auto'
-      : variants.find((v) => v.uri === selectedVariantUri)?.label ?? 'Auto';
+    selectedVariantUri != null
+      ? variants.find((v) => v.uri === selectedVariantUri)?.label ??
+        currentResolutionLabel ??
+        'Auto'
+      : activeQualitySource
+        ? activeQualitySource.label
+        : currentResolutionLabel
+          ? variants.length > 1
+            ? `Auto · ${currentResolutionLabel}`
+            : currentResolutionLabel
+          : 'Auto';
   const subtitleValue =
     selectedSubtitleId == null
       ? 'Off'
@@ -309,14 +327,12 @@ export const PlayerSettingsDrawer = ({
               ) : null}
 
               <SettingsSection title="Video">
-                {variants.length > 1 && (
-                  <SettingsMenuRow
-                    icon={Settings2}
-                    label="Quality"
-                    value={qualityValue}
-                    onPress={() => setActiveCategory('quality')}
-                  />
-                )}
+                <SettingsMenuRow
+                  icon={Settings2}
+                  label="Quality"
+                  value={qualityValue}
+                  onPress={() => setActiveCategory('quality')}
+                />
                 <SettingsMenuRow
                   icon={Ratio}
                   label="Aspect ratio"
@@ -489,29 +505,90 @@ export const PlayerSettingsDrawer = ({
           )}
 
           {activeCategory === 'quality' && (
-            <VStack space="xs">
-              <OptionRow
-                label="Auto"
-                hint="Adaptive"
-                active={selectedVariantUri == null}
-                hasTVPreferredFocus
-                onPress={() => {
-                  onSelectQuality(null);
-                  setActiveCategory(null);
-                }}
-              />
-              {variants.map((v) => (
-                <OptionRow
-                  key={v.uri}
-                  label={v.label}
-                  hint={formatBitrate(v.bandwidth)}
-                  active={selectedVariantUri === v.uri}
-                  onPress={() => {
-                    onSelectQuality(v);
-                    setActiveCategory(null);
-                  }}
-                />
-              ))}
+            <VStack space="md">
+              {variants.length > 1 ? (
+                <VStack space="xs">
+                  <OptionRow
+                    label="Auto"
+                    hint={currentResolutionLabel ? `Adaptive · ${currentResolutionLabel}` : 'Adaptive'}
+                    active={selectedVariantUri == null}
+                    hasTVPreferredFocus
+                    onPress={() => {
+                      onSelectQuality(null);
+                      setActiveCategory(null);
+                    }}
+                  />
+                  {variants.map((v) => (
+                    <OptionRow
+                      key={v.uri}
+                      label={v.label}
+                      hint={formatBitrate(v.bandwidth)}
+                      active={selectedVariantUri === v.uri}
+                      onPress={() => {
+                        onSelectQuality(v);
+                        setActiveCategory(null);
+                      }}
+                    />
+                  ))}
+                </VStack>
+              ) : null}
+
+              {onSelectQualitySource && qualitySources.length > 1 ? (
+                <VStack
+                  space="xs"
+                  className={variants.length > 1 ? 'border-t border-border/50 pt-3' : undefined}
+                >
+                  <Text
+                    size="2xs"
+                    bold
+                    className="px-2 uppercase tracking-wide text-muted-foreground"
+                  >
+                    {variants.length > 1 ? 'Other quality streams' : 'Available qualities'}
+                  </Text>
+                  {qualitySources.map((q, idx) => (
+                    <OptionRow
+                      key={q.sourceId}
+                      label={q.label}
+                      hint={q.hint}
+                      active={q.active}
+                      hasTVPreferredFocus={variants.length <= 1 && idx === 0}
+                      onPress={() => {
+                        setActiveCategory(null);
+                        onClose();
+                        onSelectQualitySource(q.sourceId);
+                      }}
+                    />
+                  ))}
+                </VStack>
+              ) : variants.length <= 1 ? (
+                <VStack space="sm">
+                  <OptionRow
+                    label={currentResolutionLabel ? `${currentResolutionLabel}` : 'Original quality'}
+                    hint={
+                      variants[0]?.bandwidth
+                        ? formatBitrate(variants[0].bandwidth)
+                        : 'Current stream'
+                    }
+                    active
+                    hasTVPreferredFocus
+                    onPress={() => setActiveCategory(null)}
+                  />
+                  <Text size="xs" className="px-2 text-muted-foreground">
+                    This stream provides a single resolution.
+                    {onSelectStreamflixSource && streamflixSources.length > 1
+                      ? ' You can try another source or server for more quality options.'
+                      : ''}
+                  </Text>
+                  {onSelectStreamflixSource && streamflixSources.length > 1 ? (
+                    <OptionRow
+                      label="Browse other sources"
+                      hint={`${streamflixSources.length} available`}
+                      active={false}
+                      onPress={() => setActiveCategory('source')}
+                    />
+                  ) : null}
+                </VStack>
+              ) : null}
             </VStack>
           )}
 

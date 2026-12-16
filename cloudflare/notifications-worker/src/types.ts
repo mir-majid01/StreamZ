@@ -9,6 +9,10 @@ export interface Env {
   YOUTUBE_API_KEY?: string;
   SPOTIFY_CLIENT_ID?: string;
   SPOTIFY_CLIENT_SECRET?: string;
+  BREVO_API_KEY?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+  EMAIL_FROM_NAME?: string;
   KEYS_STOCK_THRESHOLD?: string;
   KEYS_STOCK_COOLDOWN_HOURS?: string;
   ABUSE_ROTATION_THRESHOLD?: string;

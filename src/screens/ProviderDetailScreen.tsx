@@ -7,13 +7,15 @@ import {
   RefreshControl,
   ScrollView,
   Text,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, ExternalLink, Star } from 'lucide-react-native';
+import { ArrowLeft, ExternalLink, Search, Star, X } from 'lucide-react-native';
 import { Focusable } from '@/src/components/Focusable';
+import { useDebounce } from '@/src/hooks/useDebounce';
 import {
   getProviderById,
   getProviderDestinationKind,
@@ -40,6 +42,7 @@ import {
   formatProviderCount,
   isoDateDaysAgo,
   isSafeHttpsUrl,
+  matchesProviderInTitleWatch,
   tagItemsWithProvider,
 } from '@/src/services/providerDiscovery';
 import {
@@ -113,6 +116,13 @@ export const ProviderDetailScreen = ({
   const queryRegion = resolved?.queryRegion ?? provider?.defaultRegion ?? 'US';
 
   const [tab, setTab] = useState<ProviderTab>('overview');
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebounce(searchQuery, 350);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchScope, setSearchScope] = useState<'provider' | 'all'>('provider');
+  const [providerMatches, setProviderMatches] = useState<MediaItem[]>([]);
+  const [allMatches, setAllMatches] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -348,6 +358,78 @@ export const ProviderDetailScreen = ({
       cancelled = true;
     };
   }, [tab, provider?.supportsVideoCatalog, tmdbProviderId, fetchTabPage]);
+
+  useEffect(() => {
+    if (!provider?.supportsVideoCatalog) return;
+    const trimmed = debouncedSearch.trim();
+    if (!trimmed) {
+      setSearchLoading(false);
+      setSearchError(null);
+      setProviderMatches([]);
+      setAllMatches([]);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchLoading(true);
+    setSearchError(null);
+
+    const runSearch = async () => {
+      try {
+        const res = await TMDBService.searchMulti(trimmed, 1);
+        if (cancelled) return;
+        const raw = res.results ?? [];
+        const checks = await Promise.all(
+          raw.slice(0, 12).map(async (entry) => {
+            const media: 'movie' | 'tv' = entry.media_type === 'tv' ? 'tv' : 'movie';
+            try {
+              const watchRes = await TMDBService.getTitleWatchProviders(entry.id, media);
+              const confirmed = matchesProviderInTitleWatch(
+                watchRes,
+                provider,
+                queryRegion,
+                tmdbProviderId,
+              );
+              return { entry, confirmed };
+            } catch {
+              return { entry, confirmed: false };
+            }
+          }),
+        );
+        if (cancelled) return;
+        const confirmedRaw = checks.filter((c) => c.confirmed).map((c) => c.entry);
+        const unconfirmedRaw = [
+          ...checks.filter((c) => !c.confirmed).map((c) => c.entry),
+          ...raw.slice(12),
+        ];
+        const taggedConfirmed = tagItemsWithProvider(
+          confirmedRaw,
+          provider.id,
+          queryRegion,
+          tmdbProviderId,
+          { verified: true, availability: 'external' },
+        );
+        setProviderMatches(taggedConfirmed);
+        setAllMatches([...taggedConfirmed, ...unconfirmedRaw]);
+        setSearchScope(taggedConfirmed.length > 0 ? 'provider' : 'all');
+      } catch (err) {
+        if (!cancelled) {
+          setSearchError(
+            err instanceof Error ? err.message : 'Unable to search platform catalog.',
+          );
+          setProviderMatches([]);
+          setAllMatches([]);
+        }
+      } finally {
+        if (!cancelled) setSearchLoading(false);
+      }
+    };
+
+    void runSearch();
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedSearch, provider, queryRegion, tmdbProviderId]);
 
   const onEndReached = useCallback(() => {
     if (
@@ -603,6 +685,230 @@ export const ProviderDetailScreen = ({
         />
       ) : (
         <>
+          {/* Platform Catalog Search */}
+          <View
+            style={{
+              paddingHorizontal: padding,
+              paddingTop: SPACE.sm,
+              paddingBottom: SPACE.xs,
+              backgroundColor: '#050505',
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: SPACE.sm,
+                minHeight: 44,
+                borderRadius: RADIUS.md,
+                backgroundColor: SURFACE.low,
+                borderWidth: 1,
+                borderColor: BORDER_COLOR.strong,
+                paddingHorizontal: SPACE.md,
+                paddingVertical: 6,
+              }}
+            >
+              <Search size={17} color={TEXT_COLOR.tertiary} />
+              <TextInput
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder={`Search movies & series on ${provider.shortName}…`}
+                placeholderTextColor={TEXT_COLOR.tertiary}
+                autoCorrect={false}
+                autoCapitalize="none"
+                returnKeyType="search"
+                accessibilityLabel={`Search titles on ${provider.name}`}
+                style={{
+                  flex: 1,
+                  color: TEXT_COLOR.primary,
+                  fontFamily: FONT.body,
+                  fontSize: 14,
+                  paddingVertical: 0,
+                }}
+              />
+              {searchLoading ? (
+                <ActivityIndicator size="small" color={BRAND_COLOR.primary} />
+              ) : null}
+              {searchQuery.length > 0 ? (
+                <Focusable
+                  accessibilityLabel="Clear search"
+                  hitSlop={10}
+                  onPress={() => setSearchQuery('')}
+                  className="rounded-full p-1"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                >
+                  <X size={16} color={TEXT_COLOR.secondary} />
+                </Focusable>
+              ) : null}
+            </View>
+          </View>
+
+          {searchQuery.trim().length > 0 ? (
+            <View style={{ flex: 1 }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: SPACE.sm,
+                  paddingHorizontal: padding,
+                  paddingVertical: SPACE.sm,
+                  borderBottomWidth: 1,
+                  borderBottomColor: BORDER_COLOR.subtle,
+                }}
+              >
+                <Focusable
+                  accessibilityLabel={`On ${provider.shortName} matches`}
+                  onPress={() => setSearchScope('provider')}
+                  className="rounded-full"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                >
+                  {(focused) => (
+                    <View
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: RADIUS.pill,
+                        backgroundColor:
+                          searchScope === 'provider'
+                            ? BRAND_COLOR.primary
+                            : isTV && focused
+                              ? SURFACE.high
+                              : SURFACE.low,
+                        borderWidth: 1,
+                        borderColor:
+                          searchScope === 'provider'
+                            ? BRAND_COLOR.primary
+                            : BORDER_COLOR.subtle,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            searchScope === 'provider'
+                              ? TEXT_COLOR.primary
+                              : TEXT_COLOR.secondary,
+                          fontFamily: FONT.bodySemiBold,
+                          fontSize: 12,
+                        }}
+                      >
+                        On {provider.shortName} ({providerMatches.length})
+                      </Text>
+                    </View>
+                  )}
+                </Focusable>
+                <Focusable
+                  accessibilityLabel="All matching titles"
+                  onPress={() => setSearchScope('all')}
+                  className="rounded-full"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                >
+                  {(focused) => (
+                    <View
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: RADIUS.pill,
+                        backgroundColor:
+                          searchScope === 'all'
+                            ? BRAND_COLOR.primary
+                            : isTV && focused
+                              ? SURFACE.high
+                              : SURFACE.low,
+                        borderWidth: 1,
+                        borderColor:
+                          searchScope === 'all'
+                            ? BRAND_COLOR.primary
+                            : BORDER_COLOR.subtle,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            searchScope === 'all'
+                              ? TEXT_COLOR.primary
+                              : TEXT_COLOR.secondary,
+                          fontFamily: FONT.bodySemiBold,
+                          fontSize: 12,
+                        }}
+                      >
+                        All matches ({allMatches.length})
+                      </Text>
+                    </View>
+                  )}
+                </Focusable>
+              </View>
+
+              {searchLoading && allMatches.length === 0 ? (
+                <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+                  <ActivityIndicator size="large" color={BRAND_COLOR.primary} />
+                </View>
+              ) : searchError ? (
+                <StreamZErrorState
+                  title="Search failed"
+                  message={searchError}
+                  actionLabel="Clear search"
+                  onAction={() => setSearchQuery('')}
+                />
+              ) : (
+                <FlatList
+                  data={searchScope === 'provider' ? providerMatches : allMatches}
+                  key={`provider-search-${columns}-${searchScope}`}
+                  numColumns={columns}
+                  keyExtractor={itemKey}
+                  keyboardShouldPersistTaps="handled"
+                  columnWrapperStyle={{ gap }}
+                  showsVerticalScrollIndicator={false}
+                  contentContainerStyle={{
+                    paddingHorizontal: padding,
+                    paddingTop: SPACE.md,
+                    paddingBottom: insets.bottom + SPACE.xxl,
+                    gap,
+                    flexGrow: 1,
+                  }}
+                  renderItem={({ item }) => (
+                    <ContentCard
+                      item={item}
+                      width={gridCardWidth}
+                      onPress={openDetail}
+                      providerBadge={
+                        providerMatches.some((p) => itemKey(p) === itemKey(item))
+                          ? badgeInfo
+                          : undefined
+                      }
+                      subtitleMeta={formatItemMeta(item)}
+                    />
+                  )}
+                  ListEmptyComponent={
+                    <StreamZEmptyState
+                      title={
+                        searchScope === 'provider'
+                          ? `Not listed on ${provider.shortName} (${queryRegion})`
+                          : 'No matching titles'
+                      }
+                      message={
+                        searchScope === 'provider' && allMatches.length > 0
+                          ? `No results for “${searchQuery.trim()}” were verified on ${provider.name} in ${queryRegion}. Switch to All matches (${allMatches.length}) to open them anyway.`
+                          : `No titles matched “${searchQuery.trim()}”.`
+                      }
+                      actionLabel={
+                        searchScope === 'provider' && allMatches.length > 0
+                          ? `Show all ${allMatches.length} matches`
+                          : 'Clear search'
+                      }
+                      onAction={() => {
+                        if (searchScope === 'provider' && allMatches.length > 0) {
+                          setSearchScope('all');
+                        } else {
+                          setSearchQuery('');
+                        }
+                      }}
+                    />
+                  }
+                />
+              )}
+            </View>
+          ) : (
+            <>
           {/* Horizontal Video Tabs */}
           <View
             style={{
@@ -984,6 +1290,8 @@ export const ProviderDetailScreen = ({
                 />
               }
             />
+          )}
+            </>
           )}
         </>
       )}

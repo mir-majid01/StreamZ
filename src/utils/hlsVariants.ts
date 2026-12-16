@@ -96,6 +96,21 @@ const attr = (line: string, key: string): string | undefined => {
  * (e.g. it is already a media playlist), so callers can treat "no variants"
  * as "hide the picker".
  */
+export const formatResolutionLabel = (
+  width: number,
+  height: number,
+  bandwidth: number,
+): string => {
+  if (height >= 2000 || width >= 3600) return '2160p';
+  if (height >= 1350 || width >= 2450) return '1440p';
+  if (height >= 1000 || width >= 1860) return '1080p';
+  if (height >= 680 || width >= 1220) return '720p';
+  if (height >= 450 || width >= 800) return '480p';
+  if (height >= 340 || width >= 580) return '360p';
+  if (height > 0) return `${height}p`;
+  return bandwidth > 0 ? `${Math.round(bandwidth / 1000)}kbps` : 'Auto';
+};
+
 export const parseMasterPlaylist = (
   text: string,
   masterUri: string,
@@ -140,7 +155,7 @@ export const parseMasterPlaylist = (
 
     const codecs = attr(line, 'CODECS');
     const audioGroupId = attr(line, 'AUDIO');
-    const label = height > 0 ? `${height}p` : `${Math.round(bandwidth / 1000)}kbps`;
+    const label = formatResolutionLabel(width, height, bandwidth);
 
     variants.push({
       uri: absoluteUri,
@@ -153,17 +168,21 @@ export const parseMasterPlaylist = (
     });
   }
 
-  // Dedupe by height: prefer AVC over HEVC/DV so Android offline playback
-  // does not pick a 10-bit HDR rendition the OEM decoder cannot handle.
-  const byHeight = new Map<number, Variant>();
+  // Dedupe by canonical tier/height: prefer AVC over HEVC/DV so Android offline
+  // playback does not pick a 10-bit HDR rendition the OEM decoder cannot handle,
+  // while keeping distinct bitrate-only variants apart when height is 0.
+  const byKey = new Map<string, Variant>();
   for (const v of variants) {
-    const existing = byHeight.get(v.height);
+    const key = v.height > 0 ? `h:${v.height}` : `b:${v.bandwidth || v.uri}`;
+    const existing = byKey.get(key);
     if (!existing || isPreferredVariant(v, existing)) {
-      byHeight.set(v.height, v);
+      byKey.set(key, v);
     }
   }
 
-  return Array.from(byHeight.values()).sort((a, b) => b.height - a.height);
+  return Array.from(byKey.values()).sort(
+    (a, b) => b.height - a.height || b.bandwidth - a.bandwidth,
+  );
 };
 
 export const parseMasterAudioRenditions = (

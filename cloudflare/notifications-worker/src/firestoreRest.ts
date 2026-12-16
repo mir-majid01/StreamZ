@@ -179,6 +179,22 @@ export async function createFirestoreDoc(
   return { id };
 }
 
+export async function deleteFirestoreDoc(
+  projectId: string,
+  accessToken: string,
+  docPath: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<void> {
+  const res = await fetchFn(`${baseUrl(projectId)}/${docPath}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 404) return;
+  if (!res.ok) {
+    throw new Error(`Firestore DELETE ${docPath} failed (${res.status}): ${(await res.text()).slice(0, 250)}`);
+  }
+}
+
 export async function runFirestoreCountQuery(
   projectId: string,
   accessToken: string,

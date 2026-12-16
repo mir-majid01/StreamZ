@@ -1,6 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
-import { getAuth, onAuthStateChanged, type User } from '@react-native-firebase/auth';
+import {
+  getAuth,
+  onAuthStateChanged,
+  signOut as firebaseSignOut,
+  type User,
+} from '@react-native-firebase/auth';
 import { doc, getFirestore, onSnapshot } from '@react-native-firebase/firestore';
 import { decideGate, routeFor, shouldRevalidate, type GateFacts } from '@/src/firebase/subscriptions/gate';
 import { readConfig, validate, TransportError } from '@/src/firebase/subscriptions/api';
@@ -193,11 +198,18 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       } catch (tokenErr) {
         const code = String((tokenErr as { code?: unknown })?.code ?? '');
         if (
-          code.includes('user-disabled') ||
-          code.includes('user-token-expired') ||
-          code.includes('user-token-revoked') ||
+          code.includes('user-not-found') ||
           code.includes('invalid-user-token') ||
-          code.includes('user-not-found')
+          code.includes('user-token-revoked')
+        ) {
+          await clearSealedAccessCache();
+          setSealedCache(null);
+          await firebaseSignOut(getAuth()).catch(() => {});
+          return;
+        }
+        if (
+          code.includes('user-disabled') ||
+          code.includes('user-token-expired')
         ) {
           await clearSealedAccessCache();
           setSealedCache(null);

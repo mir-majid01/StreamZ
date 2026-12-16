@@ -1,0 +1,167 @@
+import type { VideoTrack } from 'react-native-video';
+import type { StreamflixSource } from '@/src/services/StreamflixService';
+import { formatResolutionLabel, type Variant } from '@/src/utils/hlsVariants';
+
+export interface NativeVariant extends Variant {
+  trackIndex?: number;
+}
+
+export interface StreamQualitySourceOption {
+  sourceId: string;
+  label: string;
+  resolution: number;
+  hint: string;
+  active: boolean;
+}
+
+/**
+ * Extracts explicit video resolution from a source's declared metadata, name,
+ * or safe URL path segment (e.g. `1080p`, `720p`, `/480/index.m3u8`).
+ */
+export const inferSourceResolution = (
+  source: Pick<StreamflixSource, 'name' | 'uri' | 'quality' | 'resolution'>,
+): number => {
+  if (typeof source.resolution === 'number' && source.resolution > 0) {
+    return source.resolution;
+  }
+  const fields = [source.quality, source.name].filter(Boolean).join(' ');
+  const labelMatch = /\b(2160|1440|1080|720|480|360)p?\b/i.exec(fields);
+  if (labelMatch) return Number(labelMatch[1]);
+
+  if (/4k|uhd/i.test(fields)) return 2160;
+  if (/full\s*hd|fhd/i.test(fields)) return 1080;
+
+  if (source.uri) {
+    const uriMatch = /(?:\/|_|-|=)(2160|1440|1080|720|480|360)(?:p)?(?:\/|\.|\?|&|$)/i.exec(
+      source.uri,
+    );
+    if (uriMatch) return Number(uriMatch[1]);
+  }
+  return 0;
+};
+
+/**
+ * Combines parsed HLS master variants with ExoPlayer-reported `videoTracks`
+ * so multi-resolution streams always surface selectable qualities even when the
+ * initial manifest fetch timed out or used bitrate-only headers.
+ */
+export const mergeVideoVariants = (
+  hlsVariants: Variant[],
+  nativeTracks: readonly VideoTrack[] | undefined,
+  masterUri: string | null,
+): NativeVariant[] => {
+  if (hlsVariants.length > 0) {
+    if (!nativeTracks?.length) return hlsVariants;
+    return hlsVariants.map((variant) => {
+      const matched = nativeTracks.find(
+        (t) =>
+          (variant.height > 0 && t.height === variant.height) ||
+          (variant.bandwidth > 0 &&
+            t.bitrate &&
+            Math.abs(t.bitrate - variant.bandwidth) < 50_000),
+      );
+      return matched ? { ...variant, trackIndex: matched.index } : variant;
+    });
+  }
+
+  if (!nativeTracks?.length || !masterUri) return [];
+  const byKey = new Map<string, NativeVariant>();
+  nativeTracks.forEach((track, idx) => {
+    const width = typeof track.width === 'number' ? track.width : 0;
+    const height = typeof track.height === 'number' ? track.height : 0;
+    const bitrate = typeof track.bitrate === 'number' ? track.bitrate : 0;
+    if (height <= 0 && bitrate <= 0) return;
+    const label = formatResolutionLabel(width, height, bitrate);
+    const key = height > 0 ? `h:${height}` : `i:${track.index ?? idx}`;
+    const candidate: NativeVariant = {
+      uri: `${masterUri}#track-${track.index ?? idx}-${height || bitrate}`,
+      width,
+      height,
+      bandwidth: bitrate,
+      label,
+      codecs: track.codecs,
+      trackIndex: typeof track.index === 'number' ? track.index : idx,
+    };
+    const existing = byKey.get(key);
+    if (!existing || candidate.bandwidth > existing.bandwidth) {
+      byKey.set(key, candidate);
+    }
+  });
+
+  return Array.from(byKey.values()).sort(
+    (a, b) => b.height - a.height || b.bandwidth - a.bandwidth,
+  );
+};
+
+/**
+ * Surfaces resolution choices available across multi-quality sibling stream
+ * sources (such as MP4 quality links or resolution-specific CDN endpoints) so
+ * single-bitrate streams still let users change quality from Player Settings.
+ */
+export const buildSiblingQualitySources = ({
+  sources,
+  activeSourceId,
+}: {
+  sources: readonly StreamflixSource[];
+  activeSourceId?: string | null;
+}): StreamQualitySourceOption[] => {
+  if (!sources.length) return [];
+  const active = activeSourceId
+    ? sources.find((s) => s.id === activeSourceId)
+    : undefined;
+  const activeLang = active?.language?.trim().toLowerCase() ?? '';
+  const activeFamily = active?.id.replace(/-\d+p?$/i, '') ?? '';
+
+  const candidates = sources
+    .map((s) => ({
+      source: s,
+      resolution: inferSourceResolution(s),
+    }))
+    .filter(({ resolution }) => resolution > 0);
+
+  if (!candidates.length) return [];
+
+  const filtered = activeLang
+    ? candidates.filter(({ source }) => {
+        const lang = source.language?.trim().toLowerCase() ?? '';
+        return !lang || lang === activeLang;
+      })
+    : candidates;
+
+  const pool = filtered.length > 0 ? filtered : candidates;
+  const bestByRes = new Map<number, { source: StreamflixSource; resolution: number }>();
+
+  const score = (entry: StreamflixSource): number => {
+    let pts = 0;
+    if (entry.id === activeSourceId) pts += 100;
+    if (activeFamily && entry.id.startsWith(activeFamily)) pts += 40;
+    if (entry.extractor === active?.extractor) pts += 20;
+    if (entry.uri) pts += 10;
+    return pts;
+  };
+
+  for (const item of pool) {
+    const prev = bestByRes.get(item.resolution);
+    if (!prev || score(item.source) > score(prev.source)) {
+      bestByRes.set(item.resolution, item);
+    }
+  }
+
+  return Array.from(bestByRes.values())
+    .sort((a, b) => b.resolution - a.resolution)
+    .map(({ source, resolution }) => {
+      const label = `${resolution}p`;
+      const baseName = source.name
+        .replace(/\s*\([^)]*\)\s*$/, '')
+        .replace(/\b(2160|1440|1080|720|480|360)p\b/gi, '')
+        .replace(/\s+·\s+$/, '')
+        .trim();
+      return {
+        sourceId: source.id,
+        label,
+        resolution,
+        hint: source.id === activeSourceId ? 'Playing' : baseName || source.name,
+        active: source.id === activeSourceId,
+      };
+    });
+};

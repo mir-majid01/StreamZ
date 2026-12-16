@@ -87,6 +87,14 @@ import {
   revokeVipKey,
   updateVipCatalogConfig,
 } from './vipAdmin.js';
+import {
+  cancelAccountDeletion,
+  getAccountDeletionStatus,
+  handleDeleteConfirmExecute,
+  handleDeleteConfirmPage,
+  renderDeletionHtmlPage,
+  requestAccountDeletion,
+} from './accountDeletion.js';
 import type { BroadcastRequest, Env, NotificationTopic } from './types.js';
 
 const ALLOWED_TOPICS = new Set<NotificationTopic>([
@@ -1322,6 +1330,96 @@ export default {
           { error: 'Could not load music catalog right now.', code: 'UPSTREAM_ERROR' },
           502,
           { 'Cache-Control': 'no-store' },
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/account/delete/request') {
+      const token = extractBearerToken(request);
+      if (!token) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      const verified = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
+      if (!verified) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+
+      let body: { reason?: unknown; keepDownloads?: unknown } = {};
+      try {
+        if (request.headers.get('content-type')?.includes('application/json')) {
+          body = (await request.json()) as typeof body;
+        }
+      } catch {
+        return json({ error: 'Invalid JSON body', code: 'BAD_REQUEST' }, 400);
+      }
+
+      try {
+        const result = await requestAccountDeletion(request, env, verified, body);
+        return json(result.body, result.status, { 'Cache-Control': 'no-store' });
+      } catch (err) {
+        console.error('[worker] /account/delete/request error:', err);
+        return json(
+          { error: 'Could not send account deletion confirmation email.', code: 'SERVER_ERROR' },
+          502,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+    }
+
+    if (request.method === 'GET' && path === '/account/delete/status') {
+      const token = extractBearerToken(request);
+      if (!token) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      const verified = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
+      if (!verified) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      try {
+        const status = await getAccountDeletionStatus(env, verified);
+        return json({ ok: true, ...status }, 200, { 'Cache-Control': 'no-store' });
+      } catch (err) {
+        console.error('[worker] /account/delete/status error:', err);
+        return json({ error: 'Could not check deletion status.', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/account/delete/cancel') {
+      const token = extractBearerToken(request);
+      if (!token) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      const verified = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
+      if (!verified) return json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, 401);
+      try {
+        const result = await cancelAccountDeletion(env, verified);
+        return json({ ok: true, ...result }, 200, { 'Cache-Control': 'no-store' });
+      } catch (err) {
+        console.error('[worker] /account/delete/cancel error:', err);
+        return json({ error: 'Could not cancel deletion request.', code: 'SERVER_ERROR' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/account/delete/confirm') {
+      try {
+        const res = await handleDeleteConfirmPage(url, env);
+        return htmlResponse(res.html, res.status);
+      } catch (err) {
+        console.error('[worker] GET /account/delete/confirm error:', err);
+        return htmlResponse(
+          renderDeletionHtmlPage({
+            title: 'Server Error',
+            heading: 'Unable to load confirmation',
+            message: 'Please try opening the confirmation link again in a moment.',
+          }),
+          502,
+        );
+      }
+    }
+
+    if (request.method === 'POST' && path === '/account/delete/confirm') {
+      try {
+        const res = await handleDeleteConfirmExecute(request, env);
+        return htmlResponse(res.html, res.status);
+      } catch (err) {
+        console.error('[worker] POST /account/delete/confirm error:', err);
+        return htmlResponse(
+          renderDeletionHtmlPage({
+            title: 'Deletion Failed',
+            heading: 'Unable to delete account right now',
+            message: 'Please try again in a moment or contact StreamZ support.',
+          }),
+          502,
         );
       }
     }

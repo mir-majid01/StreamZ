@@ -846,7 +846,7 @@ async function executeSpotifyPathfinderOnce(
       },
       signal: controller.signal,
     });
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 403) {
       throw new SpotifyTokenRejectedError('Spotify anonymous token expired or rejected');
     }
     const text = await res.text();

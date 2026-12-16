@@ -41,6 +41,7 @@ import {
   MonitorPlay,
   Ratio,
   Server as ServerIcon,
+  Trash2,
   User as UserIcon,
   Users,
 } from 'lucide-react-native';
@@ -58,6 +59,7 @@ import {
   usePrefersReducedMotion,
 } from '@/src/components/streamz';
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
+import { DeleteAccountModal } from '@/src/components/DeleteAccountModal';
 import { useServers } from '@/src/hooks/useServers';
 import { UPDATE_CONFIG, WATCH_PARTY_CONFIG } from '@/src/config/env';
 import { BRAND } from '@/src/config/brand';
@@ -208,6 +210,7 @@ export const SettingsScreen = () => {
   const toast = useToast();
   const [signOutPrompt, setSignOutPrompt] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const { displayName, setDisplayName } = useWatchParty();
   const [nameDraft, setNameDraft] = useState(displayName);
 
@@ -414,6 +417,13 @@ export const SettingsScreen = () => {
               chevron={false}
               onPress={() => setSignOutPrompt(true)}
             />
+            <View style={styles.divider} />
+            <Row
+              icon={Trash2}
+              title="Delete account"
+              value="Permanently erase account & app data"
+              onPress={() => setDeleteModalOpen(true)}
+            />
           </AccountCard>
         </RiseIn>
 
@@ -610,6 +620,13 @@ export const SettingsScreen = () => {
         onCancel={() => {
           if (!signingOut) setSignOutPrompt(false);
         }}
+      />
+
+      <DeleteAccountModal
+        visible={deleteModalOpen}
+        uid={user?.uid ?? null}
+        email={user?.email ?? null}
+        onClose={() => setDeleteModalOpen(false)}
       />
     </View>
   );

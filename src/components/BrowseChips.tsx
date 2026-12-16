@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react';
-import { Globe } from 'lucide-react-native';
+import { BookOpen, Globe } from 'lucide-react-native';
 import { ScrollView } from '@/components/ui/scroll-view';
 import { Box } from '@/components/ui/box';
 import { HStack } from '@/components/ui/hstack';
@@ -17,12 +17,14 @@ interface BrowseChipsProps {
   deviceKind: DeviceKind;
   onSelect: (title: string, query: CategoryQuery) => void;
   onRegionPress: () => void;
+  onMangaPress?: () => void;
 }
 
 export const BrowseChips = memo(function BrowseChips({
   deviceKind,
   onSelect,
   onRegionPress,
+  onMangaPress,
 }: BrowseChipsProps) {
   const padding = getHorizontalPadding(deviceKind);
   const { region } = useCatalogRegion();
@@ -52,6 +54,20 @@ export const BrowseChips = memo(function BrowseChips({
             </Text>
           </HStack>
         </Focusable>
+        {onMangaPress ? (
+          <Focusable
+            onPress={onMangaPress}
+            className="rounded-full border border-primary/40 bg-card px-4 py-2"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <HStack space="xs" className="items-center">
+              <Icon as={BookOpen} size="sm" className="text-primary" />
+              <Text size="sm" className="font-semibold text-foreground">
+                Manga
+              </Text>
+            </HStack>
+          </Focusable>
+        ) : null}
         {chips.map((chip) => (
           <Focusable
             key={chip.label}

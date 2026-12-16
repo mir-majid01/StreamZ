@@ -418,3 +418,28 @@ export const formatProviderCount = (total: number | null | undefined): string | 
   }
   return `${total} title${total === 1 ? '' : 's'}`;
 };
+
+/**
+ * Checks whether a TMDB title's watch/providers response confirms availability
+ * on a specific streaming platform in the requested region (or optional fallback
+ * regions). Never assumes or fabricates availability when no match exists.
+ */
+export const matchesProviderInTitleWatch = (
+  response: TitleWatchProvidersResponse | null | undefined,
+  provider: StreamingProvider,
+  region: string,
+  extraTmdbProviderId?: number,
+): boolean => {
+  const bucket = response?.results?.[region];
+  if (!bucket) return false;
+  const entries = [
+    ...(bucket.flatrate ?? []),
+    ...(bucket.free ?? []),
+    ...(bucket.ads ?? []),
+  ];
+  return entries.some((entry) => {
+    if (extraTmdbProviderId && entry.provider_id === extraTmdbProviderId) return true;
+    if (provider.fallbackTmdbIds.includes(entry.provider_id)) return true;
+    return matchRegistryProviderForTmdbEntry(entry)?.id === provider.id;
+  });
+};

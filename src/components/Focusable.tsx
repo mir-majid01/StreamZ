@@ -19,6 +19,7 @@ interface FocusableProps {
   style?: StyleProp<ViewStyle>;
   /** Fires whenever this element gains/loses TV focus. Useful for parents that need to react (e.g. a collapsible rail expanding while one of its rows is focused). */
   onFocusChange?: (focused: boolean) => void;
+  disabled?: boolean;
 }
 
 /**
@@ -40,6 +41,7 @@ export const Focusable = forwardRef<
     accessibilityLabel,
     style,
     onFocusChange,
+    disabled,
   },
   ref,
 ) {
@@ -49,6 +51,7 @@ export const Focusable = forwardRef<
     <Pressable
       ref={ref}
       focusable
+      disabled={disabled}
       hasTVPreferredFocus={hasTVPreferredFocus}
       hitSlop={hitSlop}
       accessibilityLabel={accessibilityLabel}

@@ -210,10 +210,13 @@ const mapLink = (
       subtitles.push({ file, label });
     }
   }
+  const numericRes = Number(String(quality).replace(/\D/g, '')) || undefined;
   return {
     id: `${providerId}-${index}-${quality}`,
     name,
     language,
+    quality: numericRes ? `${numericRes}p` : quality !== 'auto' ? quality : undefined,
+    resolution: numericRes,
     kind: kindOf(link, url),
     uri: url,
     headers,

@@ -90,6 +90,10 @@ export interface StreamflixSource {
   id: string;
   name: string;
   language?: string;
+  /** Quality badge reported by the upstream API (e.g. `"1080p"`, `"720p"`). */
+  quality?: string;
+  /** Numeric pixel height reported by the upstream API, if known. */
+  resolution?: number;
   kind: 'hls' | 'file';
   uri: string;
   headers: Record<string, string>;
@@ -103,7 +107,7 @@ export interface StreamflixSource {
     | 'vidzee'
     | 'flixquest';
   extractUrl?: string;
-  /** Additional dub/stream candidates discovered when extracting this entry. */
+  /** Additional dub/quality candidates discovered when extracting this entry. */
   alternateSources?: StreamflixSource[];
 }
 
@@ -311,10 +315,10 @@ const probeStreamUrl = async (
   }
 };
 
-const pickAtlasMp4 = async (
+const listAtlasQualities = async (
   listUrl: string,
   signal?: AbortSignal,
-): Promise<string | null> => {
+): Promise<{ resolution?: number; url: string }[]> => {
   try {
     log('atlas: fetch', shortUrl(listUrl));
     const res = await streamflixFetch(
@@ -325,19 +329,32 @@ const pickAtlasMp4 = async (
     );
     if (!res.ok) {
       log('atlas: http', res.status);
-      return null;
+      return [];
     }
     const qualities = (await res.json()) as AtlasQuality[];
-    if (!Array.isArray(qualities)) return null;
-    const highest = qualities
-      .filter((q) => typeof q.url === 'string' && q.url)
-      .sort((a, b) => (b.resolution ?? 0) - (a.resolution ?? 0))[0];
-    if (!highest?.url || !/^https?:\/\//i.test(highest.url)) return null;
-    log('atlas: pick', highest.resolution, shortUrl(highest.url));
-    return highest.url;
+    if (!Array.isArray(qualities)) return [];
+    const sorted = qualities
+      .filter(
+        (q): q is { resolution?: number; url: string } =>
+          typeof q.url === 'string' &&
+          q.url.trim().length > 0 &&
+          /^https?:\/\//i.test(q.url.trim()),
+      )
+      .map((q) => ({
+        resolution:
+          typeof q.resolution === 'number' && Number.isFinite(q.resolution)
+            ? q.resolution
+            : undefined,
+        url: q.url.trim(),
+      }))
+      .sort((a, b) => (b.resolution ?? 0) - (a.resolution ?? 0));
+    if (sorted[0]) {
+      log('atlas: pick', sorted[0].resolution, shortUrl(sorted[0].url), 'variants', sorted.length);
+    }
+    return sorted;
   } catch (error) {
     log('atlas: error', error instanceof Error ? error.message : error);
-    return null;
+    return [];
   }
 };
 
@@ -394,26 +411,50 @@ const listVidrock = async (
       let url = decryptVidrockUrl(packed);
       if (!url) return null;
       let kind = kindOf(data.type, url);
+      let primaryResolution: number | undefined;
+      let atlasAlternates: StreamflixSource[] | undefined;
+      const language = data.language?.trim() || inferLanguageClaim(name);
       if (!isPartyStreamUri(url) && !/\.m3u8(\?|#|$)/i.test(url)) {
-        const mp4 = await pickAtlasMp4(url, signal);
-        if (mp4) {
-          url = mp4;
-          kind = partySourceKind(mp4);
+        const atlasQualities = await listAtlasQualities(url, signal);
+        if (atlasQualities.length > 0) {
+          const [bestQuality, ...otherQualities] = atlasQualities;
+          url = bestQuality.url;
+          kind = partySourceKind(bestQuality.url);
+          primaryResolution = bestQuality.resolution;
+          if (otherQualities.length > 0) {
+            atlasAlternates = otherQualities.map((q, qIdx) => ({
+              id: `vidrock-${slugId(name)}-${q.resolution ? `${q.resolution}p` : qIdx + 1}`,
+              name: `${name}${q.resolution ? ` ${q.resolution}p` : ''} (Vidrock)`,
+              language,
+              quality: q.resolution ? `${q.resolution}p` : undefined,
+              resolution: q.resolution,
+              kind: partySourceKind(q.url),
+              uri: q.url,
+              headers: { ...STREAMFLIX_PLAYBACK_HEADERS },
+              subtitles: [],
+              extractor: 'vidrock',
+            }));
+          }
         } else if (name.toLowerCase() === 'atlas') {
           return null;
         }
+      } else {
+        const resMatch = /(?:\/|_|-)(2160|1440|1080|720|480|360)(?:\/|\.)/i.exec(url);
+        if (resMatch) primaryResolution = Number(resMatch[1]);
       }
-      const language = data.language?.trim() || inferLanguageClaim(name);
       log('vidrock: source', name, language, kind, shortUrl(url));
       return {
         id: `vidrock-${slugId(name)}`,
         name: `${name} (Vidrock)`,
         language,
+        quality: primaryResolution ? `${primaryResolution}p` : undefined,
+        resolution: primaryResolution,
         kind,
         uri: url,
         headers: { ...STREAMFLIX_PLAYBACK_HEADERS },
         subtitles: [],
         extractor: 'vidrock',
+        ...(atlasAlternates?.length ? { alternateSources: atlasAlternates } : {}),
       };
     }),
   );
@@ -1094,26 +1135,37 @@ const listVidlinkApi = async (
   }
 
   const qualities = stream.qualities ?? {};
-  const best = Object.entries(qualities)
+  const sortedQualities = Object.entries(qualities)
     .filter(([, q]) => typeof q?.url === 'string' && /^https?:\/\//i.test(q.url.trim()))
-    .sort(([a], [b]) => (Number(b) || 0) - (Number(a) || 0))[0];
-  if (best) {
-    const [quality, info] = best;
+    .sort(([a], [b]) => (Number(b) || 0) - (Number(a) || 0));
+  const builtFiles: StreamflixSource[] = [];
+  for (const [quality, info] of sortedQualities) {
     const rawUrl = info.url!.trim().replace(/ /g, '%20');
     // fzmovies/*.htm paths are HTML pages, not direct media streams.
-    if (!/fzmovies\.[^/]+\/.*\.html?(?:$|\/)/i.test(rawUrl)) {
-      log('vidlink: file', quality, shortUrl(rawUrl));
-      out.push({
-        id: `vidlink-${slugId(body.sourceId || 'direct')}-${quality}`,
-        name: `${body.sourceId ? capitalize(body.sourceId) : 'Direct'} ${quality}p (VidLink)`,
-        language: inferLanguageClaim(body.sourceId),
-        kind: partySourceKind(rawUrl),
-        uri: rawUrl,
-        headers,
-        subtitles,
-        extractor: 'vidlink',
-      });
-    }
+    if (/fzmovies\.[^/]+\/.*\.html?(?:$|\/)/i.test(rawUrl)) continue;
+    const numericRes = Number(String(quality).replace(/\D/g, '')) || undefined;
+    const label = numericRes ? `${numericRes}p` : quality;
+    log('vidlink: file', label, shortUrl(rawUrl));
+    builtFiles.push({
+      id: `vidlink-${slugId(body.sourceId || 'direct')}-${quality}`,
+      name: `${body.sourceId ? capitalize(body.sourceId) : 'Direct'} ${label} (VidLink)`,
+      language: inferLanguageClaim(body.sourceId),
+      quality: label,
+      resolution: numericRes,
+      kind: partySourceKind(rawUrl),
+      uri: rawUrl,
+      headers,
+      subtitles,
+      extractor: 'vidlink',
+    });
+  }
+  if (builtFiles.length > 0) {
+    const [leadFile, ...restFiles] = builtFiles;
+    out.push(
+      restFiles.length > 0
+        ? { ...leadFile, alternateSources: restFiles }
+        : leadFile,
+    );
   }
   return out;
 };

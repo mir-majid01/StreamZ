@@ -17,6 +17,7 @@ import {
   isoDateDaysAgo,
   isSafeHttpsUrl,
   matchRegistryProviderForTmdbEntry,
+  matchesProviderInTitleWatch,
   normalizeProviderName,
   primaryBadgeForItem,
   resolveProviderForRegion,
@@ -361,5 +362,21 @@ describe('navigation & HomeScreen placement wiring', () => {
       expect(src).toContain('Focusable');
       expect(src).toContain('TV_FOCUS_BORDER_CLASSNAME');
     }
+  });
+
+  it('confirms per-platform title availability honestly via TMDB watch/providers', () => {
+    const netflix = getProviderById('netflix')!;
+    const hotstar = getProviderById('jiohotstar')!;
+    const response = {
+      id: 100,
+      results: {
+        IN: {
+          flatrate: [{ provider_id: 8, provider_name: 'Netflix', logo_path: '/nf.jpg' }],
+        },
+      },
+    };
+    expect(matchesProviderInTitleWatch(response, netflix, 'IN')).toBe(true);
+    expect(matchesProviderInTitleWatch(response, hotstar, 'IN')).toBe(false);
+    expect(matchesProviderInTitleWatch(response, netflix, 'US')).toBe(false);
   });
 });

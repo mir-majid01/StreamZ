@@ -32,6 +32,18 @@ export async function signInWithGoogle(): Promise<SignInOutcome> {
         message: 'This device is missing the Google Play services needed for sign-in.',
       };
     }
+    // Clear any lingering Play Services account cache when Firebase has no active
+    // session so Android always opens the account chooser instead of silently
+    // reusing the previously signed-out Google account.
+    if (!getAuth().currentUser) {
+      try {
+        if (GoogleSignin.hasPreviousSignIn()) {
+          await GoogleSignin.signOut();
+        }
+      } catch {
+        // Proceed with interactive sign-in even if cache clearing fails.
+      }
+    }
     const result = await GoogleSignin.signIn();
     const idToken = result?.data?.idToken;
     if (!idToken) return { kind: 'error', message: describeAuthError('invalid-credential') };
@@ -71,6 +83,8 @@ export async function signOut(): Promise<void> {
     clearPersonalNvidiaApiKey(prevUid),
   ]).catch(() => undefined);
   try {
+    configureGoogleSignIn();
+    await GoogleSignin.revokeAccess().catch(() => undefined);
     await GoogleSignin.signOut();
   } catch {
     // A Google-side failure must not prevent the Firebase session from ending.

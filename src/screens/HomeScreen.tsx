@@ -25,9 +25,11 @@ import { CatalogRow } from '@/src/components/CatalogRow';
 import { BrowseChips } from '@/src/components/BrowseChips';
 import { GenreGrid } from '@/src/components/GenreGrid';
 import { FLOATING_TAB_BAR_CLEARANCE } from '@/src/components/navigation/FloatingTabBar';
+import { MangaRow } from '@/src/components/MangaRow';
 import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
+import type { MangaItem } from '@/src/services/MangaService';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
 import { useHomeData, type HomeRow } from '@/src/hooks/useHomeData';
 import { useMyList } from '@/src/hooks/useMyList';
@@ -251,6 +253,18 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
     () => navigation.navigate('RegionSettings'),
     [navigation],
   );
+  const openMangaHome = useCallback(
+    () => navigation.navigate('MangaHome'),
+    [navigation],
+  );
+  const openMangaDetail = useCallback(
+    (manga: MangaItem) =>
+      navigation.navigate('MangaDetail', {
+        mangaId: manga.id,
+        initialManga: manga,
+      }),
+    [navigation],
+  );
   const openMyList = useCallback(() => navigation.navigate('MyList'), [navigation]);
   const openWatchHistory = useCallback(
     () => navigation.navigate('WatchHistory'),
@@ -304,6 +318,14 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
             deviceKind={deviceKind}
             onSelect={selectCategory}
             onRegionPress={openRegionSettings}
+            onMangaPress={openMangaHome}
+          />
+
+          <MangaRow
+            deviceKind={deviceKind}
+            screenWidth={layout.width}
+            onSelectManga={openMangaDetail}
+            onViewAll={openMangaHome}
           />
 
           {continueItems.length > 0 && (
@@ -370,6 +392,8 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
       openPlatforms,
       selectCategory,
       openRegionSettings,
+      openMangaHome,
+      openMangaDetail,
       continueItems,
       playContinue,
       continueProgress,
@@ -474,6 +498,8 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         onSelectGenre={selectCategory}
         onOpenPlatforms={openPlatforms}
         onSelectProvider={selectProvider}
+        onOpenManga={openMangaHome}
+        onSelectManga={openMangaDetail}
         sidebarRef={sidebarRef}
       />
     );

@@ -64,6 +64,13 @@ import {
   verifyPlayIntegrityNonce,
   verifyPlayIntegritySubmission,
 } from '../dist/playIntegrity.js';
+import {
+  getAccountDeletionStatus,
+  handleDeleteConfirmExecute,
+  handleDeleteConfirmPage,
+  requestAccountDeletion,
+  resetAccountDeletionStateForTest,
+} from '../dist/accountDeletion.js';
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -1530,3 +1537,123 @@ test('/music/catalog requires auth, validates params, maps Apple, YouTube & Spot
   }
   assert.equal(checkMusicRateLimits('u-music', '1.2.3.4', 5_000_000).allowed, false);
 });
+
+test('accountDeletion sends email via Brevo, safely renders confirmation form on GET, and deletes Auth+Firestore on POST', async () => {
+  resetAccountDeletionStateForTest();
+  const store = new Map();
+  let sentPayload = null;
+  let authDeletedUid = null;
+
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'sa-tok', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes('api.brevo.com/v3/smtp/email')) {
+      sentPayload = JSON.parse(init.body);
+      return new Response(JSON.stringify({ messageId: 'msg-1' }), { status: 201 });
+    }
+    if (s.includes(':runQuery')) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (s.includes('/databases/(default)/documents/')) {
+      const docPath = decodeURIComponent(
+        s.split('/databases/(default)/documents/')[1].split('?')[0],
+      );
+      if (init.method === 'PATCH') {
+        const body = JSON.parse(init.body);
+        const existing = store.get(docPath) ?? { fields: {} };
+        store.set(docPath, {
+          name: `projects/streamz-c98b9/databases/(default)/documents/${docPath}`,
+          fields: { ...existing.fields, ...body.fields },
+          updateTime: '2026-12-16T00:00:00Z',
+        });
+        return new Response(JSON.stringify(store.get(docPath)), { status: 200 });
+      }
+      if (init.method === 'DELETE') {
+        store.delete(docPath);
+        return new Response('{}', { status: 200 });
+      }
+      const doc = store.get(docPath);
+      if (!doc) return new Response('{}', { status: 404 });
+      return new Response(JSON.stringify(doc), { status: 200 });
+    }
+    if (s.includes('identitytoolkit.googleapis.com') && s.endsWith('/accounts:delete')) {
+      const body = JSON.parse(init.body);
+      authDeletedUid = body.localId;
+      return new Response('{}', { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const envWithBrevo = {
+    ...baseEnv,
+    BREVO_API_KEY: 'xkeysib-test-secret',
+    EMAIL_FROM: 'noreply@streamz.test',
+  };
+  const caller = { uid: 'uid-del-1', email: 'victim@example.com', role: null };
+
+  const reqOut = await requestAccountDeletion(
+    new Request('https://worker.example/account/delete/request', { method: 'POST' }),
+    envWithBrevo,
+    caller,
+    { reason: 'Switching Google account', keepDownloads: true },
+    mockFetch,
+  );
+  assert.equal(reqOut.status, 200);
+  assert.equal(reqOut.body.ok, true);
+  assert.ok(sentPayload);
+  const linkMatch = sentPayload.htmlContent.match(/href="(https:\/\/worker\.example\/account\/delete\/confirm\?token=[^"]+)"/);
+  assert.ok(linkMatch, 'email HTML should contain confirmation URL');
+  const confirmUrl = new URL(linkMatch[1]);
+
+  // GET renders form without deleting yet
+  const pageRes = await handleDeleteConfirmPage(confirmUrl, envWithBrevo, mockFetch);
+  assert.equal(pageRes.status, 200);
+  assert.equal(authDeletedUid, null);
+  assert.ok(pageRes.html.includes('form method="POST"'));
+
+  // POST executes Auth + Firestore deletion
+  const formBody = new URLSearchParams({ token: confirmUrl.searchParams.get('token') });
+  const execRes = await handleDeleteConfirmExecute(
+    new Request('https://worker.example/account/delete/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formBody.toString(),
+    }),
+    envWithBrevo,
+    mockFetch,
+  );
+  assert.equal(execRes.status, 200);
+  assert.equal(authDeletedUid, 'uid-del-1');
+  assert.ok(execRes.html.includes('permanently deleted'));
+  assert.ok(await getAccountDeletionStatus(envWithBrevo, caller, mockFetch));
+
+  // Auto-discover verified Brevo sender when EMAIL_FROM is unset
+  resetAccountDeletionStateForTest();
+  let discoveredSenderPayload = null;
+  const senderLookupFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('api.brevo.com/v3/senders')) {
+      return new Response(
+        JSON.stringify({ senders: [{ email: 'owner@gmail.com', name: 'StreamZ Owner', active: true }] }),
+        { status: 200 },
+      );
+    }
+    if (s.includes('api.brevo.com/v3/smtp/email')) {
+      discoveredSenderPayload = JSON.parse(init.body);
+      return new Response(JSON.stringify({ messageId: 'msg-2' }), { status: 201 });
+    }
+    return mockFetch(url, init);
+  };
+  const autoReq = await requestAccountDeletion(
+    new Request('https://worker.example/account/delete/request', { method: 'POST' }),
+    { ...baseEnv, BREVO_API_KEY: 'xkeysib-test-secret' },
+    { uid: 'uid-del-2', email: 'victim2@example.com', role: null },
+    { keepDownloads: false },
+    senderLookupFetch,
+  );
+  assert.equal(autoReq.status, 200);
+  assert.equal(discoveredSenderPayload?.sender?.email, 'owner@gmail.com');
+});
+

@@ -40,6 +40,10 @@ jobs:
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           TELEGRAM_METRICS_SALT: ${{ secrets.TELEGRAM_METRICS_SALT }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_FROM_NAME: ${{ secrets.EMAIL_FROM_NAME }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "Cloudflare secrets not set in GitHub Actions; skipping Worker secret sync."
@@ -58,3 +62,7 @@ jobs:
           sync_secret "TELEGRAM_WEBHOOK_SECRET" "$TELEGRAM_WEBHOOK_SECRET"
           sync_secret "TELEGRAM_METRICS_SALT" "$TELEGRAM_METRICS_SALT"
           sync_secret "YOUTUBE_API_KEY" "$YOUTUBE_API_KEY"
+          sync_secret "BREVO_API_KEY" "$BREVO_API_KEY"
+          sync_secret "RESEND_API_KEY" "$RESEND_API_KEY"
+          sync_secret "EMAIL_FROM" "$EMAIL_FROM"
+          sync_secret "EMAIL_FROM_NAME" "$EMAIL_FROM_NAME"

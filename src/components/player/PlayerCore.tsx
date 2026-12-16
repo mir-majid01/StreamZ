@@ -27,6 +27,7 @@ import Video, {
   type TextTrack,
   type TextTracks,
   type VideoRef,
+  type VideoTrack,
 } from 'react-native-video';
 import {
   Gesture,
@@ -121,9 +122,15 @@ import { useVideoQuality } from '@/src/hooks/useVideoQuality';
 import { File } from 'expo-file-system';
 import {
   fetchHlsMasterInfo,
+  formatResolutionLabel,
   type HlsAudioRendition,
   type Variant,
 } from '@/src/utils/hlsVariants';
+import {
+  buildSiblingQualitySources,
+  mergeVideoVariants,
+  type NativeVariant,
+} from '@/src/utils/streamQuality';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
 import type {
   StreamflixSource,
@@ -498,6 +505,15 @@ export const PlayerCore = ({
     [audioTracks, hlsAudioRenditions],
   );
 
+  const siblingQualityOptions = useMemo(
+    () =>
+      buildSiblingQualitySources({
+        sources: streamflixSources,
+        activeSourceId: activeStreamflixSourceId,
+      }),
+    [streamflixSources, activeStreamflixSourceId],
+  );
+
   const drawerStreamflixSources = useMemo<StreamflixSourceOption[]>(
     () =>
       streamflixSources.map((s) => ({
@@ -567,9 +583,15 @@ export const PlayerCore = ({
   const masterUri = typeof sourceObj?.uri === 'string' ? sourceObj.uri : null;
   const isHls =
     !!masterUri && (sourceObj?.type === 'm3u8' || masterUri.includes('.m3u8'));
-  const [variants, setVariants] = useState<Variant[]>([]);
+  const [hlsVariants, setHlsVariants] = useState<Variant[]>([]);
+  const [nativeVideoTracks, setNativeVideoTracks] = useState<VideoTrack[]>([]);
+  const [detectedResolutionLabel, setDetectedResolutionLabel] = useState<string | null>(null);
   const [selectedVariantUri, setSelectedVariantUri] = useState<string | null>(
     null,
+  );
+  const variants = useMemo<NativeVariant[]>(
+    () => mergeVideoVariants(hlsVariants, nativeVideoTracks, masterUri),
+    [hlsVariants, nativeVideoTracks, masterUri],
   );
   const didApplyInitialQualityRef = useRef(false);
   const { pickInitial: pickInitialVariant } = useVideoQuality();
@@ -1092,15 +1114,17 @@ export const PlayerCore = ({
       /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(masterUri) ||
       /^https?:\/\/localhost(?::\d+)?\//i.test(masterUri));
   useEffect(() => {
+    setNativeVideoTracks([]);
+    setDetectedResolutionLabel(null);
     if (!isHls || !masterUri || isOfflineSource) {
-      setVariants([]);
+      setHlsVariants([]);
       setHlsAudioRenditions([]);
       return;
     }
     let cancelled = false;
     fetchHlsMasterInfo(masterUri, sourceObj?.headers).then((info) => {
       if (!cancelled) {
-        setVariants(info.variants);
+        setHlsVariants(info.variants);
         setHlsAudioRenditions(info.audioRenditions);
       }
     });
@@ -1146,14 +1170,23 @@ export const PlayerCore = ({
   );
 
   const selectedVideoTrack = useMemo(() => {
-    if (Platform.OS !== 'android' || !isHls) return undefined;
+    if (Platform.OS !== 'android') return undefined;
     if (!selectedVariant) {
-      return { type: SelectedVideoTrackType.AUTO };
+      return isHls ? { type: SelectedVideoTrackType.AUTO } : undefined;
     }
-    return {
-      type: SelectedVideoTrackType.RESOLUTION,
-      value: selectedVariant.height,
-    };
+    if (typeof selectedVariant.trackIndex === 'number') {
+      return {
+        type: SelectedVideoTrackType.INDEX,
+        value: selectedVariant.trackIndex,
+      };
+    }
+    if (selectedVariant.height > 0) {
+      return {
+        type: SelectedVideoTrackType.RESOLUTION,
+        value: selectedVariant.height,
+      };
+    }
+    return isHls ? { type: SelectedVideoTrackType.AUTO } : undefined;
   }, [isHls, selectedVariant]);
 
   const maxBitRate =
@@ -1249,6 +1282,24 @@ export const PlayerCore = ({
     (e: OnLoadData) => {
       setStatus('ready');
       setDuration(e.duration);
+      if (Array.isArray(e.videoTracks) && e.videoTracks.length > 0) {
+        setNativeVideoTracks(e.videoTracks);
+      }
+      const natW = e.naturalSize?.width ?? 0;
+      const natH = e.naturalSize?.height ?? 0;
+      if (natW > 0 || natH > 0) {
+        setDetectedResolutionLabel(formatResolutionLabel(natW, natH, 0));
+      } else if (Array.isArray(e.videoTracks) && e.videoTracks.length > 0) {
+        const chosen = e.videoTracks.find((t) => t.selected) ?? e.videoTracks[0];
+        if (
+          chosen &&
+          ((chosen.width ?? 0) > 0 || (chosen.height ?? 0) > 0 || (chosen.bitrate ?? 0) > 0)
+        ) {
+          setDetectedResolutionLabel(
+            formatResolutionLabel(chosen.width ?? 0, chosen.height ?? 0, chosen.bitrate ?? 0),
+          );
+        }
+      }
       // Only ever fired for the source this mount was created with: the screen
       // remounts PlayerCore (key) on every source change.
       onPlaybackConfirmed?.();
@@ -2115,6 +2166,11 @@ export const PlayerCore = ({
         variants={variants}
         selectedVariantUri={selectedVariantUri}
         onSelectQuality={onSelectQuality}
+        qualitySources={siblingQualityOptions}
+        onSelectQualitySource={
+          onSelectStreamflixSource ? handleSelectStreamflixSource : undefined
+        }
+        currentResolutionLabel={detectedResolutionLabel}
         aspect={aspect}
         onSelectAspect={setAspect}
         playbackRate={playbackRate}

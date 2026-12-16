@@ -20,6 +20,9 @@ import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
 import { ExplorePlatformsScreen } from '@/src/screens/ExplorePlatformsScreen';
 import { ProviderDetailScreen } from '@/src/screens/ProviderDetailScreen';
+import { MangaHomeScreen } from '@/src/screens/MangaHomeScreen';
+import { MangaDetailScreen } from '@/src/screens/MangaDetailScreen';
+import { MangaReaderScreen } from '@/src/screens/MangaReaderScreen';
 import { AudioSettingsScreen } from '@/src/screens/AudioSettingsScreen';
 import { SubtitleSettingsScreen } from '@/src/screens/SubtitleSettingsScreen';
 import { ServerSettingsScreen } from '@/src/screens/ServerSettingsScreen';
@@ -179,6 +182,9 @@ export const AppNavigator = () => {
         <Stack.Screen name="ViewMore" component={ViewMoreScreen} />
         <Stack.Screen name="ExplorePlatforms" component={ExplorePlatformsScreen} />
         <Stack.Screen name="ProviderDetail" component={ProviderDetailScreen} />
+        <Stack.Screen name="MangaHome" component={MangaHomeScreen} />
+        <Stack.Screen name="MangaDetail" component={MangaDetailScreen} />
+        <Stack.Screen name="MangaReader" component={MangaReaderScreen} />
         <Stack.Screen name="AudioSettings" component={AudioSettingsScreen} />
         <Stack.Screen
           name="SubtitleSettings"

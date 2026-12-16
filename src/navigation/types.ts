@@ -5,6 +5,7 @@ import type {
   LiveStream,
 } from '@/src/services/DaddyLiveService';
 import type { StreamingProviderId } from '@/src/config/streamingProviders';
+import type { MangaChapter, MangaItem } from '@/src/services/MangaService';
 import type { MediaItem } from '@/src/types';
 
 export type RootStackParamList = {
@@ -23,6 +24,17 @@ export type RootStackParamList = {
   Downloads: undefined;
   ExplorePlatforms: undefined;
   ProviderDetail: { providerId: StreamingProviderId };
+  MangaHome: undefined;
+  MangaDetail: { mangaId: string; initialManga?: MangaItem };
+  MangaReader: {
+    mangaId: string;
+    mangaTitle: string;
+    coverUrl?: string;
+    chapterId: string;
+    chapterLabel: string;
+    chapters: MangaChapter[];
+    chapterIndex: number;
+  };
   Detail: { item: MediaItem; privateVault?: boolean };
   AdultVault: undefined;
   ViewMore: { title: string; query: CategoryQuery };

@@ -80,8 +80,8 @@ describe('the shell asks for that box', () => {
     expect(home).toContain('const layout = getLayoutSize(width, height);');
     expect(home).toContain('const heroHeight = layout.height * 0.6;');
     expect(home).toContain('width={layout.width}');
-    // Every row: three ContentRow/CatalogRow call sites in this screen.
-    expect(home.match(/screenWidth=\{layout\.width\}/g)).toHaveLength(3);
+    // Every row: three ContentRow/CatalogRow + one MangaRow call site in this screen.
+    expect(home.match(/screenWidth=\{layout\.width\}/g)).toHaveLength(4);
     // No row or hero is left reading the raw window width.
     expect(home).not.toMatch(/screenWidth=\{width\}/);
     expect(home).not.toMatch(/^\s+width=\{width\}/m);

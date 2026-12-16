@@ -6,8 +6,10 @@ import { HeroBannerTV } from '@/src/components/tv/HeroBannerTV';
 import { ContentRow } from '@/src/components/ContentRow';
 import { CatalogRow } from '@/src/components/CatalogRow';
 import { GenreGrid } from '@/src/components/GenreGrid';
+import { MangaRow } from '@/src/components/MangaRow';
 import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
+import type { MangaItem } from '@/src/services/MangaService';
 import type { StreamingProvider } from '@/src/config/streamingProviders';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
 import type { HomeRow } from '@/src/hooks/useHomeData';
@@ -44,6 +46,8 @@ interface HomeScreenTVProps {
   onSelectGenre: (title: string, query: CategoryQuery) => void;
   onOpenPlatforms?: () => void;
   onSelectProvider?: (provider: StreamingProvider) => void;
+  onOpenManga?: () => void;
+  onSelectManga?: (manga: MangaItem) => void;
   /** Sidebar handle, forwarded down to `HeroBannerTV` for its Left hand-off. */
   sidebarRef?: RefObject<TVSideNavHandle | null>;
 }
@@ -93,6 +97,8 @@ export const HomeScreenTV = ({
   onSelectGenre,
   onOpenPlatforms,
   onSelectProvider,
+  onOpenManga,
+  onSelectManga,
   sidebarRef,
 }: HomeScreenTVProps) => {
   const [paneSize, setPaneSize] = useState({ width: 0, height: 0 });
@@ -192,6 +198,15 @@ export const HomeScreenTV = ({
             ) : null}
 
             <GenreGrid deviceKind="tv" onSelect={onSelectGenre} />
+
+            {onOpenManga && onSelectManga ? (
+              <MangaRow
+                deviceKind="tv"
+                screenWidth={paneSize.width}
+                onSelectManga={onSelectManga}
+                onViewAll={onOpenManga}
+              />
+            ) : null}
 
             {rows.map((row) => (
               <CatalogRow

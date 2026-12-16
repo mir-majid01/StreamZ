@@ -673,16 +673,15 @@ export const PlayerScreen = ({
           return Array.from(byId.values());
         });
       }
+      const inferredType =
+        onDemandSourceType(resolved.uri) ??
+        (resolved.kind === 'hls' &&
+        !/\.(mp4|mkv|webm|mov|avi|flv|m4v|mpd)(\?|#|$)/i.test(resolved.uri)
+          ? 'm3u8'
+          : undefined);
       finish({
         uri: resolved.uri,
-        // The player-facing hint comes from the URL, not from `resolved.kind`.
-        // `kind` is the `'hls' | 'file'` union that `DownloadService` and the
-        // party protocol consume, and both FlixQuest (`kindOf`) and Vidrock fold
-        // DASH into `'hls'` — so a `.mpd` filed as `'hls'` used to be handed to
-        // the HLS parser and failed as a malformed playlist. Same reasoning the
-        // live path now uses; progressive files still get no hint at all, so the
-        // player infers them.
-        type: onDemandSourceType(resolved.uri),
+        type: inferredType,
         headers: resolved.headers ?? playbackHeadersFor(activeServer),
       });
       setActiveStreamflixSourceId(resolved.id);

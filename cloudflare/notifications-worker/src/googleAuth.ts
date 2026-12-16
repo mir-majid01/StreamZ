@@ -32,9 +32,11 @@ export interface VerifiedFirebaseToken {
 }
 
 const PLAY_INTEGRITY_SCOPE = 'https://www.googleapis.com/auth/playintegrity';
+const IDENTITY_TOOLKIT_SCOPE = 'https://www.googleapis.com/auth/identitytoolkit';
 
 let cachedServiceToken: TokenCache | null = null;
 let cachedPlayIntegrityToken: TokenCache | null = null;
+let cachedIdentityToken: TokenCache | null = null;
 let cachedJwks: JwkCache | null = null;
 
 const encoder = new TextEncoder();
@@ -162,6 +164,19 @@ export async function getPlayIntegrityAccessToken(
     cachedPlayIntegrityToken,
   );
   return cachedPlayIntegrityToken.accessToken;
+}
+
+export async function getIdentityToolkitAccessToken(
+  env: Env,
+  fetchFn: typeof fetch = fetch,
+): Promise<string> {
+  cachedIdentityToken = await mintServiceAccountToken(
+    env,
+    IDENTITY_TOOLKIT_SCOPE,
+    fetchFn,
+    cachedIdentityToken,
+  );
+  return cachedIdentityToken.accessToken;
 }
 
 async function getFirebaseJwks(fetchFn: typeof fetch = fetch): Promise<JsonWebKeyWithKid[]> {

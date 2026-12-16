@@ -379,94 +379,6 @@ export const MusicProviderView = ({
     void Linking.openURL(provider.externalUrl).catch(() => {});
   }, [provider.externalUrl]);
 
-  if (loading && !catalog) {
-    return (
-      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-        <ActivityIndicator size="large" color={BRAND_COLOR.primary} />
-      </View>
-    );
-  }
-
-  if (catalog && !catalog.configured) {
-    return (
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={{
-          paddingHorizontal: SPACE.lg,
-          paddingTop: SPACE.md,
-          paddingBottom: bottomInset + SPACE.xxxl,
-          gap: SPACE.lg,
-        }}
-      >
-        <View
-          style={{
-            padding: SPACE.lg,
-            borderRadius: RADIUS.lg,
-            backgroundColor: SURFACE.low,
-            borderWidth: 1,
-            borderColor: BORDER_COLOR.subtle,
-            gap: SPACE.md,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: SPACE.sm }}>
-            <ShieldCheck size={16} color={BRAND_COLOR.primary} />
-            <Text
-              style={{
-                color: TEXT_COLOR.primary,
-                fontFamily: FONT.bodySemiBold,
-                fontSize: 13,
-              }}
-            >
-              External Music Platform · API Pending
-            </Text>
-          </View>
-          <Text
-            style={{
-              color: TEXT_COLOR.secondary,
-              fontFamily: FONT.body,
-              fontSize: 14,
-              lineHeight: 20,
-            }}
-          >
-            {catalog.notice ??
-              `Live artists, albums, and playlists for ${provider.name} require configured developer API credentials on the server. StreamZ never fabricates catalogs or claims playback rights it does not have.`}
-          </Text>
-          {isSafeHttpsUrl(provider.externalUrl) ? (
-            <Focusable
-              accessibilityLabel={`Open ${provider.name}`}
-              onPress={openOfficial}
-              className="rounded-xl"
-              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-            >
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: SPACE.sm,
-                  paddingVertical: 13,
-                  borderRadius: RADIUS.md,
-                  backgroundColor: BRAND_COLOR.primary,
-                }}
-              >
-                <Text
-                  style={{
-                    color: TEXT_COLOR.primary,
-                    fontFamily: FONT.bodySemiBold,
-                    fontSize: 14,
-                  }}
-                >
-                  Open {provider.name}
-                </Text>
-                <ExternalLink size={15} color={TEXT_COLOR.primary} />
-              </View>
-            </Focusable>
-          ) : null}
-        </View>
-      </ScrollView>
-    );
-  }
-
   const tracks = catalog?.tracks ?? [];
   const albums = catalog?.albums ?? [];
   const playlists = catalog?.playlists ?? [];
@@ -476,7 +388,7 @@ export const MusicProviderView = ({
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Music Search */}
+      {/* Music Search — always mounted above loading, empty, and result views */}
       <View style={{ paddingHorizontal: SPACE.lg, paddingTop: SPACE.md, marginBottom: SPACE.sm }}>
         <View
           style={{
@@ -501,6 +413,7 @@ export const MusicProviderView = ({
             autoCorrect={false}
             autoCapitalize="none"
             returnKeyType="search"
+            accessibilityLabel={`Search ${provider.name}`}
             style={{
               flex: 1,
               color: TEXT_COLOR.primary,
@@ -509,6 +422,9 @@ export const MusicProviderView = ({
               paddingVertical: 0,
             }}
           />
+          {loading && catalog ? (
+            <ActivityIndicator size="small" color={BRAND_COLOR.primary} />
+          ) : null}
           {query.length > 0 ? (
             <Focusable
               accessibilityLabel="Clear search"
@@ -522,6 +438,89 @@ export const MusicProviderView = ({
           ) : null}
         </View>
       </View>
+
+      {loading && !catalog ? (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+          <ActivityIndicator size="large" color={BRAND_COLOR.primary} />
+        </View>
+      ) : catalog && !catalog.configured ? (
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingHorizontal: SPACE.lg,
+            paddingTop: SPACE.md,
+            paddingBottom: bottomInset + SPACE.xxxl,
+            gap: SPACE.lg,
+          }}
+        >
+          <View
+            style={{
+              padding: SPACE.lg,
+              borderRadius: RADIUS.lg,
+              backgroundColor: SURFACE.low,
+              borderWidth: 1,
+              borderColor: BORDER_COLOR.subtle,
+              gap: SPACE.md,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: SPACE.sm }}>
+              <ShieldCheck size={16} color={BRAND_COLOR.primary} />
+              <Text
+                style={{
+                  color: TEXT_COLOR.primary,
+                  fontFamily: FONT.bodySemiBold,
+                  fontSize: 13,
+                }}
+              >
+                External Music Platform · API Pending
+              </Text>
+            </View>
+            <Text
+              style={{
+                color: TEXT_COLOR.secondary,
+                fontFamily: FONT.body,
+                fontSize: 14,
+                lineHeight: 20,
+              }}
+            >
+              {catalog.notice ??
+                `Live artists, albums, and playlists for ${provider.name} require configured developer API credentials on the server. StreamZ never fabricates catalogs or claims playback rights it does not have.`}
+            </Text>
+            {isSafeHttpsUrl(provider.externalUrl) ? (
+              <Focusable
+                accessibilityLabel={`Open ${provider.name}`}
+                onPress={openOfficial}
+                className="rounded-xl"
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: SPACE.sm,
+                    paddingVertical: 13,
+                    borderRadius: RADIUS.md,
+                    backgroundColor: BRAND_COLOR.primary,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: TEXT_COLOR.primary,
+                      fontFamily: FONT.bodySemiBold,
+                      fontSize: 14,
+                    }}
+                  >
+                    Open {provider.name}
+                  </Text>
+                  <ExternalLink size={15} color={TEXT_COLOR.primary} />
+                </View>
+              </Focusable>
+            ) : null}
+          </View>
+        </ScrollView>
+      ) : (
+        <>
 
       {/* Music Category Tabs */}
       <View
@@ -689,6 +688,8 @@ export const MusicProviderView = ({
             />
           }
         />
+      )}
+        </>
       )}
     </View>
   );
