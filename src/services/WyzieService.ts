@@ -76,7 +76,19 @@ class WyzieServiceImpl {
       );
     }
 
-    const url = new URL(`${this.baseUrl}/search`);
+    // `required()` yields '' for an unset env var, and `new URL('/search')`
+    // would then throw a bare `TypeError: Invalid URL` — which reads like a
+    // parsing bug rather than a missing environment variable. Name the
+    // variable instead, the same way the TMDB client does.
+    let url: URL;
+    try {
+      url = new URL(`${this.baseUrl}/search`);
+    } catch {
+      throw new WyzieError(
+        'EXPO_PUBLIC_WYZIE_BASE_URL is not a valid URL. Set it and rebuild — ' +
+          'EXPO_PUBLIC_* values are inlined into the bundle at build time.',
+      );
+    }
     url.searchParams.set('id', String(tmdbId));
     url.searchParams.set('key', this.apiKey);
     // Omit `language` to receive tracks across all languages.

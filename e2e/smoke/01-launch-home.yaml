@@ -1,0 +1,22 @@
+appId: stream.z
+name: 01 Launch and Home smoke
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "StreamZ|Continue with Google|StreamZ AI|Home"
+    timeout: 20000
+    optional: false
+# Gate must resolve to one of Login / Subscription / Blocked / Home - never stay on Splash.
+- assertNotVisible: "Preparing StreamZ"
+- takeScreenshot: launch-resolved
+# When already signed in and entitled, Home's header actions are visible.
+- runFlow:
+    when:
+      visible: "StreamZ AI"
+    commands:
+      - assertVisible: "Search"
+      - assertVisible: "Streaming Platforms"
+      - assertVisible: "Home"
+      - assertVisible: "Settings"
+      - takeScreenshot: home-smoke

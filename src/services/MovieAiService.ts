@@ -16,6 +16,15 @@ const NVIDIA_MODELS_ENDPOINT = 'https://integrate.api.nvidia.com/v1/models';
 export const DEFAULT_NVIDIA_MODEL = 'minimaxai/minimax-m3.1-flash';
 const MAX_IMAGE_BYTES = 1_500_000;
 const REQUEST_TIMEOUT_MS = 45_000;
+/**
+ * Retries for the *connection* to the shared AI endpoint, matching the budget
+ * the personal-key path has always used. Connection only: a stream that has
+ * begun emitting tokens is never re-requested, because the tokens already
+ * delivered would be duplicated.
+ */
+const STREAM_CONNECT_RETRIES = 2;
+/** First backoff step, doubling per attempt (400ms, 800ms). */
+const STREAM_RETRY_BASE_MS = 400;
 
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
@@ -426,6 +435,29 @@ const combineAbortSignals = (
   };
 };
 
+/**
+ * Sleeps between connection retries, but stops sleeping the moment the request
+ * is cancelled — a retry backoff must never outlive the user's cancel.
+ * Resolves `true` when the wait completed, `false` when it was cut short.
+ */
+const backoffBeforeRetry = async (
+  attempt: number,
+  signal: AbortSignal,
+): Promise<boolean> => {
+  const ms = STREAM_RETRY_BASE_MS * 2 ** attempt;
+  if (signal.aborted) return false;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+  return !signal.aborted;
+};
+
 const safeStripUntrusted = (raw: string, max = 320): string =>
   raw
     .replace(/<[^>]*>/g, ' ')
@@ -759,25 +791,76 @@ export async function streamMovieAi(
       throw new AiServiceError('AI backend URL must use HTTPS.', 'INSECURE_ENDPOINT', undefined, reqId);
     }
 
-    const res = await fetch(`${baseUrl}/ai-chat`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/x-ndjson',
-      },
-      body: JSON.stringify({
-        messages: history.slice(-12),
-        model: chosenModel,
-        thinkingEnabled: prefs.thinkingEnabled,
-        reasoningEffort: prefs.reasoningEffort,
-        maxTokens: prefs.maxTokens,
-        temperature: prefs.temperature,
-        enableResearch: prefs.enableResearch,
-        stream: true,
-      }),
-      signal,
+    // Bounded retry for the *initial connection* only — the same budget and
+    // backoff the personal-key path above already uses (429/502/503/504,
+    // 400ms doubling).
+    //
+    // The boundary matters more than the retry: once the NDJSON body starts
+    // streaming, tokens have already been handed to `callbacks.onDelta`, so a
+    // second request would duplicate the answer. Retrying is therefore only
+    // safe *before* the first byte is consumed, which is exactly the window
+    // this loop stays inside — it breaks the moment it gets any response.
+    //
+    // An aborted request is never retried: the caller asked for it to stop, and
+    // re-issuing it would fight the cancellation (and could resurrect a
+    // request the user cancelled).
+    const requestBody = JSON.stringify({
+      messages: history.slice(-12),
+      model: chosenModel,
+      thinkingEnabled: prefs.thinkingEnabled,
+      reasoningEffort: prefs.reasoningEffort,
+      maxTokens: prefs.maxTokens,
+      temperature: prefs.temperature,
+      enableResearch: prefs.enableResearch,
+      stream: true,
     });
+
+    let res: Response | null = null;
+    for (let attempt = 0; attempt <= STREAM_CONNECT_RETRIES; attempt += 1) {
+      try {
+        const candidate = await fetch(`${baseUrl}/ai-chat`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/x-ndjson',
+          },
+          body: requestBody,
+          signal,
+        });
+        const retryable =
+          candidate.status === 429 ||
+          candidate.status === 502 ||
+          candidate.status === 503 ||
+          candidate.status === 504;
+        if (retryable && attempt < STREAM_CONNECT_RETRIES) {
+          candidate.body?.cancel().catch(() => {});
+          if (!(await backoffBeforeRetry(attempt, signal))) break;
+          continue;
+        }
+        res = candidate;
+        break;
+      } catch (err) {
+        // Cancellation is a decision, not a failure: propagate it untouched so
+        // the caller's CANCELLED mapping still applies.
+        if (signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+          throw err;
+        }
+        if (attempt === STREAM_CONNECT_RETRIES) throw err;
+        if (!(await backoffBeforeRetry(attempt, signal))) throw err;
+      }
+    }
+
+    if (!res) {
+      // Unreachable: the loop either assigns `res` or throws. Kept so the
+      // narrowing below is honest rather than asserted.
+      throw new AiServiceError(
+        'Could not reach AI right now.',
+        'UPSTREAM_ERROR',
+        undefined,
+        reqId,
+      );
+    }
 
     if (!res.ok) {
       let msg = `AI service responded HTTP ${res.status}.`;

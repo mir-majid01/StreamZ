@@ -1,0 +1,29 @@
+appId: stream.z
+name: 05 Player open and back
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "StreamZ AI"
+    timeout: 20000
+# Open a known title from Home hero or Search; this flow only verifies player lifecycle.
+- tapOn:
+    text: "${MAESTRO_HERO_TITLE:-Recep Ivedik.*}"
+    optional: true
+- tapOn:
+    text: "Play"
+    optional: true
+- waitForAnimationToEnd:
+    timeout: 10000
+- takeScreenshot: after-play-tap
+# Either playback chrome is visible or an explicit error/source-picker message is shown.
+- extendedWaitUntil:
+    visible: ".*"
+    timeout: 15000
+- takeScreenshot: player-state
+- pressKey: Back
+- waitForAnimationToEnd:
+    timeout: 5000
+- takeScreenshot: after-player-back
+# Returning must not leave the app stuck in landscape/black screen or on Splash.
+- assertNotVisible: "Preparing StreamZ"

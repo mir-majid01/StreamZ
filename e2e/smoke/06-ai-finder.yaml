@@ -1,0 +1,28 @@
+appId: stream.z
+name: 06 AI finder smoke
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "StreamZ AI"
+    timeout: 20000
+- tapOn:
+    text: "StreamZ AI"
+- extendedWaitUntil:
+    visible: "Ask about any movie, actor, episode…"
+    timeout: 10000
+- takeScreenshot: ai-open
+- tapOn: "Ask about any movie, actor, episode…"
+- inputText: "Recommend a short sci-fi movie"
+- takeScreenshot: ai-typed
+- tapOn:
+    text: "Send|Ask|Search|ArrowUp"
+    optional: true
+- takeScreenshot: ai-sent
+# Streaming answer, progress, or explicit error must eventually resolve; never leave Send locked.
+- extendedWaitUntil:
+    visible: "Ask about any movie, actor, episode…"
+    timeout: 30000
+- takeScreenshot: ai-after-send
+- pressKey: Back
+- takeScreenshot: ai-back

@@ -83,6 +83,11 @@ import {
   ButtonSpinner,
 } from '@/components/ui/button';
 import { TrailerWebView } from '@/src/components/TrailerWebView';
+import {
+  trailerThumbnailUrl,
+  trailerToEmbed,
+  visibleTrailers,
+} from '@/src/utils/trailerPlayback';
 import { ContentCard } from '@/src/components/ContentCard';
 import { getGridColumns } from '@/src/utils/responsive';
 import {
@@ -1905,7 +1910,18 @@ export const TabButton = ({
 );
 
 export const TrailersTab = ({ videos }: { videos: VideoResult[] }) => {
-  if (!videos.length) {
+  // A trailer embed is a full Chromium WebView. Mounting one per trailer put
+  // six of them on this screen at once — the screen the app opens by default
+  // for a movie — which exhausted the native heap and stalled the UI thread
+  // (see src/utils/trailerPlayback.ts). Only the trailer the user picks is
+  // embedded; the rest are thumbnails.
+  const [selectedTrailerId, setSelectedTrailerId] = useState<string | number | null>(
+    null,
+  );
+  const listed = useMemo(() => visibleTrailers(videos), [videos]);
+  const embedded = trailerToEmbed(listed, selectedTrailerId);
+
+  if (!listed.length) {
     return (
       <Center className="py-10 px-8">
         <Text className="text-center text-muted-foreground">
@@ -1917,14 +1933,39 @@ export const TrailersTab = ({ videos }: { videos: VideoResult[] }) => {
 
   return (
     <VStack space="lg" className="px-4">
-      {videos.slice(0, 6).map((v) => (
-        <VStack key={v.id} space="sm">
-          <Text className="text-foreground">{v.name}</Text>
-          <Box className="h-48 w-full overflow-hidden rounded-md bg-card">
-            <TrailerWebView youtubeKey={v.key} preview={false} muted={false} />
-          </Box>
-        </VStack>
-      ))}
+      {listed.map((v) => {
+        const isEmbedded = embedded?.id === v.id;
+        const thumbnail = trailerThumbnailUrl(v.key);
+        return (
+          <VStack key={v.id} space="sm">
+            <Text className="text-foreground">{v.name}</Text>
+            <Box className="h-48 w-full overflow-hidden rounded-md bg-card">
+              {isEmbedded ? (
+                <TrailerWebView youtubeKey={v.key} preview={false} muted={false} />
+              ) : (
+                <Focusable
+                  accessibilityLabel={`Play trailer: ${v.name}`}
+                  onPress={() => setSelectedTrailerId(v.id)}
+                  className="h-full w-full items-center justify-center"
+                  focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+                >
+                  {thumbnail ? (
+                    <Image
+                      source={{ uri: thumbnail }}
+                      alt={v.name}
+                      resizeMode="cover"
+                      className="h-full w-full opacity-60"
+                    />
+                  ) : null}
+                  <Box className="h-12 w-12 items-center justify-center rounded-full bg-background/70">
+                    <Icon as={Play} className="text-foreground" />
+                  </Box>
+                </Focusable>
+              )}
+            </Box>
+          </VStack>
+        );
+      })}
     </VStack>
   );
 };

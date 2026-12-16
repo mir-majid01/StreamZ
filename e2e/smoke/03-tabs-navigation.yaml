@@ -1,0 +1,22 @@
+appId: stream.z
+name: 03 Bottom tabs navigation
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Home"
+    timeout: 20000
+- assertVisible: "Home"
+- assertVisible: "Live"
+- assertVisible: "Settings"
+- takeScreenshot: tabs-home
+- tapOn: "Settings"
+- extendedWaitUntil:
+    visible: "Settings"
+    timeout: 10000
+- takeScreenshot: tabs-settings
+- tapOn: "Home"
+- extendedWaitUntil:
+    visible: "StreamZ AI"
+    timeout: 10000
+- takeScreenshot: tabs-home-return

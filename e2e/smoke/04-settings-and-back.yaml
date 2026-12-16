@@ -1,0 +1,27 @@
+appId: stream.z
+name: 04 Settings and back
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Settings"
+    timeout: 20000
+- tapOn: "Settings"
+- extendedWaitUntil:
+    visible: "Settings"
+    timeout: 10000
+- takeScreenshot: settings-top
+# Scroll to the end of the settings list to expose clipping/overlap issues.
+- scrollUntilVisible:
+    element:
+      text: "Log Out|Logout|Sign Out|Disclaimer|Credits"
+    direction: DOWN
+    timeout: 20000
+- takeScreenshot: settings-bottom
+# Open a safe informational sub-screen if present, then return via system back.
+- tapOn:
+    text: "Disclaimer|Credits|History"
+    optional: true
+- takeScreenshot: settings-sub-screen
+- pressKey: Back
+- takeScreenshot: settings-back

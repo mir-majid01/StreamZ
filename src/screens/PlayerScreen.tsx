@@ -1848,7 +1848,7 @@ export const PlayerScreen = ({
             duration: 3600,
             render: ({ id }) => (
               <Toast nativeID={id} action="warning" variant="solid">
-                <ToastTitle>{claimedLanguage} audio unavailable on this title</ToastTitle>
+                <ToastTitle>{`${claimedLanguage} audio unavailable on this title`}</ToastTitle>
                 <ToastDescription>
                   The provider returned an English-only stream for this episode.
                 </ToastDescription>

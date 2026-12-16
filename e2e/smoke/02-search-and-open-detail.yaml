@@ -1,0 +1,32 @@
+appId: stream.z
+name: 02 Search and open detail
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "StreamZ AI"
+    timeout: 20000
+- tapOn:
+    id: "search-button"
+    optional: true
+- tapOn:
+    text: "Search"
+    optional: true
+- extendedWaitUntil:
+    visible: "Search movies & TV shows"
+    timeout: 10000
+- takeScreenshot: search-open
+- tapOn: "Search movies & TV shows"
+- inputText: "${MAESTRO_SEARCH_QUERY:-breaking}"
+- takeScreenshot: search-typed
+# Results render with a poster/title card, or an explicit empty/error message.
+- extendedWaitUntil:
+    visible: "No results|Nothing found|Try another|Breaking|Breaking Bad|Results"
+    timeout: 15000
+- takeScreenshot: search-results
+- tapOn:
+    text: "Breaking.*"
+    optional: true
+- takeScreenshot: detail-or-search
+- pressKey: Back
+- takeScreenshot: search-after-back

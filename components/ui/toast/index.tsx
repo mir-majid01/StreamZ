@@ -7,6 +7,7 @@ import {
 } from '@gluestack-ui/core/toast/creator';
 import { tva } from '@gluestack-ui/utils/nativewind-utils';
 import type { VariantProps } from '@gluestack-ui/utils/nativewind-utils';
+import { announceToastTitle, toastAnnouncementText } from './announcement';
 
 // ---------------------------------------------------------------------------
 // useToast hook — reads/writes the ToastProvider that GluestackUIProvider
@@ -225,8 +226,49 @@ const ToastBase = createToast({
 });
 
 const Toast = ToastBase;
-const ToastTitle = ToastBase.Title;
+
+/**
+ * The title this app renders.
+ *
+ * `createToast` wraps the title component with Gluestack's own `ToastTitle`,
+ * which announces the raw children to the screen reader. Android's
+ * `announceForAccessibility` only accepts a string, so a title built from more
+ * than one child (an array, an element) crashes the app with
+ * `Expected argument 0 of method "announceForAccessibility" to be a string,
+ * but got an object`. This wrapper announces a flattened string instead and
+ * keeps the assertive live-region semantics Gluestack applies.
+ */
+const ToastTitle = React.forwardRef<
+  React.ComponentRef<typeof RNText>,
+  IToastTitleProps
+>(function ToastTitle({ children, ...props }, ref) {
+  const announcement = toastAnnouncementText(children);
+
+  React.useEffect(() => {
+    if (!announcement) return;
+    announceToastTitle(announcement);
+  }, [announcement]);
+
+  return (
+    <ToastTitleRoot
+      ref={ref}
+      {...props}
+      accessibilityRole="alert"
+      aria-live="assertive"
+      aria-atomic="true"
+    >
+      {children}
+    </ToastTitleRoot>
+  );
+});
+
 const ToastDescription = ToastBase.Description;
+
+// `Toast.Title` must point at the same safe component, so a call site that
+// reaches for the attached sub-component cannot fall back to Gluestack's
+// announcement path. The cast only bridges the ref type Gluestack's wrapper
+// declares; both render a `Text`.
+ToastBase.Title = ToastTitle as unknown as typeof ToastBase.Title;
 
 Toast.displayName = 'Toast';
 ToastTitle.displayName = 'ToastTitle';
