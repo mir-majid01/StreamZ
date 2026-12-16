@@ -5,7 +5,10 @@ import {
   DarkTheme,
   createNavigationContainerRef,
 } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import {
+  createNativeStackNavigator,
+  type NativeStackNavigationOptions,
+} from '@react-navigation/native-stack';
 import { SplashScreen } from '@/src/screens/SplashScreen';
 import { LoginScreen } from '@/src/screens/LoginScreen';
 import { SubscriptionScreen } from '@/src/screens/SubscriptionScreen';
@@ -126,9 +129,21 @@ export const AppNavigator = () => {
   // multi-window never changed which orientation contract the stack offered. `isTVLayout` stays
   // module-scope because it is a build flag against a fixed device class.
   const appOrientation = isTVLayout || isTablet(width, height) ? 'default' : 'portrait';
+  const screenOptions = useMemo<NativeStackNavigationOptions>(
+    () => ({
+      headerShown: false,
+      animation: 'slide_from_right' as const,
+      orientation: appOrientation,
+      // Blurred stack screens (Main behind Search/Detail, Detail behind Player)
+      // stop reconciling; react-native-screens resumes them on back.
+      freezeOnBlur: true,
+    }),
+    [appOrientation],
+  );
   const syncRoute = () => {
     if (!navigationRef.isReady()) return;
-    setRouteName(navigationRef.getCurrentRoute()?.name);
+    const next = navigationRef.getCurrentRoute()?.name;
+    setRouteName((prev) => (prev === next ? prev : next));
   };
 
   useEffect(() => {
@@ -157,11 +172,7 @@ export const AppNavigator = () => {
       <PartySessionBar routeName={routeName} />
       <Stack.Navigator
         initialRouteName="Splash"
-        screenOptions={{
-          headerShown: false,
-          animation: 'slide_from_right',
-          orientation: appOrientation,
-        }}
+        screenOptions={screenOptions}
       >
         <Stack.Screen name="Splash" component={SplashScreen} options={gateOptions} />
         <Stack.Screen name="Login" component={LoginScreen} options={gateOptions} />

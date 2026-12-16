@@ -9,6 +9,7 @@ import type { VariantProps } from '@gluestack-ui/utils/nativewind-utils';
 import { UIIcon } from '@gluestack-ui/core/icon/creator';
 
 const SCOPE = 'INPUT';
+const INPUT_CONTEXT = {};
 
 const StyledUIIcon = styled(UIIcon, { className: "style" });
 
@@ -45,7 +46,7 @@ const Input = React.forwardRef<React.ComponentRef<typeof UIInput>, IInputProps>(
         ref={ref}
         {...props}
         className={inputStyle({ class: className })}
-        context={{}}
+        context={INPUT_CONTEXT}
       />
     );
   }

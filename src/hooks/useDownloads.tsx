@@ -32,6 +32,26 @@ interface DownloadsContextValue {
 
 const DownloadsContext = createContext<DownloadsContextValue | null>(null);
 
+/**
+ * Service actions are bound once at module scope: re-creating them in a
+ * `useMemo` keyed on `jobs` gave every download-progress tick fresh function
+ * identities, breaking memoized kids (`SeasonEpisodePicker` rows, callbacks
+ * depending on `getJobFor`) even when the tick concerned a different job.
+ */
+const downloadActions = {
+  getJob: DownloadService.getJob.bind(DownloadService),
+  getJobFor: (item: Pick<MediaItem, 'id' | 'media_type'>, season?: number, episode?: number) =>
+    DownloadService.getJobFor(item, season, episode),
+  enqueue: DownloadService.enqueue.bind(DownloadService),
+  pause: DownloadService.pause.bind(DownloadService),
+  resume: DownloadService.resume.bind(DownloadService),
+  cancel: DownloadService.cancel.bind(DownloadService),
+  remove: DownloadService.remove.bind(DownloadService),
+  getLocalSource: DownloadService.getLocalSource.bind(DownloadService),
+  prepareLocalPlayback: DownloadService.prepareLocalPlayback.bind(DownloadService),
+  stopLocalPlayback: DownloadService.stopLocalPlayback.bind(DownloadService),
+} satisfies Omit<DownloadsContextValue, 'jobs'>;
+
 export const DownloadsProvider = ({ children }: { children: ReactNode }) => {
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
 
@@ -43,22 +63,7 @@ export const DownloadsProvider = ({ children }: { children: ReactNode }) => {
   }, []);
 
   const value = useMemo<DownloadsContextValue>(
-    () => ({
-      jobs,
-      getJob: DownloadService.getJob.bind(DownloadService),
-      getJobFor: (item, season, episode) =>
-        DownloadService.getJobFor(item, season, episode),
-      enqueue: DownloadService.enqueue.bind(DownloadService),
-      pause: DownloadService.pause.bind(DownloadService),
-      resume: DownloadService.resume.bind(DownloadService),
-      cancel: DownloadService.cancel.bind(DownloadService),
-      remove: DownloadService.remove.bind(DownloadService),
-      getLocalSource: DownloadService.getLocalSource.bind(DownloadService),
-      prepareLocalPlayback:
-        DownloadService.prepareLocalPlayback.bind(DownloadService),
-      stopLocalPlayback:
-        DownloadService.stopLocalPlayback.bind(DownloadService),
-    }),
+    () => ({ jobs, ...downloadActions }),
     [jobs],
   );
 

@@ -1207,7 +1207,6 @@ export const ProviderDetailScreen = ({
                       initialNumToRender={4}
                       maxToRenderPerBatch={4}
                       windowSize={3}
-                      removeClippedSubviews
                       showsHorizontalScrollIndicator={false}
                       contentContainerStyle={{
                         paddingHorizontal: padding,
@@ -1255,7 +1254,6 @@ export const ProviderDetailScreen = ({
               initialNumToRender={9}
               maxToRenderPerBatch={6}
               windowSize={5}
-              removeClippedSubviews
               columnWrapperStyle={{ gap }}
               showsVerticalScrollIndicator={false}
               onEndReached={onEndReached}

@@ -118,6 +118,8 @@ const sleep = (ms: number) =>
 class TMDBServiceImpl {
   private readonly baseUrl = TMDB_CONFIG.BASE_URL;
   private readonly apiKey = TMDB_CONFIG.API_KEY;
+  /** One promise per cache key, so concurrent screens asking for the same title read it once. */
+  private readonly inFlight = new Map<string, Promise<unknown>>();
 
   /** Host only, never the query string — used so a failure can name what it could not reach. */
   private get host(): string {
@@ -140,13 +142,36 @@ class TMDBServiceImpl {
    */
   private async request<T>(path: string, params: QueryParams = {}): Promise<T> {
     const key = cacheKeyForRequest(path, params);
-    if (key) {
-      const hit = tmdbMetadataCache.get(key);
-      if (hit !== undefined) return hit as T;
-    }
-    const value = await this.requestUncached<T>(path, params);
-    if (key) tmdbMetadataCache.set(key, value);
-    return value;
+    if (!key) return this.requestUncached<T>(path, params);
+
+    const hit = tmdbMetadataCache.get(key);
+    if (hit !== undefined) return hit as T;
+
+    // Two callers asking for the same metadata before the first response lands
+    // (Hero logo + Detail images, Player drawer + Up Next) share one request.
+    const pending = this.inFlight.get(key);
+    if (pending) return pending as Promise<T>;
+
+    const promise = this.requestUncached<T>(path, params)
+      .then((value) => {
+        tmdbMetadataCache.set(key, value);
+        return value;
+      })
+      .finally(() => {
+        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
+      });
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Synchronous cache-only read for hooks that must decide their first frame
+   * without a flash of loading UI (e.g. switching back to an already-loaded season).
+   */
+  peekCached<T>(path: string, params: QueryParams = {}): T | undefined {
+    const key = cacheKeyForRequest(path, params);
+    if (!key) return undefined;
+    return tmdbMetadataCache.get(key) as T | undefined;
   }
 
   private async requestUncached<T>(path: string, params: QueryParams): Promise<T> {
@@ -529,6 +554,11 @@ class TMDBServiceImpl {
 
   getSeasonDetails(tvId: number, seasonNumber: number) {
     return this.request<SeasonDetails>(`/tv/${tvId}/season/${seasonNumber}`);
+  }
+
+  /** Cached copy of a season's episodes, or undefined when it must hit the network. */
+  getCachedSeasonDetails(tvId: number, seasonNumber: number): SeasonDetails | undefined {
+    return this.peekCached<SeasonDetails>(`/tv/${tvId}/season/${seasonNumber}`);
   }
 
   /** IMDb (+ other) external ids for a movie — used to fill a playback

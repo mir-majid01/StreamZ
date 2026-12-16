@@ -21,10 +21,11 @@ export const TMDB_CACHE_TTL_MS = 10 * 60 * 1000;
 
 /**
  * A discover page is ~60 KB of parsed JSON, so the ceiling is what bounds memory on a
- * 4 GB phone, not the TTL. Eighty entries covers a Home feed, a few details, their
- * credits/images, and still leaves room before the oldest answer is dropped.
+ * 4 GB phone, not the TTL. Home's wave-2 alone issues ~20 metadata reads, and opening a
+ * serial detail adds 8-9 more (another season per switch); 160 keeps a browsing session
+ * warm without letting the cache grow without bound.
  */
-export const TMDB_CACHE_MAX_ENTRIES = 80;
+export const TMDB_CACHE_MAX_ENTRIES = 160;
 
 /**
  * Endpoints whose answer belongs to a viewer rather than to the title: an account's
@@ -77,10 +78,10 @@ interface Timed<T> {
 }
 
 /**
- * Insertion-ordered TTL cache with a hard entry ceiling: the oldest entry is evicted
- * when the ceiling is reached, and an entry is dropped the first time it is read after
- * its deadline. Reads never return an expired value, so a stale answer cannot outlive
- * the TTL just because the app stayed open.
+ * LRU + TTL cache with a hard entry ceiling: a read refreshes an entry's recency, the
+ * least-recently-used entry is evicted when the ceiling is reached, and an entry is
+ * dropped the first time it is read after its deadline. Reads never return an expired
+ * value, so a stale answer cannot outlive the TTL just because the app stayed open.
  */
 export class BoundedTtlCache<T> {
   private readonly entries = new Map<string, Timed<T>>();
@@ -98,6 +99,10 @@ export class BoundedTtlCache<T> {
       this.entries.delete(key);
       return undefined;
     }
+    // Refresh recency: the map's iteration order is the eviction order, so a hot
+    // page (Home's trending, a re-opened show) must move to the back on read.
+    this.entries.delete(key);
+    this.entries.set(key, hit);
     return hit.value;
   }
 

@@ -519,7 +519,6 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         maxToRenderPerBatch={2}
         windowSize={5}
         updateCellsBatchingPeriod={40}
-        removeClippedSubviews
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
         scrollEventThrottle={16}

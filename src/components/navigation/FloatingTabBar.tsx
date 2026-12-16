@@ -56,17 +56,27 @@ export const FloatingTabBar = ({
 
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [trackWidth, setTrackWidth] = useState(0);
+  const keyboardOpacity = useSharedValue(1);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSub = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
-    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
+    const setHidden = (hidden: boolean) => {
+      setKeyboardVisible(hidden);
+      keyboardOpacity.value = reducedMotion
+        ? (hidden ? 0 : 1)
+        : withTiming(hidden ? 0 : 1, {
+            duration: 140,
+            easing: Easing.out(Easing.cubic),
+          });
+    };
+    const showSub = Keyboard.addListener(showEvent, () => setHidden(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setHidden(false));
     return () => {
       showSub.remove();
       hideSub.remove();
     };
-  }, []);
+  }, [keyboardOpacity, reducedMotion]);
 
   const tabCount = Math.max(state.routes.length, 1);
   const slotWidth = trackWidth > 0 ? trackWidth / tabCount : 0;
@@ -98,14 +108,21 @@ export const FloatingTabBar = ({
     };
   });
 
+  // Hide the island while the IME is up by fading this same view rather than
+  // returning null from the component. Unmounting it on `keyboardDidShow` tore
+  // down the native island + Reanimated worklets in the middle of Search <->
+  // Home transitions (with adjustResize also mutating window metrics), only to
+  // remount the full tree when `keyboardDidHide` fired during the pop transition.
+  const keyboardHideStyle = useAnimatedStyle(() => ({
+    opacity: keyboardOpacity.value,
+  }));
+
   const onTrackLayout = (e: LayoutChangeEvent) => {
     const nextWidth = e.nativeEvent.layout.width;
     if (nextWidth > 0 && nextWidth !== trackWidth) {
       setTrackWidth(nextWidth);
     }
   };
-
-  if (keyboardVisible) return null;
 
   const bottomPadding = Math.max(insets.bottom, 8) + FLOATING_TAB_BAR_MARGIN;
   const horizontalMargin = 18;
@@ -115,10 +132,13 @@ export const FloatingTabBar = ({
   );
 
   return (
-    <View
-      pointerEvents="box-none"
+    <Animated.View
+      pointerEvents={keyboardVisible ? 'none' : 'box-none'}
+      accessibilityElementsHidden={keyboardVisible}
+      importantForAccessibility={keyboardVisible ? 'no-hide-descendants' : 'auto'}
       style={[
         styles.overlayRoot,
+        keyboardHideStyle,
         {
           paddingBottom: bottomPadding,
           paddingLeft: Math.max(insets.left, 0),
@@ -218,7 +238,7 @@ export const FloatingTabBar = ({
           })}
         </View>
       </View>
-    </View>
+    </Animated.View>
   );
 };
 

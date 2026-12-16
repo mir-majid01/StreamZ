@@ -368,15 +368,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     return startPresenceHeartbeat();
   }, [decision, uid]);
 
-  const value: SessionValue = {
-    decision,
-    route: routeFor(decision),
-    user,
-    access: liveUid === uid ? live : null,
-    integrityTampered,
-    tamperReasons,
-    refresh,
-  };
+  const access = liveUid === uid ? live : null;
+  const value: SessionValue = useMemo(
+    () => ({
+      decision,
+      route: routeFor(decision),
+      user,
+      access,
+      integrityTampered,
+      tamperReasons,
+      refresh,
+    }),
+    [decision, user, access, integrityTampered, tamperReasons, refresh],
+  );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

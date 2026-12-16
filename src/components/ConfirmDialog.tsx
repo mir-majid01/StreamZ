@@ -33,6 +33,9 @@ export const ConfirmDialog = ({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) => {
+  // Closed dialogs must not leave a native Modal host mounted in every row of
+  // the Home feed (ContentRow rendered ~19 of them simultaneously).
+  if (!visible) return null;
   return (
     <Modal
       visible={visible}

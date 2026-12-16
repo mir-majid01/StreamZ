@@ -180,6 +180,15 @@ const STORAGE_KEY = 'flick.downloads';
 const SEGMENT_CONCURRENCY = 6;
 const SEGMENT_RETRIES = 3;
 const KEEPALIVE_SYNC_INTERVAL_MS = 450;
+/**
+ * Progress chunks arrive from six segment workers at once. The job map still
+ * records every byte immediately (so totals never drift), but listeners, the
+ * debounced persist, the keep-alive sync and the native notification are
+ * coalesced to this cadence. Four UI ticks a second is smooth for a percentage
+ * readout and stops a background download from re-rendering the app hundreds of
+ * times a second.
+ */
+const PROGRESS_UPDATE_INTERVAL_MS = 250;
 
 const TAG = '[DownloadService]';
 // eslint-disable-next-line no-console
@@ -313,6 +322,9 @@ class DownloadServiceImpl {
   private cancelled = new Set<string>();
   private keepAliveActive = false;
   private lastKeepAliveSyncAt = 0;
+  /** Pending trailing flush for a coalesced progress burst, keyed by job id. */
+  private progressFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastProgressFlushAt = new Map<string, number>();
 
   // -------------------------------------------------------------------------
   // Bootstrap / persistence
@@ -416,13 +428,17 @@ class DownloadServiceImpl {
     episode?: number,
   ): DownloadJob | undefined {
     const media = item.media_type ?? 'movie';
-    return Array.from(this.jobs.values()).find(
-      (j) =>
+    for (const j of this.jobs.values()) {
+      if (
         (j.item.media_type ?? 'movie') === media &&
         j.item.id === item.id &&
         j.season === season &&
-        j.episode === episode,
-    );
+        j.episode === episode
+      ) {
+        return j;
+      }
+    }
+    return undefined;
   }
 
   getLocalSource(id: string): ReactVideoSource | null {
@@ -712,6 +728,8 @@ class DownloadServiceImpl {
     } catch (e) {
       log('remove: failed to delete dir', e);
     }
+    this.clearProgressFlush(id);
+    this.lastProgressFlushAt.delete(id);
     this.jobs.delete(id);
     this.persist();
     void this.syncBackgroundKeepAlive(true);
@@ -1473,18 +1491,76 @@ class DownloadServiceImpl {
     this.keepAliveActive = started;
   }
 
+  private clearProgressFlush(id: string): void {
+    const timer = this.progressFlushTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.progressFlushTimers.delete(id);
+    }
+  }
+
+  private isProgressOnlyPatch(patch: Partial<DownloadJob>): boolean {
+    const keys = Object.keys(patch);
+    return (
+      keys.length > 0 &&
+      keys.every(
+        (key) =>
+          key === 'bytesWritten' ||
+          key === 'totalBytes' ||
+          key === 'completedSegments' ||
+          key === 'completedSegmentIndices',
+      )
+    );
+  }
+
+  private applyJobSideEffects(job: DownloadJob): void {
+    this.persist();
+    this.emit();
+    const isTerminal =
+      job.status === 'completed' ||
+      job.status === 'failed' ||
+      job.status === 'paused';
+    void this.syncBackgroundKeepAlive(isTerminal);
+    void publishJobNotification(job, {
+      nativeKeepAliveActive: this.keepAliveActive,
+    });
+  }
+
   private updateJob(id: string, patch: Partial<DownloadJob>): void {
     const current = this.jobs.get(id);
     if (!current) return;
     const next: DownloadJob = { ...current, ...patch, updatedAt: Date.now() };
     this.jobs.set(id, next);
-    this.persist();
-    this.emit();
-    const isTerminal = next.status === 'completed' || next.status === 'failed' || next.status === 'paused';
-    void this.syncBackgroundKeepAlive(isTerminal);
-    void publishJobNotification(next, {
-      nativeKeepAliveActive: this.keepAliveActive,
-    });
+
+    if (!this.isProgressOnlyPatch(patch)) {
+      this.clearProgressFlush(id);
+      this.lastProgressFlushAt.set(id, Date.now());
+      this.applyJobSideEffects(next);
+      return;
+    }
+
+    const now = Date.now();
+    const last = this.lastProgressFlushAt.get(id) ?? 0;
+    if (now - last >= PROGRESS_UPDATE_INTERVAL_MS) {
+      this.clearProgressFlush(id);
+      this.lastProgressFlushAt.set(id, now);
+      this.applyJobSideEffects(next);
+      return;
+    }
+
+    // Coalesce the burst: keep the map current (above) and schedule one trailing
+    // flush per interval so the last bytes of a job are always reported.
+    if (!this.progressFlushTimers.has(id)) {
+      const delay = Math.max(1, PROGRESS_UPDATE_INTERVAL_MS - (now - last));
+      const timer = setTimeout(() => {
+        this.progressFlushTimers.delete(id);
+        const latest = this.jobs.get(id);
+        if (!latest) return;
+        this.lastProgressFlushAt.set(id, Date.now());
+        this.applyJobSideEffects(latest);
+      }, delay);
+      this.progressFlushTimers.set(id, timer);
+    }
   }
 
   private emit(): void {

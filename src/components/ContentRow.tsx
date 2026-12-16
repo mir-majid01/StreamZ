@@ -183,7 +183,6 @@ export const ContentRow = memo(function ContentRow({
         maxToRenderPerBatch={4}
         windowSize={3}
         updateCellsBatchingPeriod={40}
-        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ paddingHorizontal: padding, gap: ROW_ITEM_GAP }}
         renderItem={renderItem}

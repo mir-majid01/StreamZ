@@ -181,7 +181,6 @@ export const HeroCarousel = memo(function HeroCarousel({
         initialNumToRender={1}
         maxToRenderPerBatch={1}
         windowSize={3}
-        removeClippedSubviews
         keyExtractor={(item) => `hero-${item.media_type ?? 'm'}-${item.id}`}
         getItemLayout={getItemLayout}
         onScrollBeginDrag={() => {

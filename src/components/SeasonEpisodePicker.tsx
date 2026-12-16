@@ -31,29 +31,35 @@ export type EpisodeDownloadState = {
   progress?: number;
 };
 
-interface SeasonEpisodePickerProps {
+/**
+ * Windowing shared by the phone and TV episode lists. Episodes are unknown in
+ * length (Indian serials and anime routinely run into the hundreds or thousands
+ * per season), so only a small window of rows — and therefore of w300 stills and
+ * Focusable/Gluestack subtrees — is realized at any moment.
+ */
+export const EPISODE_LIST_WINDOW = {
+  initialNumToRender: 6,
+  maxToRenderPerBatch: 6,
+  windowSize: 5,
+  updateCellsBatchingPeriod: 40,
+} as const;
+
+interface SeasonSelectorProps {
   seasons: Season[];
   selectedSeason: number | null;
   onSelectSeason: (seasonNumber: number) => void;
-  episodes: Episode[];
-  loadingEpisodes: boolean;
-  onPlayEpisode: (episode: Episode) => void;
-  /** Kick off / act on the per-episode download for this episode row. */
-  onDownloadEpisode?: (episode: Episode) => void;
-  /** Live download state for the given episode; `undefined` renders "idle". */
-  downloadStatusFor?: (episode: Episode) => EpisodeDownloadState | undefined;
 }
 
-export const SeasonEpisodePicker = memo(({
+/**
+ * Season dropdown + modal. Split out of the old combined picker so the episode
+ * rows can live in the screen's virtualized FlatList header/list instead of a
+ * ScrollView.
+ */
+export const SeasonSelector = memo(({
   seasons,
   selectedSeason,
   onSelectSeason,
-  episodes,
-  loadingEpisodes,
-  onPlayEpisode,
-  onDownloadEpisode,
-  downloadStatusFor,
-}: SeasonEpisodePickerProps) => {
+}: SeasonSelectorProps) => {
   const [open, setOpen] = useState(false);
 
   const selected = useMemo(
@@ -62,32 +68,33 @@ export const SeasonEpisodePicker = memo(({
   );
 
   return (
-    <VStack space="md" className="px-4">
-      <Box>
-        <Focusable
-          onPress={() => setOpen(true)}
-          className="flex-row items-center justify-between rounded-md border border-border bg-secondary px-4 py-3 w-50"
-          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-        >
-          <Text className="font-semibold text-foreground">
-            {selected?.name ?? 'Select season'}
-          </Text>
-          <Icon as={ChevronDown} className="text-foreground" />
-        </Focusable>
+    <Box className="px-4">
+      <Focusable
+        onPress={() => setOpen(true)}
+        className="flex-row items-center justify-between rounded-md border border-border bg-secondary px-4 py-3 w-50"
+        focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+      >
+        <Text className="font-semibold text-foreground">
+          {selected?.name ?? 'Select season'}
+        </Text>
+        <Icon as={ChevronDown} className="text-foreground" />
+      </Focusable>
 
-        {/*
-          Rendered as its own Modal (matching ConfirmDialog) rather than an
-          absolute-positioned sibling: an inline overlay doesn't stop the TV
-          focus engine from wandering into the rest of the (still-mounted)
-          screen behind it, so D-pad "down" could escape the list before
-          reaching the last season and the inner ScrollView would never get
-          reliable focus-driven auto-scroll. A real Modal puts the list in
-          its own native layer so it's the only focusable content while
-          open, which lets the ScrollView scroll the focused row into view
-          as expected.
-        */}
+      {/*
+        Rendered as its own Modal (matching ConfirmDialog) rather than an
+        absolute-positioned sibling: an inline overlay doesn't stop the TV
+        focus engine from wandering into the rest of the (still-mounted)
+        screen behind it, so D-pad "down" could escape the list before
+        reaching the last season and the inner ScrollView would never get
+        reliable focus-driven auto-scroll. A real Modal puts the list in
+        its own native layer so it's the only focusable content while
+        open, which lets the ScrollView scroll the focused row into view
+        as expected. Only mounted while open so a closed sheet leaves no
+        Modal host view in the tree.
+      */}
+      {open ? (
         <Modal
-          visible={open}
+          visible
           transparent
           animationType="fade"
           onRequestClose={() => setOpen(false)}
@@ -138,44 +145,37 @@ export const SeasonEpisodePicker = memo(({
             </Box>
           </Box>
         </Modal>
-      </Box>
-
-      {loadingEpisodes ? (
-        <Center className="py-10">
-          <Spinner color="#E50914" />
-        </Center>
-      ) : (
-        <VStack space="lg">
-          {episodes.map((ep) => (
-            <EpisodeRow
-              key={ep.id}
-              ep={ep}
-              dl={downloadStatusFor?.(ep)}
-              onPlayEpisode={onPlayEpisode}
-              onDownloadEpisode={onDownloadEpisode}
-            />
-          ))}
-        </VStack>
-      )}
-    </VStack>
+      ) : null}
+    </Box>
   );
 });
 
-const EpisodeRow = memo(({
+/** Row spacing that matches the old `VStack space="lg"` episode list. */
+export const EpisodeRowSeparator = memo(() => (
+  <Box style={{ height: 16 }} />
+));
+
+export const EpisodeRow = memo(({
   ep,
   dl,
   onPlayEpisode,
   onDownloadEpisode,
+  padded = false,
 }: {
   ep: Episode;
   dl: EpisodeDownloadState | undefined;
   onPlayEpisode: (episode: Episode) => void;
   onDownloadEpisode?: (episode: Episode) => void;
+  /** Phone layout wraps rows in the screen's 16dp horizontal gutter. */
+  padded?: boolean;
 }) => {
   const still = TMDBService.getImageUrl(ep.still_path, 'w300');
   // Unreleased episodes get a non-interactive row + "Coming {date}"
   // caption and no download button — there's no stream to fetch.
-  const coming = getComingSoon({ releaseDate: ep.air_date });
+  const coming = useMemo(
+    () => getComingSoon({ releaseDate: ep.air_date }),
+    [ep.air_date],
+  );
 
   const handlePlay = useCallback(() => {
     onPlayEpisode(ep);
@@ -230,7 +230,7 @@ const EpisodeRow = memo(({
     </HStack>
   );
 
-  return (
+  const row = (
     <HStack space="md" className="items-center">
       {coming.comingSoon ? (
         <Box className="flex-1 rounded-lg opacity-70">{info}</Box>
@@ -251,6 +251,8 @@ const EpisodeRow = memo(({
       )}
     </HStack>
   );
+
+  return padded ? <Box className="px-4">{row}</Box> : row;
 });
 
 const EpisodeDownloadButton = memo(({

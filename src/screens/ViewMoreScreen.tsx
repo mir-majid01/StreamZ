@@ -167,7 +167,6 @@ export const ViewMoreScreen = ({
           maxToRenderPerBatch={6}
           windowSize={5}
           updateCellsBatchingPeriod={40}
-          removeClippedSubviews
           columnWrapperStyle={{ gap }}
           contentContainerStyle={{
             gap,

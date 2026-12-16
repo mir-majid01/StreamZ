@@ -1,6 +1,10 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { View, useWindowDimensions } from 'react-native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import {
+  createBottomTabNavigator,
+  type BottomTabBarProps,
+  type BottomTabNavigationOptions,
+} from '@react-navigation/bottom-tabs';
 import {
   SafeAreaInsetsContext,
   useSafeAreaInsets,
@@ -79,25 +83,38 @@ export const TabNavigator = () => {
     mark('main-mounted');
   }, []);
 
+  const renderTabBar = useCallback(
+    (props: BottomTabBarProps) => (
+      <FloatingTabBar
+        {...props}
+        insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}
+        accessoryAbove={<PartySessionBar placement="tabs" />}
+      />
+    ),
+    [phone],
+  );
+
+  const screenOptions = useMemo<BottomTabNavigationOptions>(
+    () => ({
+      headerShown: false,
+      // Freeze blurred tabs so Home is not reconciled while Settings/Live/Search
+      // is in front; enableFreeze(true) in index.ts arms react-freeze.
+      freezeOnBlur: true,
+      // Keep icons + labels stacked vertically on portrait-locked phones even during the
+      // brief frames returning from landscape LivePlayer/Player before portrait metrics land.
+      tabBarLabelPosition: phone ? 'below-icon' : undefined,
+      tabBarActiveTintColor: BRAND_COLOR.primary,
+      tabBarInactiveTintColor: TEXT_COLOR.tertiary,
+    }),
+    [phone],
+  );
+
   return (
     <ShellInsetBoundary>
       <View style={{ flex: 1 }}>
       <Tab.Navigator
-      tabBar={(props) => (
-        <FloatingTabBar
-          {...props}
-          insets={phone ? { ...props.insets, left: 0, right: 0 } : props.insets}
-          accessoryAbove={<PartySessionBar placement="tabs" />}
-        />
-      )}
-      screenOptions={{
-        headerShown: false,
-        // Keep icons + labels stacked vertically on portrait-locked phones even during the
-        // brief frames returning from landscape LivePlayer/Player before portrait metrics land.
-        tabBarLabelPosition: phone ? 'below-icon' : undefined,
-        tabBarActiveTintColor: BRAND_COLOR.primary,
-        tabBarInactiveTintColor: TEXT_COLOR.tertiary,
-      }}
+      tabBar={renderTabBar}
+      screenOptions={screenOptions}
     >
       <Tab.Screen
         name="Home"

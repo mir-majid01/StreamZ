@@ -241,7 +241,6 @@ export const MangaRow = memo(function MangaRow({
         initialNumToRender={4}
         maxToRenderPerBatch={4}
         windowSize={3}
-        removeClippedSubviews
         contentContainerStyle={{ paddingHorizontal: padding, gap: 12 }}
         renderItem={renderItem}
       />

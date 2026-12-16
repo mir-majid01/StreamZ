@@ -32,9 +32,21 @@ export interface ShellInsets {
 export const holdVerticalInsets = (
   current: ShellInsets,
   held: ShellInsets,
-): ShellInsets => ({
-  top: current.top > 0 || held.top === 0 ? current.top : held.top,
-  bottom: current.bottom > 0 || held.bottom === 0 ? current.bottom : held.bottom,
-  left: current.left,
-  right: current.right,
-});
+): ShellInsets => {
+  const top = current.top > 0 || held.top === 0 ? current.top : held.top;
+  const bottom =
+    current.bottom > 0 || held.bottom === 0 ? current.bottom : held.bottom;
+  // Return the previous object when nothing changed: this value is fed into
+  // SafeAreaInsetsContext and every shell screen's props, so a fresh literal on
+  // every window metric tick (the IME resizing for `adjustResize`) would
+  // re-render the whole tab shell behind a pushed Search screen.
+  if (
+    top === held.top &&
+    bottom === held.bottom &&
+    current.left === held.left &&
+    current.right === held.right
+  ) {
+    return held;
+  }
+  return { top, bottom, left: current.left, right: current.right };
+};

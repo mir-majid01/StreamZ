@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentRef,
@@ -85,6 +86,11 @@ export const SearchScreen = () => {
     [leaveWithFieldReleased, navigation],
   );
 
+  const goBackWithFieldReleased = useCallback(() => {
+    leaveWithFieldReleased();
+    navigation.goBack();
+  }, [leaveWithFieldReleased, navigation]);
+
   // Load trending movies + TV once for the empty-query state.
   useEffect(() => {
     let cancelled = false;
@@ -142,15 +148,50 @@ export const SearchScreen = () => {
   const hasQuery = debouncedQuery.trim().length > 0;
   const showTrending = !hasQuery;
   const rawData = showTrending ? trending : results;
-  const data =
-    mediaFilter === 'all'
-      ? rawData
-      : rawData.filter((item) => item.media_type === mediaFilter);
+  const data = useMemo(
+    () =>
+      mediaFilter === 'all'
+        ? rawData
+        : rawData.filter((item) => item.media_type === mediaFilter),
+    [mediaFilter, rawData],
+  );
 
   const columns = getGridColumns(deviceKind);
   const padding = getHorizontalPadding(deviceKind);
   const gap = 12;
   const cardWidth = (width - padding * 2 - gap * (columns - 1)) / columns;
+
+  const columnWrapperStyle = useMemo(() => ({ gap }), [gap]);
+  const contentContainerStyle = useMemo(
+    () => ({ gap, paddingBottom: insets.bottom + 16 }),
+    [gap, insets.bottom],
+  );
+  const listHeader = useMemo(
+    () =>
+      showTrending && data.length ? (
+        <Heading size="lg" className="mb-3 text-foreground">
+          Trending now
+        </Heading>
+      ) : null,
+    [showTrending, data.length],
+  );
+  const listEmpty = useMemo(
+    () =>
+      hasQuery ? (
+        <Center className="mt-20">
+          <Text className="text-muted-foreground">
+            No results for “{debouncedQuery.trim()}”.
+          </Text>
+        </Center>
+      ) : (
+        <Center className="mt-20">
+          <Text className="text-muted-foreground">
+            Find something to watch.
+          </Text>
+        </Center>
+      ),
+    [hasQuery, debouncedQuery],
+  );
 
   const keyExtractor = useCallback(
     (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
@@ -175,7 +216,7 @@ export const SearchScreen = () => {
       <HStack space="sm" className="mb-4 items-center">
         {navigation.canGoBack() ? (
           <Focusable
-            onPress={() => navigation.goBack()}
+            onPress={goBackWithFieldReleased}
             hitSlop={12}
             className="rounded-full p-1"
           >
@@ -252,38 +293,19 @@ export const SearchScreen = () => {
           key={columns}
           numColumns={columns}
           keyExtractor={keyExtractor}
-          initialNumToRender={9}
-          maxToRenderPerBatch={6}
+          // FlatList counts rows for numColumns, so 4 renders 12 cards on the
+          // first pass instead of 27 (9 rows) mount-blocking the Search push.
+          initialNumToRender={4}
+          maxToRenderPerBatch={4}
           windowSize={5}
           updateCellsBatchingPeriod={40}
-          removeClippedSubviews
-          columnWrapperStyle={{ gap }}
-          contentContainerStyle={{ gap, paddingBottom: insets.bottom + 16 }}
+          columnWrapperStyle={columnWrapperStyle}
+          contentContainerStyle={contentContainerStyle}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
-          ListHeaderComponent={
-            showTrending && data.length ? (
-              <Heading size="lg" className="mb-3 text-foreground">
-                Trending now
-              </Heading>
-            ) : null
-          }
+          ListHeaderComponent={listHeader}
           renderItem={renderSearchCard}
-          ListEmptyComponent={
-            hasQuery ? (
-              <Center className="mt-20">
-                <Text className="text-muted-foreground">
-                  No results for “{debouncedQuery.trim()}”.
-                </Text>
-              </Center>
-            ) : (
-              <Center className="mt-20">
-                <Text className="text-muted-foreground">
-                  Find something to watch.
-                </Text>
-              </Center>
-            )
-          }
+          ListEmptyComponent={listEmpty}
         />
       )}
     </Box>

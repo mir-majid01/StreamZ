@@ -219,7 +219,6 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
         initialNumToRender={4}
         maxToRenderPerBatch={4}
         windowSize={3}
-        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{
           paddingHorizontal: padding,

@@ -230,7 +230,6 @@ export const StreamingPlatformsRow = memo(function StreamingPlatformsRow({
         maxToRenderPerBatch={4}
         windowSize={3}
         updateCellsBatchingPeriod={40}
-        removeClippedSubviews
         contentContainerStyle={{
           paddingHorizontal: padding,
           gap: PLATFORM_GAP,

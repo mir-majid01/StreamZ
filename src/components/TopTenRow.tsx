@@ -215,7 +215,6 @@ export const TopTenRow = memo(function TopTenRow({
         maxToRenderPerBatch={4}
         windowSize={3}
         updateCellsBatchingPeriod={40}
-        removeClippedSubviews
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ paddingHorizontal: padding, gap: 8 }}
         renderItem={renderItem}

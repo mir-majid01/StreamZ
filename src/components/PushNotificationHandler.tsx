@@ -33,6 +33,12 @@ export const PushNotificationHandler = ({ routeName }: Props) => {
   const { user, decision } = useSession();
   const pendingRef = useRef<NotificationTarget | null>(null);
   const handledIdRef = useRef<string | null>(null);
+  // Read the live route through a ref so `executeTarget` — and therefore the
+  // notification-response subscription below — keeps one identity across every
+  // navigation. Depending on `routeName` tore down and re-registered the native
+  // listener (and re-queried the last response) on each Main <-> Search step.
+  const routeNameRef = useRef(routeName);
+  routeNameRef.current = routeName;
 
   const registerNow = useCallback(
     (overrideToken?: string) => {
@@ -73,8 +79,9 @@ export const PushNotificationHandler = ({ routeName }: Props) => {
 
   const executeTarget = useCallback(
     async (target: NotificationTarget) => {
+      const currentRouteName = routeNameRef.current;
       const authorized = decision === 'ready' || decision === 'offlineCached';
-      if (!authorized || !routeName || routeName === 'Splash') {
+      if (!authorized || !currentRouteName || currentRouteName === 'Splash') {
         pendingRef.current = target;
         return;
       }
@@ -106,7 +113,7 @@ export const PushNotificationHandler = ({ routeName }: Props) => {
         }
       }
     },
-    [decision, navigation, routeName],
+    [decision, navigation],
   );
 
   useEffect(() => {
@@ -133,7 +140,7 @@ export const PushNotificationHandler = ({ routeName }: Props) => {
 
   useEffect(() => {
     if (pendingRef.current) void executeTarget(pendingRef.current);
-  }, [executeTarget]);
+  }, [executeTarget, routeName]);
 
   return null;
 };

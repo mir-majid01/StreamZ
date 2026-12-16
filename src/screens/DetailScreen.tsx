@@ -15,7 +15,6 @@ import Animated, {
   useSharedValue,
   runOnJS,
 } from 'react-native-reanimated';
-import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
@@ -86,7 +85,12 @@ import {
 import { TrailerWebView } from '@/src/components/TrailerWebView';
 import { ContentCard } from '@/src/components/ContentCard';
 import { getGridColumns } from '@/src/utils/responsive';
-import { SeasonEpisodePicker } from '@/src/components/SeasonEpisodePicker';
+import {
+  EPISODE_LIST_WINDOW,
+  EpisodeRow,
+  EpisodeRowSeparator,
+  SeasonSelector,
+} from '@/src/components/SeasonEpisodePicker';
 import { Focusable } from '@/src/components/Focusable';
 import { useDetailData, useSeasonEpisodes } from '@/src/hooks/useDetailData';
 import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
@@ -114,6 +118,7 @@ import type { RootStackScreenProps } from '@/src/navigation/types';
 import { BRAND } from '@/src/config/brand';
 
 const AnimatedBox = Animated.createAnimatedComponent(Box);
+const RESOLVING_DOWNLOAD_STATE: EpisodeDownloadState = { status: 'resolving' };
 
 export type Tab = 'episodes' | 'trailers' | 'similar';
 
@@ -123,7 +128,6 @@ export const DetailScreen = ({
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
   const privateVault = route.params.privateVault === true;
-  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const deviceKind = useDeviceKind();
@@ -146,13 +150,35 @@ export const DetailScreen = ({
   } = useDetailData(item, region);
   const { isInList, toggle } = useMyList();
   const { servers, activeServer } = useServers();
-  const { enqueue, getJobFor, resume, remove, pause } = useDownloads();
+  const { jobs, enqueue, getJobFor, resume, remove, pause } = useDownloads();
   const { settings: subtitleSettings } = useSubtitleSettings();
 
   const { enabled: partyEnabled, room: partyRoom } = useWatchParty();
   const [partyOpen, setPartyOpen] = useState(false);
   const [partyIntroOpen, setPartyIntroOpen] = useState(false);
-  const [selectedSeason, setSelectedSeason] = useState<number | null>(null);
+  // The chosen season is an override; until the user picks one (or if the route
+  // item changes to a show without that season) the first season is selected
+  // synchronously from `seasons` — no post-render effect waterfall between
+  // `useDetailData` resolving and `useSeasonEpisodes` starting its fetch.
+  const [seasonChoice, setSeasonChoice] = useState<{
+    itemId: number;
+    season: number;
+  } | null>(null);
+  const selectedSeasonChoice =
+    seasonChoice?.itemId === item.id ? seasonChoice.season : null;
+  const firstSeasonNumber = seasons.length > 0 ? seasons[0].season_number : null;
+  const selectedSeason =
+    selectedSeasonChoice != null &&
+    (seasons.length === 0 ||
+      seasons.some((s) => s.season_number === selectedSeasonChoice))
+      ? selectedSeasonChoice
+      : firstSeasonNumber;
+  const onSelectSeason = useCallback(
+    (seasonNumber: number) => {
+      setSeasonChoice({ itemId: item.id, season: seasonNumber });
+    },
+    [item.id],
+  );
   // TV has no "Trailers & More" tab (see DetailScreenTV), so a TV movie
   // defaults straight to "More Like This" instead of a tab that doesn't
   // exist there.
@@ -229,12 +255,6 @@ export const DetailScreen = ({
       cancelled = true;
     };
   }, [item.id, movie]);
-
-  useEffect(() => {
-    if (!movie && seasons.length && selectedSeason == null) {
-      setSelectedSeason(seasons[0].season_number);
-    }
-  }, [movie, seasons, selectedSeason]);
 
   const year = (() => {
     const d = getReleaseDate(item);
@@ -375,23 +395,24 @@ export const DetailScreen = ({
     setDownloadStreamflixSourceId(id);
   }, []);
 
+  const serversRef = useRef(servers);
+  serversRef.current = servers;
+  const selectedDownloadServerRef = useRef(selectedDownloadServer);
+  selectedDownloadServerRef.current = selectedDownloadServer;
+
   useEffect(() => {
     if (!downloadTarget) {
+      // Everything else is cleared when a download target is opened
+      // (`beginDownload` / the resolution branch below); touching it here ran
+      // on mount and on every `useServers` refresh, committing fresh arrays
+      // into a 1,800-line screen while the user was only browsing.
       setResolvingEpisodeKey(null);
-      setDownloadStreamflixSources([]);
-      setDownloadStreamflixSourceId(null);
-      setVerifiedDownloadSourceIds(new Set());
-      setDownloadAudioRenditions([]);
-      setSelectedDownloadAudioKey(null);
-      setDownloadStreamUrl(null);
-      setDownloadStreamKind(null);
-      setDownloadStreamHeaders(null);
       resolvedDownloadSourceIdRef.current = null;
       manualDownloadSourcePickRef.current = false;
       return;
     }
     const target = downloadTarget;
-    const server = selectedDownloadServer;
+    const server = selectedDownloadServerRef.current;
     const controller = new AbortController();
     let cancelled = false;
 
@@ -683,7 +704,7 @@ export const DetailScreen = ({
         );
       } catch (e) {
         if (cancelled) return;
-        const streamflixFallback = servers.find(isStreamflixServer);
+        const streamflixFallback = serversRef.current.find(isStreamflixServer);
         if (streamflixFallback && streamflixFallback.id !== server.id) {
           setDownloadServerId(streamflixFallback.id);
           return;
@@ -700,12 +721,11 @@ export const DetailScreen = ({
     };
   }, [
     downloadTarget,
-    selectedDownloadServer,
+    selectedDownloadServer.id,
     item,
     movie,
     year,
     audioSettings.preferredLanguage,
-    servers,
   ]);
 
   useEffect(() => {
@@ -937,6 +957,13 @@ export const DetailScreen = ({
     [beginDownload, getJobFor, item, resume, remove],
   );
 
+  // `DownloadService` replaces a job object only when that job changes, so a
+  // WeakMap keyed by the job gives every row a stable `dl` object. Unrelated
+  // progress ticks (another episode downloading) then leave this row memoized
+  // instead of handing it a fresh `{ status, progress }` literal every render.
+  const episodeStatusCacheRef = useRef(
+    new WeakMap<object, EpisodeDownloadState>(),
+  );
   const episodeDownloadStatus = useCallback(
     (ep: Episode): EpisodeDownloadState | undefined => {
       // Show the resolving spinner while the WebViewScraper is still hunting
@@ -945,15 +972,19 @@ export const DetailScreen = ({
         resolvingEpisodeKey ===
         `s${ep.season_number}e${ep.episode_number}`
       ) {
-        return { status: 'resolving' };
+        return RESOLVING_DOWNLOAD_STATE;
       }
       const job = getJobFor(item, ep.season_number, ep.episode_number);
       if (!job) return undefined;
+      const cached = episodeStatusCacheRef.current.get(job);
+      if (cached) return cached;
       const progress =
         job.totalSegments > 0
           ? job.completedSegments / job.totalSegments
           : undefined;
-      return { status: job.status, progress };
+      const state: EpisodeDownloadState = { status: job.status, progress };
+      episodeStatusCacheRef.current.set(job, state);
+      return state;
     },
     [getJobFor, item, resolvingEpisodeKey],
   );
@@ -980,7 +1011,10 @@ export const DetailScreen = ({
   const logoUrl = TMDBService.getImageUrl(logoPath, 'w500');
   const showTrailer = false;
 
-  const youtubeVideos = videos.filter((v) => v.site === 'YouTube');
+  const youtubeVideos = useMemo(
+    () => videos.filter((v) => v.site === 'YouTube'),
+    [videos],
+  );
 
   // "More Like This" grid with infinite scroll. Seeded from page 1 (`similar`),
   // more pages are appended as the user scrolls to the bottom.
@@ -1095,6 +1129,24 @@ export const DetailScreen = ({
     };
   });
 
+  const renderEpisode = useCallback(
+    ({ item: ep }: { item: Episode }) => (
+      <EpisodeRow
+        ep={ep}
+        dl={episodeDownloadStatus(ep)}
+        onPlayEpisode={playEpisode}
+        onDownloadEpisode={onDownloadEpisode}
+        padded
+      />
+    ),
+    [episodeDownloadStatus, playEpisode, onDownloadEpisode],
+  );
+  const episodeKeyExtractor = useCallback(
+    (ep: Episode) => `${ep.season_number}-${ep.episode_number}`,
+    [],
+  );
+  const showingEpisodes = !movie && tab === 'episodes';
+
   if (deviceKind === 'tv') {
     return (
       <>
@@ -1134,12 +1186,13 @@ export const DetailScreen = ({
         error={error}
         seasons={seasons}
         selectedSeason={selectedSeason}
-        onSelectSeason={setSelectedSeason}
+        onSelectSeason={onSelectSeason}
         episodes={episodes}
         loadingEpisodes={loadingEpisodes}
         firstEpisode={firstEpisode}
         onDownloadEpisode={privateVault ? () => undefined : onDownloadEpisode}
         episodeDownloadStatus={episodeDownloadStatus}
+        downloadJobs={jobs}
         similarItems={similarItems}
         similarLoadingMore={similarLoadingMore}
         onLoadMoreSimilar={loadMoreSimilar}
@@ -1176,50 +1229,45 @@ export const DetailScreen = ({
           setResolvingEpisodeKey(null);
         }}
       />
-      <WatchPartyIntroModal
-        visible={partyIntroOpen}
-        onContinue={() => {
-          setPartyIntroOpen(false);
-          setPartyOpen(true);
-        }}
-        onDismiss={() => setPartyIntroOpen(false)}
-      />
-      <PartyLobbyModal
-        visible={partyOpen}
-        content={
-          partyOpen
-            ? partyContentFromItem(
-                item,
-                movie ? undefined : selectedSeason ?? undefined,
-                movie ? undefined : firstEpisode?.episode_number,
-              )
-            : null
-        }
-        onPlayTogether={() => {
-          setPartyOpen(false);
-          play(
-            !movie && selectedSeason != null && firstEpisode
-              ? {
-                  season: selectedSeason,
-                  episode: firstEpisode.episode_number,
-                  label: `${getTitle(item)} — ${firstEpisode.name}`,
-                }
-              : undefined,
-          );
-        }}
-        onClose={() => setPartyOpen(false)}
-      />
+      {partyIntroOpen ? (
+        <WatchPartyIntroModal
+          visible
+          onContinue={() => {
+            setPartyIntroOpen(false);
+            setPartyOpen(true);
+          }}
+          onDismiss={() => setPartyIntroOpen(false)}
+        />
+      ) : null}
+      {partyOpen ? (
+        <PartyLobbyModal
+          visible
+          content={partyContentFromItem(
+            item,
+            movie ? undefined : selectedSeason ?? undefined,
+            movie ? undefined : firstEpisode?.episode_number,
+          )}
+          onPlayTogether={() => {
+            setPartyOpen(false);
+            play(
+              !movie && selectedSeason != null && firstEpisode
+                ? {
+                    season: selectedSeason,
+                    episode: firstEpisode.episode_number,
+                    label: `${getTitle(item)} — ${firstEpisode.name}`,
+                  }
+                : undefined,
+            );
+          }}
+          onClose={() => setPartyOpen(false)}
+        />
+      ) : null}
     </>
     );
   }
 
-  return (
-    <Box className="flex-1 bg-background">
-      <Animated.ScrollView
-        showsVerticalScrollIndicator={false}
-        onScroll={onScroll}
-        scrollEventThrottle={16}
-      >
+  const detailTop = (
+    <>
         {/* Hero */}
         <Box style={{ height: heroHeight }} className="w-full">
           {showTrailer ? (
@@ -1435,67 +1483,117 @@ export const DetailScreen = ({
             onPress={() => setTab('similar')}
           />
         </HStack>
+    </>
+  );
 
-        <Box className="mt-4">
-          {loading && (
-            <Center className="py-10">
-              <Spinner size="large" color="#E50914" />
-            </Center>
-          )}
+  return (
+    <Box className="flex-1 bg-background">
+      {showingEpisodes ? (
+        <Animated.FlatList
+          style={{ flex: 1 }}
+          data={!loading && !error ? episodes : []}
+          keyExtractor={episodeKeyExtractor}
+          renderItem={renderEpisode}
+          extraData={jobs}
+          ItemSeparatorComponent={EpisodeRowSeparator}
+          ListHeaderComponent={
+            <>
+              {detailTop}
+              <Box className="mt-4">
+                {loading && (
+                  <Center className="py-10">
+                    <Spinner size="large" color="#E50914" />
+                  </Center>
+                )}
 
-          {!loading && error && (
-            <Center className="py-10 px-8">
-              <Text className="text-center text-muted-foreground">{error}</Text>
-            </Center>
-          )}
+                {!loading && error && (
+                  <Center className="py-10 px-8">
+                    <Text className="text-center text-muted-foreground">{error}</Text>
+                  </Center>
+                )}
 
-          {!loading && !error && tab === 'episodes' && !movie && (
-            <SeasonEpisodePicker
-              seasons={seasons}
-              selectedSeason={selectedSeason}
-              onSelectSeason={setSelectedSeason}
-              episodes={episodes}
-              loadingEpisodes={loadingEpisodes}
-              onPlayEpisode={playEpisode}
-              onDownloadEpisode={onDownloadEpisode}
-              downloadStatusFor={episodeDownloadStatus}
-            />
-          )}
-
-          {!loading && !error && tab === 'trailers' && (
-            <TrailersTab videos={youtubeVideos} />
-          )}
-
-          {!loading && !error && tab === 'similar' && (
-            <VStack space="md" style={{ paddingHorizontal: gridPadding }}>
-              <Box className="flex-row flex-wrap" style={{ gap: gridGap }}>
-                {similarItems.map((i) => (
-                  <ContentCard
-                    key={`${i.media_type ?? ''}-${i.id}`}
-                    item={i}
-                    width={similarCardWidth}
-                    onPress={openSimilar}
-                  />
-                ))}
+                {!loading && !error && (
+                  <>
+                    <SeasonSelector
+                      seasons={seasons}
+                      selectedSeason={selectedSeason}
+                      onSelectSeason={onSelectSeason}
+                    />
+                    {loadingEpisodes && (
+                      <Center className="py-10">
+                        <Spinner color="#E50914" />
+                      </Center>
+                    )}
+                  </>
+                )}
               </Box>
-              {similarItems.length === 0 && (
-                <Center className="py-10 px-8">
-                  <Text className="text-center text-muted-foreground">
-                    Nothing similar found.
-                  </Text>
-                </Center>
-              )}
-              {similarLoadingMore && (
-                <Center className="py-4">
-                  <Spinner color="#E50914" />
-                </Center>
-              )}
-            </VStack>
-          )}
-        </Box>
+            </>
+          }
+          ListFooterComponent={
+            <Box style={{ height: insets.bottom + 24 }} />
+          }
+          {...EPISODE_LIST_WINDOW}
+          showsVerticalScrollIndicator={false}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+        />
+      ) : (
+        <Animated.ScrollView
+          style={{ flex: 1 }}
+          showsVerticalScrollIndicator={false}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+        >
+          {detailTop}
 
-        <Box style={{ height: insets.bottom + 24 }} />
-      </Animated.ScrollView>
+          <Box className="mt-4">
+            {loading && (
+              <Center className="py-10">
+                <Spinner size="large" color="#E50914" />
+              </Center>
+            )}
+
+            {!loading && error && (
+              <Center className="py-10 px-8">
+                <Text className="text-center text-muted-foreground">{error}</Text>
+              </Center>
+            )}
+
+            {!loading && !error && tab === 'trailers' && (
+              <TrailersTab videos={youtubeVideos} />
+            )}
+
+            {!loading && !error && tab === 'similar' && (
+              <VStack space="md" style={{ paddingHorizontal: gridPadding }}>
+                <Box className="flex-row flex-wrap" style={{ gap: gridGap }}>
+                  {similarItems.map((i) => (
+                    <ContentCard
+                      key={`${i.media_type ?? ''}-${i.id}`}
+                      item={i}
+                      width={similarCardWidth}
+                      onPress={openSimilar}
+                    />
+                  ))}
+                </Box>
+                {similarItems.length === 0 && (
+                  <Center className="py-10 px-8">
+                    <Text className="text-center text-muted-foreground">
+                      Nothing similar found.
+                    </Text>
+                  </Center>
+                )}
+                {similarLoadingMore && (
+                  <Center className="py-4">
+                    <Spinner color="#E50914" />
+                  </Center>
+                )}
+              </VStack>
+            )}
+          </Box>
+
+          <Box style={{ height: insets.bottom + 24 }} />
+        </Animated.ScrollView>
+      )}
 
       {/* Sticky header: back button always pinned; title fades/slides in
           once the user scrolls past the logo/title block below the hero. */}
@@ -1577,39 +1675,39 @@ export const DetailScreen = ({
         cast={cast}
         onClose={() => setCastSheetOpen(false)}
       />
-      <WatchPartyIntroModal
-        visible={partyIntroOpen}
-        onContinue={() => {
-          setPartyIntroOpen(false);
-          setPartyOpen(true);
-        }}
-        onDismiss={() => setPartyIntroOpen(false)}
-      />
-      <PartyLobbyModal
-        visible={partyOpen}
-        content={
-          partyOpen
-            ? partyContentFromItem(
-                item,
-                movie ? undefined : selectedSeason ?? undefined,
-                movie ? undefined : firstEpisode?.episode_number,
-              )
-            : null
-        }
-        onPlayTogether={() => {
-          setPartyOpen(false);
-          play(
-            !movie && selectedSeason != null && firstEpisode
-              ? {
-                  season: selectedSeason,
-                  episode: firstEpisode.episode_number,
-                  label: `${getTitle(item)} — ${firstEpisode.name}`,
-                }
-              : undefined,
-          );
-        }}
-        onClose={() => setPartyOpen(false)}
-      />
+      {partyIntroOpen ? (
+        <WatchPartyIntroModal
+          visible
+          onContinue={() => {
+            setPartyIntroOpen(false);
+            setPartyOpen(true);
+          }}
+          onDismiss={() => setPartyIntroOpen(false)}
+        />
+      ) : null}
+      {partyOpen ? (
+        <PartyLobbyModal
+          visible
+          content={partyContentFromItem(
+            item,
+            movie ? undefined : selectedSeason ?? undefined,
+            movie ? undefined : firstEpisode?.episode_number,
+          )}
+          onPlayTogether={() => {
+            setPartyOpen(false);
+            play(
+              !movie && selectedSeason != null && firstEpisode
+                ? {
+                    season: selectedSeason,
+                    episode: firstEpisode.episode_number,
+                    label: `${getTitle(item)} — ${firstEpisode.name}`,
+                  }
+                : undefined,
+            );
+          }}
+          onClose={() => setPartyOpen(false)}
+        />
+      ) : null}
     </Box>
   );
 };

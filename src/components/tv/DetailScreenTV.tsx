@@ -1,5 +1,6 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import {
+  FlatList,
   ImageBackground,
   useWindowDimensions,
   type NativeScrollEvent,
@@ -30,7 +31,12 @@ import { Button, ButtonIcon, ButtonText } from '@/components/ui/button';
 import { Focusable } from '@/src/components/Focusable';
 import { ContentCard } from '@/src/components/ContentCard';
 import { TitleProvidersSection } from '@/src/components/providers/ProviderBadge';
-import { SeasonEpisodePicker } from '@/src/components/SeasonEpisodePicker';
+import {
+  EPISODE_LIST_WINDOW,
+  EpisodeRow,
+  EpisodeRowSeparator,
+  SeasonSelector,
+} from '@/src/components/SeasonEpisodePicker';
 import type { ContentProviderLink } from '@/src/types';
 import {
   ActionIcon,
@@ -89,6 +95,8 @@ interface DetailScreenTVProps {
   firstEpisode?: Episode;
   onDownloadEpisode: (episode: Episode) => void;
   episodeDownloadStatus: (episode: Episode) => EpisodeDownloadState | undefined;
+  /** Changes whenever a download job updates, so visible episode rows repaint progress. */
+  downloadJobs?: readonly DownloadJob[];
   similarItems: MediaItem[];
   similarLoadingMore: boolean;
   onLoadMoreSimilar: () => void;
@@ -140,6 +148,7 @@ export const DetailScreenTV = ({
   firstEpisode,
   onDownloadEpisode,
   episodeDownloadStatus,
+  downloadJobs,
   similarItems,
   similarLoadingMore,
   onLoadMoreSimilar,
@@ -157,24 +166,59 @@ export const DetailScreenTV = ({
   const similarCardWidth =
     (width - contentPadding * 3 - gridGap * (columns - 1)) / columns;
 
+  const lastSimilarRequestHeightRef = useRef(0);
   const onScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (tab !== 'similar') return;
       const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
       const distanceToEnd =
         contentSize.height - (contentOffset.y + layoutMeasurement.height);
-      if (distanceToEnd < 400) onLoadMoreSimilar();
+      // Scroll events fire every frame (throttle 16); only ask for the next
+      // page once per distinct content height, and never while the grid is
+      // still empty/loading its first page.
+      if (
+        distanceToEnd < 400 &&
+        contentSize.height !== lastSimilarRequestHeightRef.current &&
+        similarLoadingMore === false
+      ) {
+        lastSimilarRequestHeightRef.current = contentSize.height;
+        onLoadMoreSimilar();
+      }
     },
-    [tab, onLoadMoreSimilar],
+    [tab, onLoadMoreSimilar, similarLoadingMore],
   );
 
-  return (
-    <Box className="flex-1 bg-background">
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        onScroll={onScroll}
-        scrollEventThrottle={16}
-      >
+  const playEpisode = useCallback(
+    (picked: Episode) => {
+      onPlay({
+        season: picked.season_number,
+        episode: picked.episode_number,
+        label: `${getTitle(item)} — ${picked.name}`,
+      });
+    },
+    [item, onPlay],
+  );
+
+  const renderEpisode = useCallback(
+    ({ item: ep }: { item: Episode }) => (
+      <EpisodeRow
+        ep={ep}
+        dl={episodeDownloadStatus(ep)}
+        onPlayEpisode={playEpisode}
+        onDownloadEpisode={onDownloadEpisode}
+        padded
+      />
+    ),
+    [episodeDownloadStatus, playEpisode, onDownloadEpisode],
+  );
+  const episodeKeyExtractor = useCallback(
+    (ep: Episode) => `${ep.season_number}-${ep.episode_number}`,
+    [],
+  );
+  const showingEpisodes = !movie && tab === 'episodes';
+
+  const detailTop = (
+    <>
         {/* Hero */}
         <Box style={{ height: heroHeight }} className="w-full">
           <ImageBackground
@@ -352,66 +396,112 @@ export const DetailScreenTV = ({
           />
         </HStack>
 
-        <Box className="mt-6" style={{ paddingBottom: insets.bottom + 40 }}>
-          {loading && (
-            <Center className="py-10">
-              <Spinner size="large" color="#E50914" />
-            </Center>
-          )}
 
-          {!loading && error && (
-            <Center className="py-10 px-8">
-              <Text className="text-center text-muted-foreground">{error}</Text>
-            </Center>
-          )}
+    </>
+  );
 
-          {!loading && !error && tab === 'episodes' && !movie && (
-            <SeasonEpisodePicker
-              seasons={seasons}
-              selectedSeason={selectedSeason}
-              onSelectSeason={onSelectSeason}
-              episodes={episodes}
-              loadingEpisodes={loadingEpisodes}
-              onPlayEpisode={(ep: Episode) =>
-                onPlay({
-                  season: ep.season_number,
-                  episode: ep.episode_number,
-                  label: `${getTitle(item)} — ${ep.name}`,
-                })
-              }
-              onDownloadEpisode={onDownloadEpisode}
-              downloadStatusFor={episodeDownloadStatus}
-            />
-          )}
+  return (
+    <Box className="flex-1 bg-background">
+      {showingEpisodes ? (
+        <FlatList
+          style={{ flex: 1 }}
+          data={!loading && !error ? episodes : []}
+          keyExtractor={episodeKeyExtractor}
+          renderItem={renderEpisode}
+          extraData={downloadJobs}
+          ItemSeparatorComponent={EpisodeRowSeparator}
+          ListHeaderComponent={
+            <>
+              {detailTop}
+              <Box className="mt-6" style={{ paddingBottom: 24 }}>
+                {loading && (
+                  <Center className="py-10">
+                    <Spinner size="large" color="#E50914" />
+                  </Center>
+                )}
 
-          {!loading && !error && tab === 'similar' && (
-            <VStack space="md" style={{ paddingHorizontal: contentPadding }}>
-              <Box className="flex-row flex-wrap" style={{ gap: gridGap }}>
-                {similarItems.map((i) => (
-                  <ContentCard
-                    key={`${i.media_type ?? ''}-${i.id}`}
-                    item={i}
-                    width={similarCardWidth}
-                    onPress={onPressSimilar}
-                  />
-                ))}
+                {!loading && error && (
+                  <Center className="py-10 px-8">
+                    <Text className="text-center text-muted-foreground">{error}</Text>
+                  </Center>
+                )}
+
+                {!loading && !error && (
+                  <>
+                    <SeasonSelector
+                      seasons={seasons}
+                      selectedSeason={selectedSeason}
+                      onSelectSeason={onSelectSeason}
+                    />
+                    {loadingEpisodes && (
+                      <Center className="py-10">
+                        <Spinner color="#E50914" />
+                      </Center>
+                    )}
+                  </>
+                )}
               </Box>
-              {similarItems.length === 0 && (
-                <Center className="py-10 px-8">
-                  <Text className="text-center text-muted-foreground">
-                    Nothing similar found.
-                  </Text>
-                </Center>
-              )}
-              {similarLoadingMore && (
-                <Center className="py-4">
-                  <Spinner color="#E50914" />
-                </Center>
-              )}
-            </VStack>
-          )}
-        </Box>
-      </ScrollView>
+            </>
+          }
+          ListFooterComponent={
+            <Box style={{ height: insets.bottom + 40 }} />
+          }
+          {...EPISODE_LIST_WINDOW}
+          showsVerticalScrollIndicator={false}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+        />
+      ) : (
+        <ScrollView
+          style={{ flex: 1 }}
+          showsVerticalScrollIndicator={false}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+        >
+          {detailTop}
+
+          <Box className="mt-6" style={{ paddingBottom: insets.bottom + 40 }}>
+            {loading && (
+              <Center className="py-10">
+                <Spinner size="large" color="#E50914" />
+              </Center>
+            )}
+
+            {!loading && error && (
+              <Center className="py-10 px-8">
+                <Text className="text-center text-muted-foreground">{error}</Text>
+              </Center>
+            )}
+
+            {!loading && !error && tab === 'similar' && (
+              <VStack space="md" style={{ paddingHorizontal: contentPadding }}>
+                <Box className="flex-row flex-wrap" style={{ gap: gridGap }}>
+                  {similarItems.map((i) => (
+                    <ContentCard
+                      key={`${i.media_type ?? ''}-${i.id}`}
+                      item={i}
+                      width={similarCardWidth}
+                      onPress={onPressSimilar}
+                    />
+                  ))}
+                </Box>
+                {similarItems.length === 0 && (
+                  <Center className="py-10 px-8">
+                    <Text className="text-center text-muted-foreground">
+                      Nothing similar found.
+                    </Text>
+                  </Center>
+                )}
+                {similarLoadingMore && (
+                  <Center className="py-4">
+                    <Spinner color="#E50914" />
+                  </Center>
+                )}
+              </VStack>
+            )}
+          </Box>
+        </ScrollView>
+      )}
     </Box>
   );
 };

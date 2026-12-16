@@ -37,6 +37,7 @@ const wrapPresentation = (
   onRequestClose: () => void,
   children: ReactNode,
 ) => {
+  if (!visible) return null;
   if (presentation === 'overlay') {
     if (!visible) return null;
     return (

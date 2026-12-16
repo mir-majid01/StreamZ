@@ -351,7 +351,6 @@ export const ExplorePlatformsScreen = ({
         initialNumToRender={8}
         maxToRenderPerBatch={6}
         windowSize={5}
-        removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         onScrollBeginDrag={Keyboard.dismiss}
         showsVerticalScrollIndicator={false}
