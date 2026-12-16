@@ -216,8 +216,8 @@ const toAndroidBufferConfig = (forwardBufferSeconds: number): BufferConfig => {
   return {
     minBufferMs,
     maxBufferMs: Math.max(minBufferMs * 2, 50000),
-    bufferForPlaybackMs: 2500,
-    bufferForPlaybackAfterRebufferMs: 5000,
+    bufferForPlaybackMs: 1200,
+    bufferForPlaybackAfterRebufferMs: 2500,
     cacheSizeMB: 200,
   };
 };

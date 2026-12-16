@@ -37,16 +37,16 @@ const PICK_ATLAS_TIMEOUT_MS = 3500;
 const HEXA_TIMEOUT_MS = 4000;
 const VIDLINK_TIMEOUT_MS = 4500;
 const MEOWTV_TIMEOUT_MS = 3500;
-const VIDEASY_REQUEST_TIMEOUT_MS = 2500;
+const VIDEASY_REQUEST_TIMEOUT_MS = 1500;
 const VIDZEE_KEY_TIMEOUT_MS = 2500;
 const VIDZEE_KEY_NEGATIVE_TTL_MS = 120000;
-const VIDEASY_NEGATIVE_TTL_MS = 120000;
+const VIDEASY_NEGATIVE_TTL_MS = 300000;
 const HEXA_TOKEN_TTL_MS = 8 * 60 * 1000;
 const HEXA_TOKEN_MAX_USES = 18;
 const HEXA_NEGATIVE_TTL_MS = 45000;
 const MEOWTV_TICKET_TTL_MS = 8 * 60 * 1000;
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 3000;
+const PROBE_TIMEOUT_MS = 2600;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 const DESKTOP_USER_AGENT =
@@ -228,22 +228,82 @@ const probeStreamUrl = async (
       },
       signal: controller.signal,
     });
-    // Headers received — stop reading the body right away.
-    void res.body?.cancel?.().catch(() => {});
-    controller.abort();
     if (res.ok) {
       const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
       if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+        void res.body?.cancel?.().catch(() => {});
+        controller.abort();
         return 'dead';
       }
+      const isHlsProbe =
+        contentType.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(url);
+      if (isHlsProbe && typeof res.text === 'function') {
+        const manifest = await res.text();
+        if (!manifest.includes('#EXTM3U')) {
+          controller.abort();
+          return 'dead';
+        }
+        // Check that the first complete child URI (segment or variant playlist)
+        // also answers within the probe window so proxies that emit 200
+        // headers/manifests quickly and hang on edge delivery don't win.
+        const lines = manifest.split(/\r?\n/);
+        let firstEntry: string | null = null;
+        for (let i = 0; i < lines.length; i += 1) {
+          const trimmed = lines[i].trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const isCompleteLine =
+            res.status !== 206 || i < lines.length - 1 || /\r?\n$/.test(manifest);
+          if (isCompleteLine) {
+            firstEntry = trimmed;
+          }
+          break;
+        }
+        if (firstEntry) {
+          let childUrl: string | null = null;
+          try {
+            childUrl = new URL(firstEntry, res.url || url).toString();
+          } catch {
+            childUrl = null;
+          }
+          if (childUrl && /^https?:\/\//i.test(childUrl)) {
+            const childRes = await fetch(childUrl, {
+              headers: {
+                'User-Agent': USER_AGENT,
+                Accept: '*/*',
+                Range: 'bytes=0-1023',
+                ...headers,
+              },
+              signal: controller.signal,
+            });
+            void childRes.body?.cancel?.().catch(() => {});
+            controller.abort();
+            if (
+              !childRes.ok &&
+              childRes.status !== 403 &&
+              childRes.status !== 405 &&
+              childRes.status !== 416
+            ) {
+              return 'dead';
+            }
+            return 'ok';
+          }
+        }
+        controller.abort();
+        return 'ok';
+      }
+      // Headers received on non-HLS file — stop reading the body right away.
+      void res.body?.cancel?.().catch(() => {});
+      controller.abort();
       return 'ok';
     }
+    void res.body?.cancel?.().catch(() => {});
+    controller.abort();
     if (res.status === 403 || res.status === 405 || res.status === 416) {
       return 'uncertain';
     }
     return 'dead';
   } catch (error) {
-    if (isAbortError(error)) return 'timeout';
+    if (controller.signal.aborted || isAbortError(error)) return 'timeout';
     return 'dead';
   } finally {
     clearTimeout(timer);
@@ -1232,7 +1292,8 @@ const safeList = async (
   }
 };
 
-const SECONDARY_LIST_GRACE_MS = 1200;
+const SECONDARY_LIST_GRACE_MS = 500;
+const WEAK_PRIMARY_SECONDARY_GRACE_MS = 1600;
 
 const settleWithin = <T>(
   promise: Promise<T>,
@@ -1292,11 +1353,20 @@ const listSources = async (
     throw err;
   }
 
+  const hasFastPrimary =
+    vidrock.length >= 3 ||
+    vidrock.some(
+      (s) => !/planetaryodyssey\.xyz|ngcloud\.app/i.test(s.uri),
+    );
+  const secondaryGraceMs = hasFastPrimary
+    ? SECONDARY_LIST_GRACE_MS
+    : WEAK_PRIMARY_SECONDARY_GRACE_MS;
+
   const secondaryWait =
     vidrock.length > 0
       ? settleWithin(
           Promise.all([hexaPromise, vidlinkPromise]),
-          SECONDARY_LIST_GRACE_MS,
+          secondaryGraceMs,
           [[], []] as [StreamflixSource[], StreamflixSource[]],
         )
       : Promise.all([hexaPromise, vidlinkPromise]);

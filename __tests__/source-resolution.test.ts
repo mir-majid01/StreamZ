@@ -340,6 +340,54 @@ describe('StreamflixService resilience and negative caching', () => {
     ).resolves.toBe('uncertain');
   });
 
+  it('validates HLS playlist bodies and rejects dead or stalled child segments', async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://cdn.example/good.m3u8') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/vnd.apple.mpegurl' },
+          text: async () => '#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n',
+        };
+      }
+      if (url === 'https://cdn.example/seg0.ts') {
+        return { ok: true, status: 206, body: { cancel: async () => {} } };
+      }
+      if (url === 'https://cdn.example/not-hls.m3u8') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/vnd.apple.mpegurl' },
+          text: async () => '{"error":"expired"}',
+        };
+      }
+      if (url === 'https://cdn.example/dead-child.m3u8') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/vnd.apple.mpegurl' },
+          text: async () => '#EXTM3U\n#EXTINF:6.0,\nmissing.ts\n',
+        };
+      }
+      if (url === 'https://cdn.example/missing.ts') {
+        return { ok: false, status: 404, body: { cancel: async () => {} } };
+      }
+      return { ok: false, status: 404, body: { cancel: async () => {} } };
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/good.m3u8', {}),
+    ).resolves.toBe('ok');
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/not-hls.m3u8', {}),
+    ).resolves.toBe('dead');
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/dead-child.m3u8', {}),
+    ).resolves.toBe('dead');
+  });
+
   it('does not block listSources on stalled Hexa/VidLink once Vidrock has a direct stream', async () => {
     jest.useFakeTimers();
     try {

@@ -121,7 +121,7 @@ const DEV_NAV_RAIL_WIDTH = 256;
  * can leave the native player in `loading` forever without ever firing an
  * error, and nothing else would fail over.
  */
-const PLAYBACK_STARTUP_BUDGET_MS = 9_000;
+const PLAYBACK_STARTUP_BUDGET_MS = 6_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
 const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 16;
