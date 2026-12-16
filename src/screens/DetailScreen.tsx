@@ -84,9 +84,13 @@ import {
 } from '@/components/ui/button';
 import { TrailerWebView } from '@/src/components/TrailerWebView';
 import {
+  commitTrailerSelection,
+  initialTrailerSelection,
+  requestTrailerSelection,
   trailerThumbnailUrl,
   trailerToEmbed,
   visibleTrailers,
+  type TrailerSelectionState,
 } from '@/src/utils/trailerPlayback';
 import { ContentCard } from '@/src/components/ContentCard';
 import { getGridColumns } from '@/src/utils/responsive';
@@ -1915,11 +1919,32 @@ export const TrailersTab = ({ videos }: { videos: VideoResult[] }) => {
   // for a movie — which exhausted the native heap and stalled the UI thread
   // (see src/utils/trailerPlayback.ts). Only the trailer the user picks is
   // embedded; the rest are thumbnails.
-  const [selectedTrailerId, setSelectedTrailerId] = useState<string | number | null>(
-    null,
+  //
+  // The selection is a two-step swap (request -> commit) so that the outgoing
+  // WebView is torn down *before* the incoming one is created. Doing both in
+  // one commit left three WebViews alive after three quick taps.
+  const [selection, setSelection] = useState<TrailerSelectionState>(
+    initialTrailerSelection,
   );
+  const { activeId, pendingId } = selection;
+
+  // Mount the queued trailer only after the outgoing embed has had time to be
+  // destroyed. A frame or two is enough for the native view removal to land;
+  // 150 ms is imperceptible next to the seconds a YouTube embed takes to load.
+  useEffect(() => {
+    if (pendingId === null) return;
+    const timer = setTimeout(() => {
+      setSelection(commitTrailerSelection);
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [pendingId]);
+
+  const onSelectTrailer = useCallback((id: string | number) => {
+    setSelection((prev) => requestTrailerSelection(prev, id));
+  }, []);
+
   const listed = useMemo(() => visibleTrailers(videos), [videos]);
-  const embedded = trailerToEmbed(listed, selectedTrailerId);
+  const embedded = trailerToEmbed(listed, activeId);
 
   if (!listed.length) {
     return (
@@ -1945,7 +1970,7 @@ export const TrailersTab = ({ videos }: { videos: VideoResult[] }) => {
               ) : (
                 <Focusable
                   accessibilityLabel={`Play trailer: ${v.name}`}
-                  onPress={() => setSelectedTrailerId(v.id)}
+                  onPress={() => onSelectTrailer(v.id)}
                   className="h-full w-full items-center justify-center"
                   focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
                 >

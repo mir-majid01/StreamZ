@@ -65,3 +65,60 @@ export function trailerToEmbed<T extends TrailerCandidate>(
   if (!match || !match.key) return null;
   return match;
 }
+
+/**
+ * Which trailer is embedded, and which one is waiting to be embedded.
+ *
+ * Switching trailers used to unmount the old embed and mount the new one in
+ * the same React commit. That is not enough: the native teardown of a
+ * Chromium WebView is asynchronous, so a second tap that lands before the
+ * first teardown completes leaves the old renderer alive while the new one is
+ * created. Measured on the device (v2.3.26), three taps one second apart
+ * left **three** WebViews alive twelve seconds later, for +84 MB RSS and
+ * +26 MB native heap over a single selection — briefly restoring the
+ * pre-fix profile this module exists to prevent.
+ *
+ * So the swap is split in two: `requestTrailerSelection` drops the active
+ * embed immediately (starting its teardown) and queues the new one, and
+ * `commitTrailerSelection` promotes the queued trailer only once the caller
+ * has waited for the teardown to land. Rapid taps collapse onto the last
+ * request, so only one WebView is ever created.
+ */
+export interface TrailerSelectionState {
+  /** The trailer currently mounted as an embed, or `null` when none is. */
+  activeId: string | number | null;
+  /** A trailer queued to be embedded once the active embed is gone. */
+  pendingId: string | number | null;
+}
+
+export function initialTrailerSelection(): TrailerSelectionState {
+  return { activeId: null, pendingId: null };
+}
+
+/**
+ * Ask for `id` to be embedded.
+ *
+ * The active embed is dropped straight away so its WebView starts tearing
+ * down; `id` is queued rather than mounted. Re-requesting the trailer that is
+ * already active is a no-op.
+ */
+export function requestTrailerSelection(
+  state: TrailerSelectionState,
+  id: string | number,
+): TrailerSelectionState {
+  if (state.activeId === id && state.pendingId === null) return state;
+  return { activeId: null, pendingId: id };
+}
+
+/**
+ * Promote the queued trailer to the active one.
+ *
+ * Only call this once the previous embed's WebView has been torn down; doing
+ * it earlier is what allowed several WebViews to coexist.
+ */
+export function commitTrailerSelection(
+  state: TrailerSelectionState,
+): TrailerSelectionState {
+  if (state.pendingId === null) return state;
+  return { activeId: state.pendingId, pendingId: null };
+}

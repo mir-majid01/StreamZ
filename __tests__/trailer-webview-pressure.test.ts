@@ -27,6 +27,9 @@ import { join } from 'path';
 
 import {
   MAX_TRAILER_EMBEDS,
+  commitTrailerSelection,
+  initialTrailerSelection,
+  requestTrailerSelection,
   trailerThumbnailUrl,
   trailerToEmbed,
   visibleTrailers,
@@ -143,9 +146,19 @@ describe('DetailScreen trailer embeds', () => {
   });
 
   it('mounts the embed only for the selected trailer', () => {
-    expect(trailersTab).toContain('selectedTrailerId');
-    expect(trailersTab).toContain('trailerToEmbed');
+    // The embed is driven by the *active* selection only — the pending one is
+    // deliberately not passed to trailerToEmbed, which is what keeps a queued
+    // trailer from ever being mounted alongside the one being torn down.
+    expect(trailersTab).toContain('trailerToEmbed(listed, activeId)');
     expect(trailersTab).toMatch(/isEmbedded\s*\?\s*\(/);
+  });
+
+  it('swaps trailers in two steps so the old embed is torn down first', () => {
+    // A single-commit swap left three WebViews alive after three quick taps.
+    expect(trailersTab).toContain('requestTrailerSelection');
+    expect(trailersTab).toContain('commitTrailerSelection');
+    // ...and the commit is deferred, not fired in the same pass.
+    expect(trailersTab).toMatch(/setTimeout\(\s*\(\)\s*=>\s*\{[\s\S]*?commitTrailerSelection/);
   });
 
   it('does not map TrailerWebView over the whole trailer list any more', () => {
@@ -285,5 +298,74 @@ describe('all six trailers stay reachable', () => {
   it('still offers fewer than six when the catalogue is smaller', () => {
     const videos = Array.from({ length: 3 }, (_, i) => trailer({ id: `v${i}` }));
     expect(visibleTrailers(videos)).toHaveLength(3);
+  });
+});
+
+/**
+ * The two-step swap.
+ *
+ * Device evidence for why it exists (v2.3.26, `docs/qa/QA_REPORT.md`): with the
+ * swap done in a single commit, three taps one second apart left **three**
+ * WebViews alive twelve seconds later — +84 MB RSS and +26 MB native heap over
+ * a single selection, because the native teardown of a Chromium WebView is
+ * asynchronous and the next one was created before the previous finished
+ * dying. These tests pin the rule the swap encodes: the outgoing embed is gone
+ * before the incoming one exists, so at most one is ever mounted.
+ */
+
+describe('rapid selection never mounts a second embed', () => {
+  const videos = [trailer({ id: 'a' }), trailer({ id: 'b' }), trailer({ id: 'c' })];
+
+  it('drops the active embed the moment a new one is requested', () => {
+    let s = requestTrailerSelection(initialTrailerSelection(), 'a');
+    s = commitTrailerSelection(s);
+    expect(s.activeId).toBe('a');
+    // Requesting another trailer tears the active one down immediately...
+    const after = requestTrailerSelection(s, 'b');
+    expect(after.activeId).toBeNull();
+    // ...so nothing is mounted at all, let alone two.
+    expect(trailerToEmbed(videos, after.activeId)).toBeNull();
+  });
+
+  it('collapses a burst of taps onto the last request', () => {
+    let s = initialTrailerSelection();
+    // Three taps inside one frame: only the final one should ever be mounted.
+    s = requestTrailerSelection(s, 'a');
+    s = requestTrailerSelection(s, 'b');
+    s = requestTrailerSelection(s, 'c');
+    expect(s.pendingId).toBe('c');
+    expect(s.activeId).toBeNull();
+    s = commitTrailerSelection(s);
+    expect(s.activeId).toBe('c');
+    // Exactly one embed, and it is the last trailer the user asked for.
+    const mounted = trailerToEmbed(videos, s.activeId);
+    expect(mounted?.id).toBe('c');
+    expect(videos.filter((v) => mounted?.id === v.id)).toHaveLength(1);
+  });
+
+  it('never leaves a pending trailer mounted alongside an active one', () => {
+    let s = requestTrailerSelection(initialTrailerSelection(), 'a');
+    s = commitTrailerSelection(s);
+    s = requestTrailerSelection(s, 'b');
+    // While the swap is in flight, at most the *pending* trailer is queued and
+    // the active one is gone — the list can therefore only ever render one.
+    expect(s.activeId).toBeNull();
+    expect(s.pendingId).toBe('b');
+    s = commitTrailerSelection(s);
+    expect(s.activeId).toBe('b');
+    expect(s.pendingId).toBeNull();
+  });
+
+  it('treats re-selecting the active trailer as a no-op', () => {
+    let s = requestTrailerSelection(initialTrailerSelection(), 'a');
+    s = commitTrailerSelection(s);
+    const before = s;
+    // No teardown is warranted when the same trailer is tapped again.
+    expect(requestTrailerSelection(s, 'a')).toEqual(before);
+  });
+
+  it('commits nothing when no trailer is queued', () => {
+    const empty = initialTrailerSelection();
+    expect(commitTrailerSelection(empty)).toEqual(empty);
   });
 });
