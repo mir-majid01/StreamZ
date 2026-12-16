@@ -115,7 +115,11 @@ export function isAllowedMangaImageUrl(rawUrl: string | null | undefined): URL |
   }
   const host = parsed.hostname.toLowerCase();
   if (host === 'uploads.mangadex.org') {
-    return parsed.pathname.startsWith('/covers/') ? parsed : null;
+    return parsed.pathname.startsWith('/covers/') ||
+      parsed.pathname.startsWith('/data/') ||
+      parsed.pathname.startsWith('/data-saver/')
+      ? parsed
+      : null;
   }
   if (host === 'cdn.readdetectiveconan.com') {
     return parsed.pathname.startsWith('/file/mangap/') ||
@@ -306,7 +310,7 @@ export function parseMangaPillCards(
   const seen = new Set<string>();
   const chunks = html.split(/(?=<a\s+href="\/manga\/[^"]+"[^>]*class="relative block")/i);
 
-  for (let i = 1; i < chunks.length; i += 1) {
+  for (let i = 0; i < chunks.length; i += 1) {
     const chunk = chunks[i].slice(0, 2600);
     const linkMatch = chunk.match(
       /^<a\s+href="\/manga\/([^"]+)"[^>]*class="relative block"[^>]*>[\s\S]*?<img[^>]+data-src="([^"]+)"/i,
@@ -419,9 +423,9 @@ async function fetchMangaPillCatalog(
   } else {
     const qs = new URLSearchParams();
     qs.set('q', '');
-    qs.set('type', category === 'webtoon' ? 'manhwa' : category === 'topRated' ? 'manga' : '');
+    qs.set('type', category === 'topRated' || category === 'webtoon' ? 'manga' : '');
     qs.set('status', category === 'topRated' ? 'finished' : '');
-    const genre = MANGAPILL_GENRES[category];
+    const genre = category === 'webtoon' ? 'Action' : MANGAPILL_GENRES[category];
     if (genre) qs.set('genre', genre);
     qs.set('page', String(page));
     targetUrl = `${MANGAPILL_BASE}/search?${qs.toString()}`;
@@ -632,6 +636,58 @@ export async function getMangaTitleRelay(
   return { item: json.data ? mapMangaDexEntity(json.data, origin) : null };
 }
 
+const normalizeCompareTitle = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+async function findMangaPillMatch(
+  titles: string[],
+  origin: string,
+  fetchFn: typeof fetch,
+): Promise<RelayMangaItem | null> {
+  const candidates = titles
+    .map((t) => t.trim())
+    .filter((t, i, arr) => t.length >= 2 && arr.indexOf(t) === i);
+
+  for (const query of candidates) {
+    try {
+      const qs = new URLSearchParams({ q: query, type: 'manga', page: '1' });
+      const res = await fetchWithTimeout(
+        `${MANGAPILL_BASE}/search?${qs.toString()}`,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
+            Accept: 'text/html',
+          },
+        },
+        UPSTREAM_TIMEOUT_MS,
+        fetchFn,
+      );
+      if (!res.ok) continue;
+      const parsed = parseMangaPillCards(await res.text(), origin);
+      if (parsed.items.length === 0) continue;
+      const normTarget = normalizeCompareTitle(query);
+      const nonNovel = parsed.items.filter((i) => !/\bnovel\b/i.test(i.title));
+      const pool = nonNovel.length > 0 ? nonNovel : parsed.items;
+      const exact = pool.find((i) => normalizeCompareTitle(i.title) === normTarget);
+      if (exact) return exact;
+      const contains = pool.find(
+        (i) =>
+          normalizeCompareTitle(i.title).includes(normTarget) ||
+          normTarget.includes(normalizeCompareTitle(i.title)),
+      );
+      if (contains) return contains;
+      if (pool.length === 1) return pool[0];
+    } catch {
+      // Ignore individual backup lookup failures
+    }
+  }
+  return null;
+}
+
 export async function getMangaChaptersRelay(
   opts: {
     mangaId: string;
@@ -639,6 +695,8 @@ export async function getMangaChaptersRelay(
     order?: 'asc' | 'desc';
     offset?: number;
     limit?: number;
+    title?: string;
+    altTitle?: string;
     origin: string;
   },
   fetchFn: typeof fetch = fetch,
@@ -687,60 +745,93 @@ export async function getMangaChaptersRelay(
   qs.append('contentRating[]', 'safe');
   qs.append('contentRating[]', 'suggestive');
 
-  const res = await fetchWithTimeout(
-    `${MANGADEX_API}/manga/${encodeURIComponent(id)}/feed?${qs.toString()}`,
-    { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } },
-    UPSTREAM_TIMEOUT_MS,
-    fetchFn,
-  );
-  if (!res.ok) throw new Error(`MangaDex HTTP ${res.status}`);
-  const json = (await res.json()) as {
-    data?: Array<{
-      id?: string;
-      attributes?: {
-        chapter?: string | null;
-        volume?: string | null;
-        title?: string | null;
-        translatedLanguage?: string;
-        pages?: number;
-        externalUrl?: string | null;
-        readableAt?: string | null;
-      };
-      relationships?: Array<{ type?: string; attributes?: { name?: string } }>;
-    }>;
-    total?: number;
-  };
-
-  const chapters: RelayMangaChapter[] = [];
-  for (const row of json.data ?? []) {
-    if (!row.id || !row.attributes) continue;
-    const ext =
-      typeof row.attributes.externalUrl === 'string' &&
-      /^https:\/\//i.test(row.attributes.externalUrl.trim())
-        ? row.attributes.externalUrl.trim()
-        : null;
-    const pages = typeof row.attributes.pages === 'number' ? row.attributes.pages : 0;
-    if (pages <= 0 && !ext) continue;
-    const groupRel = row.relationships?.find(
-      (r) => r.type === 'scanlation_group' && r.attributes?.name,
+  let chapters: RelayMangaChapter[] = [];
+  let total = 0;
+  let dataCount = 0;
+  try {
+    const res = await fetchWithTimeout(
+      `${MANGADEX_API}/manga/${encodeURIComponent(id)}/feed?${qs.toString()}`,
+      { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } },
+      UPSTREAM_TIMEOUT_MS,
+      fetchFn,
     );
-    chapters.push({
-      id: row.id,
-      chapter: row.attributes.chapter ?? null,
-      volume: row.attributes.volume ?? null,
-      title: row.attributes.title?.trim() ?? '',
-      translatedLanguage: row.attributes.translatedLanguage ?? lang,
-      pages,
-      externalUrl: ext,
-      scanlationGroup: groupRel?.attributes?.name?.trim() || undefined,
-      readableAt: row.attributes.readableAt ?? null,
-    });
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: Array<{
+          id?: string;
+          attributes?: {
+            chapter?: string | null;
+            volume?: string | null;
+            title?: string | null;
+            translatedLanguage?: string;
+            pages?: number;
+            externalUrl?: string | null;
+            readableAt?: string | null;
+          };
+          relationships?: Array<{ type?: string; attributes?: { name?: string } }>;
+        }>;
+        total?: number;
+      };
+      dataCount = json.data?.length ?? 0;
+      for (const row of json.data ?? []) {
+        if (!row.id || !row.attributes) continue;
+        const ext =
+          typeof row.attributes.externalUrl === 'string' &&
+          /^https:\/\//i.test(row.attributes.externalUrl.trim())
+            ? row.attributes.externalUrl.trim()
+            : null;
+        const pages = typeof row.attributes.pages === 'number' ? row.attributes.pages : 0;
+        if (pages <= 0 && !ext) continue;
+        const groupRel = row.relationships?.find(
+          (r) => r.type === 'scanlation_group' && r.attributes?.name,
+        );
+        chapters.push({
+          id: row.id,
+          chapter: row.attributes.chapter ?? null,
+          volume: row.attributes.volume ?? null,
+          title: row.attributes.title?.trim() ?? '',
+          translatedLanguage: row.attributes.translatedLanguage ?? lang,
+          pages,
+          externalUrl: ext,
+          scanlationGroup: groupRel?.attributes?.name?.trim() || undefined,
+          readableAt: row.attributes.readableAt ?? null,
+        });
+      }
+      total = typeof json.total === 'number' ? json.total : chapters.length;
+    }
+  } catch {
+    // Fall through to title backup if MangaDex feed failed
   }
-  const total = typeof json.total === 'number' ? json.total : chapters.length;
+
+  const hasReadable = chapters.some((c) => c.pages > 0 && !c.externalUrl);
+  if (!hasReadable && lang === 'en' && (opts.title || opts.altTitle)) {
+    const backup = await findMangaPillMatch(
+      [opts.altTitle ?? '', opts.title ?? ''],
+      opts.origin,
+      fetchFn,
+    );
+    if (backup) {
+      const backupRes = await getMangaChaptersRelay(
+        {
+          mangaId: backup.id,
+          language: lang,
+          order,
+          offset,
+          limit,
+          origin: opts.origin,
+        },
+        fetchFn,
+      );
+      if (backupRes.chapters.length > 0) {
+        return backupRes;
+      }
+    }
+  }
+
   return {
     chapters,
     total,
-    hasMore: offset + (json.data?.length ?? 0) < total,
+    hasMore: offset + dataCount < total,
   };
 }
 

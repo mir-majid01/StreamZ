@@ -96,6 +96,8 @@ export const MangaDetailScreen = ({
         language,
         order: sortOrder,
         limit: 100,
+        title: manga?.title,
+        altTitle: manga?.altTitle,
       });
       setChapters(res.chapters);
     } catch {
@@ -103,7 +105,7 @@ export const MangaDetailScreen = ({
     } finally {
       setChaptersLoading(false);
     }
-  }, [mangaId, language, sortOrder]);
+  }, [mangaId, language, sortOrder, manga?.title, manga?.altTitle]);
 
   useEffect(() => {
     void loadChapters();

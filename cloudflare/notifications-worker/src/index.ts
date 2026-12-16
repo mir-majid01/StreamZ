@@ -1401,6 +1401,8 @@ export default {
             order: url.searchParams.get('order') === 'desc' ? 'desc' : 'asc',
             offset: Number(url.searchParams.get('offset') ?? 0),
             limit: Number(url.searchParams.get('limit') ?? 80),
+            title: url.searchParams.get('title') ?? undefined,
+            altTitle: url.searchParams.get('altTitle') ?? undefined,
             origin: url.origin,
           });
           return json(result, 200, { 'Cache-Control': 'public, max-age=300' });

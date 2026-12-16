@@ -458,6 +458,8 @@ export const fetchMangaChapters = async (
     order?: 'asc' | 'desc';
     offset?: number;
     limit?: number;
+    title?: string;
+    altTitle?: string;
   } = {},
   signal?: AbortSignal,
 ): Promise<MangaChapterListResponse> => {
@@ -467,8 +469,17 @@ export const fetchMangaChapters = async (
   const lang = (options.language ?? 'en').trim() || 'en';
 
   try {
+    const workerQs = new URLSearchParams({
+      id: mangaId,
+      lang,
+      order,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (options.title?.trim()) workerQs.set('title', options.title.trim());
+    if (options.altTitle?.trim()) workerQs.set('altTitle', options.altTitle.trim());
     const workerRes = await mangaWorkerFetchJson<Partial<MangaChapterListResponse>>(
-      `/manga/chapters?id=${encodeURIComponent(mangaId)}&lang=${encodeURIComponent(lang)}&order=${order}&offset=${offset}&limit=${limit}`,
+      `/manga/chapters?${workerQs.toString()}`,
       signal,
     );
     if (Array.isArray(workerRes?.chapters)) {

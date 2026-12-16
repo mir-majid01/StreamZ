@@ -1772,5 +1772,49 @@ test('mangaRelay allows only verified CDN images, falls back from MangaDex to Ma
   );
   assert.equal(imgRes.status, 200);
   assert.equal(imgRes.headers.get('content-type'), 'image/jpeg');
+
+  // External-only MangaDex chapter feed falls back to readable MangaPill chapters by title
+  const dmcaFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/manga/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/feed?')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'ext-only-1',
+              attributes: {
+                chapter: '1',
+                pages: 0,
+                externalUrl: 'https://www.webnovel.com/test',
+                translatedLanguage: 'en',
+              },
+            },
+          ],
+          total: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (s.startsWith('https://mangapill.com/search?q=Sousou+no+Frieren')) {
+      return new Response(
+        `<a href="/manga/1/berserk" class="relative block"><figure><img data-src="https://cdn.readdetectiveconan.com/file/mangapill/i/1.jpeg" /></figure></a><div class="flex flex-col justify-end"><a href="/manga/1/berserk" class="mb-2"><div class="mt-3 font-black">Sousou no Frieren</div></a></div>`,
+        { status: 200 },
+      );
+    }
+    return relayFetch(url);
+  };
+  const rescued = await getMangaChaptersRelay(
+    {
+      mangaId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      language: 'en',
+      order: 'asc',
+      title: 'Frieren',
+      altTitle: 'Sousou no Frieren',
+      origin: mockOrigin,
+    },
+    dmcaFetch,
+  );
+  assert.equal(rescued.chapters.length, 2);
+  assert.equal(rescued.chapters[0].id, 'mp:chapters/1-10001000/berserk-chapter-1');
 });
 
