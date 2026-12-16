@@ -108,19 +108,7 @@ export const SearchScreen = () => {
       .finally(() => {
         if (!cancelled) setTrendingLoading(false);
       });
-    const keyExtractor = useCallback(
-    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
-    [],
-  );
-
-  const renderSearchCard = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
-  );
-
-  return () => {
+    return () => {
       cancelled = true;
     };
   }, []);
@@ -146,19 +134,7 @@ export const SearchScreen = () => {
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    const keyExtractor = useCallback(
-    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
-    [],
-  );
-
-  const renderSearchCard = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
-  );
-
-  return () => {
+    return () => {
       cancelled = true;
     };
   }, [debouncedQuery]);
@@ -236,19 +212,7 @@ export const SearchScreen = () => {
           ] as const
         ).map(([key, label]) => {
           const active = mediaFilter === key;
-          const keyExtractor = useCallback(
-    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
-    [],
-  );
-
-  const renderSearchCard = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
-  );
-
-  return (
+          return (
             <Focusable
               key={key}
               onPress={() => setMediaFilter(key)}

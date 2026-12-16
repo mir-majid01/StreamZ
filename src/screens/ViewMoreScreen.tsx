@@ -78,19 +78,7 @@ export const ViewMoreScreen = ({
       .catch(() => {
         if (!cancelled) setRemoteMatches(null);
       });
-    const openDetail = useCallback(
-    (item: MediaItem) => navigation.push('Detail', { item }),
-    [navigation],
-  );
-
-  const renderGridItem = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
-  );
-
-  return () => {
+    return () => {
       cancelled = true;
     };
   }, [debouncedFilter]);

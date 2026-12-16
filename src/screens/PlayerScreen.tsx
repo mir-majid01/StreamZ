@@ -121,10 +121,10 @@ const DEV_NAV_RAIL_WIDTH = 256;
  * can leave the native player in `loading` forever without ever firing an
  * error, and nothing else would fail over.
  */
-const PLAYBACK_STARTUP_BUDGET_MS = 7_000;
+const PLAYBACK_STARTUP_BUDGET_MS = 9_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
-const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 12;
+const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 16;
 
 /** How many WebView servers to race concurrently during Smart Play failover. */
 const WEBVIEW_RACE_CONCURRENCY = 3;
@@ -909,6 +909,7 @@ export const PlayerScreen = ({
         const owedAPatientTurn: StreamflixSource[] = [];
         const timedOutExtractors = new Set<string>();
         let fallbackUncertainDirect: StreamflixSource | null = null;
+        let fallbackTimeoutDirect: StreamflixSource | null = null;
         let cursor = 0;
 
         while (cursor < order.length) {
@@ -958,6 +959,8 @@ export const PlayerScreen = ({
                   deadDirectIds.add(candidate.id);
                 } else if (status === 'uncertain' && !fallbackUncertainDirect) {
                   fallbackUncertainDirect = candidate;
+                } else if (status === 'timeout' && !fallbackTimeoutDirect) {
+                  fallbackTimeoutDirect = candidate;
                 }
                 return { status: 'miss' };
               },
@@ -1133,9 +1136,10 @@ export const PlayerScreen = ({
           cursor = end;
         }
 
-        if (fallbackUncertainDirect && !cancelled && !resolvedRef.current) {
+        const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;
+        if (directFallback && !cancelled && !resolvedRef.current) {
           setTryingStreamflixSource(null);
-          playResolvedSourceRef.current(fallbackUncertainDirect);
+          playResolvedSourceRef.current(directFallback);
           return;
         }
 
@@ -1483,6 +1487,7 @@ export const PlayerScreen = ({
     setTriedServerIds(new Set());
     listedCacheRef.current = null;
     resetTriedStreamflix();
+    StreamflixService.resetTransientCaches();
     setPreferredStreamflixSourceId(null);
     setStreamflixSources([]);
     setFallbackDubSources([]);

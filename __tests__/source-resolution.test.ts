@@ -284,6 +284,16 @@ describe('StreamflixService resilience and negative caching', () => {
 
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('StreamflixService.isExtractorUnavailable(current.extractor)');
+    expect(player).toContain("} else if (status === 'timeout' && !fallbackTimeoutDirect) {");
+    expect(player).toContain('const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;');
+    expect(player).toContain('StreamflixService.resetTransientCaches();');
+
+    const serversHook = readFileSync(resolve(ROOT, 'src/hooks/useServers.tsx'), 'utf8');
+    const deadBlock = serversHook.slice(
+      serversHook.indexOf('const DEAD_UPSTREAM_SERVER_IDS'),
+      serversHook.indexOf('const EXTRA_BUILTIN_WEBVIEW_SERVERS'),
+    );
+    expect(deadBlock).not.toContain("'screenscape'");
   });
 
   it('classifies stream URL probe responses without holding dead CDNs', async () => {

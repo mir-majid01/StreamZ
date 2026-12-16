@@ -176,20 +176,16 @@ const isLegacyMoviebox = (server: { id?: string; resolver?: string }) =>
   server.id === 'moviebox' || server.resolver === 'moviebox';
 
 /**
- * Upstream built-in servers whose domains no longer resolve or consistently fail
- * connectivity/origin checks (`vidsrc.sbs`, `www.cineplay.to`,
- * `player.videasy.to`, `cinejoy.to`, `www.rivestream.app`, `screenscape.me`,
- * `vidsrc.cc`). Excluding them prevents 15-20s stalls per dead batch during
- * Smart Play WebView failover.
+ * Upstream built-in servers whose domains no longer resolve (`vidsrc.sbs`,
+ * `www.cineplay.to`, `player.videasy.to`) or redirect title embeds to a generic
+ * homepage (`cinejoy.to` -> `cinejoy.pk/`). Excluding them prevents 20s waits
+ * and homepage trailer/wrong-movie matches during Smart Play failover.
  */
 const DEAD_UPSTREAM_SERVER_IDS = new Set([
   'vidsrc',
-  'vidsrc-cc',
   'cineplay',
   'videasy',
   'cinejoy',
-  'rive',
-  'screenscape',
 ]);
 
 /**
@@ -207,7 +203,26 @@ const EXTRA_BUILTIN_WEBVIEW_SERVERS: readonly PlaybackServer[] = [
     tvUrlPattern: '{url}/tv/{tmdbId}/{season}/{episode}?autoplay=true',
     scraperTimeoutSeconds: 20,
   },
+  {
+    id: 'vidsrc-cc',
+    name: 'VidSrc CC',
+    url: 'https://vidsrc.cc',
+    builtIn: true,
+    movieUrlPattern: '{url}/v2/embed/movie/{tmdbId}?autoPlay=true',
+    tvUrlPattern: '{url}/v2/embed/tv/{tmdbId}/{season}/{episode}?autoPlay=true',
+    scraperTimeoutSeconds: 20,
+  },
 ];
+
+const WEBVIEW_PRIORITY_ORDER = new Map<string, number>([
+  ['vidlink', 0],
+  ['vidfast', 1],
+  ['cinesrc', 2],
+  ['screenscape', 3],
+  ['vixsrc', 4],
+  ['vidsrc-cc', 5],
+  ['rive', 6],
+]);
 
 const withLocalResolvers = (
   list: PlaybackServer[],
@@ -225,7 +240,11 @@ const withLocalResolvers = (
   const webview = [
     ...remoteWebview,
     ...EXTRA_BUILTIN_WEBVIEW_SERVERS.filter((s) => !existingIds.has(s.id)),
-  ];
+  ].sort((a, b) => {
+    const pa = WEBVIEW_PRIORITY_ORDER.get(a.id) ?? 50;
+    const pb = WEBVIEW_PRIORITY_ORDER.get(b.id) ?? 50;
+    return pa - pb;
+  });
   const takenNames = new Set([
     STREAMFLIX_SERVER.name,
     ...webview.map((s) => s.name),
