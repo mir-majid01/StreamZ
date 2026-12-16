@@ -852,14 +852,22 @@ export async function streamMovieAi(
     }
 
     if (!res) {
-      // Unreachable: the loop either assigns `res` or throws. Kept so the
-      // narrowing below is honest rather than asserted.
-      throw new AiServiceError(
-        'Could not reach AI right now.',
-        'UPSTREAM_ERROR',
-        undefined,
-        reqId,
-      );
+      // The loop can only reach here without a response when a cancellation cut
+      // the backoff short — `backoffBeforeRetry` returns false only when the
+      // signal is aborted, and every other exit either assigns `res` or throws.
+      //
+      // Name that explicitly instead of falling through to generic copy. Relying
+      // on the function-level catch to re-map it meant a cancel could surface as
+      // an upstream failure the moment that outer handler changed, and a test
+      // that only checks "it threw an AiServiceError" cannot tell the two apart.
+      if (opts?.signal?.aborted) {
+        throw new AiServiceError('Generation stopped.', 'CANCELLED', undefined, reqId);
+      }
+      // Otherwise the request timeout aborted the combined signal; the caller's
+      // own signal is untouched, so map it to TIMEOUT rather than CANCELLED.
+      const timedOut = new Error('The request timed out.');
+      timedOut.name = 'AbortError';
+      throw timedOut;
     }
 
     if (!res.ok) {

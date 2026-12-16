@@ -258,7 +258,7 @@ describe('shared AI endpoint connection retry', () => {
           { ...DEFAULT_AI_PREFS, enableResearch: false },
           { signal: controller.signal },
         ),
-      ).rejects.toBeInstanceOf(AiServiceError);
+      ).rejects.toMatchObject({ code: 'CANCELLED' });
     } finally {
       global.fetch = origFetch;
     }
@@ -282,16 +282,25 @@ describe('shared AI endpoint connection retry', () => {
     const origFetch = global.fetch;
     global.fetch = mockFetch as unknown as typeof fetch;
     try {
+      // Asserting only "it threw" here would pass even if the cancel were
+      // reported as an upstream failure, which is the bug this pins.
       await expect(
         streamMovieAi(
           [{ role: 'user', content: 'Hello' }],
           { ...DEFAULT_AI_PREFS, enableResearch: false },
           { signal: controller.signal },
         ),
-      ).rejects.toBeInstanceOf(AiServiceError);
+      ).rejects.toMatchObject({ code: 'CANCELLED' });
     } finally {
       global.fetch = origFetch;
     }
     expect(calls).toBe(1);
   });
+
+  it('reports a retryable status as an upstream error, not a cancellation', async () => {
+    // The counterpart: no cancel involved, so the failure must not claim one.
+    await expect(
+      runWithScript([() => statusResponse(504)]),
+    ).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+  }, 15000);
 });

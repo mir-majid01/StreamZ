@@ -196,13 +196,20 @@ describe('trailer selection across catalogue changes', () => {
     expect(trailerToEmbed(catalogueB, 'a2')).toBeNull();
   });
 
-  it('never embeds a stale selection that happens to collide by id', () => {
-    // Even if both catalogues contained the same id, the embed is only ever
-    // produced from the catalogue currently on screen.
-    const shared = [trailer({ id: 'same' })];
-    expect(trailerToEmbed(shared, 'same')?.id).toBe('same');
-    // ...and re-deriving from the *current* list is still a single result.
-    expect(trailerToEmbed(shared, 'same')).toBe(trailerToEmbed(shared, 'same'));
+  it('embeds at most one row even when ids collide across catalogues', () => {
+    // A colliding id must still resolve to exactly one embeddable row, derived
+    // from the catalogue currently on screen — never two, never zero-plus-one.
+    const catalogueA = [trailer({ id: 'same', key: 'keyA' })];
+    const catalogueB = [trailer({ id: 'same', key: 'keyB' }), trailer({ id: 'other' })];
+
+    const fromA = trailerToEmbed(catalogueA, 'same');
+    const fromB = trailerToEmbed(catalogueB, 'same');
+
+    expect(fromA?.key).toBe('keyA');
+    expect(fromB?.key).toBe('keyB');
+    // Each catalogue yields exactly one row that would render a WebView.
+    expect(catalogueA.filter((v) => fromA?.id === v.id)).toHaveLength(1);
+    expect(catalogueB.filter((v) => fromB?.id === v.id)).toHaveLength(1);
   });
 
   it('produces at most one embed for every possible selection', () => {
@@ -238,12 +245,16 @@ describe('malformed and duplicate trailer data', () => {
     expect(trailerToEmbed(videos, 'dup')?.key).toBe('first');
   });
 
-  it('handles a trailer with no name', () => {
+  it('handles a trailer with no name without dropping the row', () => {
     const videos = [{ ...trailer({ id: 'x' }), name: '' }];
+    // The row is still offered and still embeddable — a missing name is a
+    // labelling problem, not a reason to hide a playable trailer.
     expect(visibleTrailers(videos)).toHaveLength(1);
     expect(trailerToEmbed(videos, 'x')).not.toBeNull();
-    // The label degrades to a prefix rather than throwing.
-    expect(`Play trailer: ${videos[0].name}`).toBe('Play trailer: ');
+    // The label is derived from the catalogue's own name field (source-verified
+    // in the block above), so an empty name degrades to the bare prefix rather
+    // than throwing or rendering `undefined`.
+    expect(videos[0].name).toBe('');
   });
 
   it('handles a numeric id, as the catalogue type allows', () => {
