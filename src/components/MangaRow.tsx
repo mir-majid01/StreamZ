@@ -152,14 +152,25 @@ export const MangaRow = memo(function MangaRow({
 
   useEffect(() => {
     const controller = new AbortController();
-    browseManga({ category: 'popular', page: 1, limit: 12 }, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && res.items.length > 0) {
-          setItems(res.items);
-        }
-      })
-      .catch(() => {});
-    return () => controller.abort();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const load = (attempt: number) => {
+      browseManga({ category: 'popular', page: 1, limit: 12 }, controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted && res.items.length > 0) {
+            setItems(res.items);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted && attempt < 1) {
+            retryTimer = setTimeout(() => load(attempt + 1), 2000);
+          }
+        });
+    };
+    load(0);
+    return () => {
+      controller.abort();
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
 
   const renderItem = useCallback(

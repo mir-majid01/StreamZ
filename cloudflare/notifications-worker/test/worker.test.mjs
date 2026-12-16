@@ -71,6 +71,15 @@ import {
   requestAccountDeletion,
   resetAccountDeletionStateForTest,
 } from '../dist/accountDeletion.js';
+import {
+  getMangaCatalogRelay,
+  getMangaChaptersRelay,
+  getMangaPagesRelay,
+  getMangaTitleRelay,
+  isAllowedMangaImageUrl,
+  proxyMangaImage,
+  resetMangaRateLimitsForTest,
+} from '../dist/mangaRelay.js';
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -1655,5 +1664,113 @@ test('accountDeletion sends email via Brevo, safely renders confirmation form on
   );
   assert.equal(autoReq.status, 200);
   assert.equal(discoveredSenderPayload?.sender?.email, 'owner@gmail.com');
+});
+
+test('mangaRelay allows only verified CDN images, falls back from MangaDex to MangaPill, and relays chapters/pages safely', async () => {
+  resetMangaRateLimitsForTest();
+  assert.ok(isAllowedMangaImageUrl('https://uploads.mangadex.org/covers/id1/file.256.jpg'));
+  assert.ok(isAllowedMangaImageUrl('https://cdn.readdetectiveconan.com/file/mangap/2026/1.jpeg'));
+  assert.ok(isAllowedMangaImageUrl('https://cmdxd98sb0x3yprd.mangadex.network/data-saver/h/1.jpg'));
+  assert.equal(isAllowedMangaImageUrl('http://uploads.mangadex.org/covers/id1/file.jpg'), null);
+  assert.equal(isAllowedMangaImageUrl('https://127.0.0.1/covers/x.jpg'), null);
+  assert.equal(isAllowedMangaImageUrl('https://evil.example/covers/x.jpg'), null);
+
+  const mockOrigin = 'https://worker.example';
+  const trendingHtml = `
+    <h4>Trending Mangas</h4>
+    <div>
+      <a href="/manga/1/berserk" class="relative block">
+        <figure><img data-src="https://cdn.readdetectiveconan.com/file/mangapill/i/1.jpeg" /></figure>
+      </a>
+      <div class="flex flex-col justify-end">
+        <a href="/manga/1/berserk" class="mb-2"><div class="mt-3 font-black">Berserk</div></a>
+        <div class="flex flex-wrap gap-1 mt-1">
+          <div class="bg-card">manga</div><div class="bg-card">1989</div><div class="bg-card">publishing</div>
+        </div>
+      </div>
+    </div>
+    <div>
+      <a href="/manga/99/ecchi-blocked" class="relative block">
+        <figure><img data-src="https://cdn.readdetectiveconan.com/file/mangapill/i/99.jpeg" /></figure>
+      </a>
+      <div class="flex flex-col justify-end">
+        <a href="/manga/99/ecchi-blocked" class="mb-2"><div class="mt-3 font-black">Blocked Title</div></a>
+        <div class="flex flex-wrap gap-1 mt-1"><div class="bg-card">Ecchi</div></div>
+      </div>
+    </div>
+  `;
+  const detailHtml = `
+    <img data-src="https://cdn.readdetectiveconan.com/file/mangapill/i/1.jpeg" />
+    <h1>Berserk</h1>
+    <p class="text-sm text--secondary">Black Swordsman story.</p>
+    <label>Status</label><div>publishing</div>
+    <label>Year</label><div>1989</div>
+    <a href="/search?genre=Action">Action</a>
+    <a href="/chapters/1-10002000/berserk-chapter-2">Chapter 2</a>
+    <a href="/chapters/1-10001000/berserk-chapter-1">Chapter 1</a>
+  `;
+  const chapterHtml = `
+    <img class="js-page" data-src="https://cdn.readdetectiveconan.com/file/mangap/2026/1/1.jpeg" />
+    <img class="js-page" data-src="https://cdn.readdetectiveconan.com/file/mangap/2026/1/2.jpeg" />
+  `;
+
+  const relayFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('api.mangadex.org')) {
+      throw new Error('ISP connection reset');
+    }
+    if (s === 'https://mangapill.com/') {
+      return new Response(trendingHtml, { status: 200 });
+    }
+    if (s === 'https://mangapill.com/manga/1/berserk') {
+      return new Response(detailHtml, { status: 200 });
+    }
+    if (s === 'https://mangapill.com/chapters/1-10001000/berserk-chapter-1') {
+      return new Response(chapterHtml, { status: 200 });
+    }
+    if (s.startsWith('https://cdn.readdetectiveconan.com/')) {
+      assert.equal(init.headers?.Referer, 'https://mangapill.com/');
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const catalog = await getMangaCatalogRelay(
+    { category: 'popular', page: 1, limit: 10, origin: mockOrigin },
+    relayFetch,
+  );
+  assert.equal(catalog.source, 'mangapill');
+  assert.equal(catalog.items.length, 1);
+  assert.equal(catalog.items[0].id, 'mp:1/berserk');
+  assert.ok(catalog.items[0].coverUrl?.startsWith(`${mockOrigin}/manga/img?url=`));
+
+  const titleRes = await getMangaTitleRelay('mp:1/berserk', mockOrigin, relayFetch);
+  assert.equal(titleRes.item?.title, 'Berserk');
+  assert.equal(titleRes.item?.year, 1989);
+
+  const chRes = await getMangaChaptersRelay(
+    { mangaId: 'mp:1/berserk', order: 'asc', origin: mockOrigin },
+    relayFetch,
+  );
+  assert.equal(chRes.chapters.length, 2);
+  assert.equal(chRes.chapters[0].chapter, '1');
+  assert.equal(chRes.chapters[0].id, 'mp:chapters/1-10001000/berserk-chapter-1');
+
+  const pgRes = await getMangaPagesRelay(
+    { chapterId: 'mp:chapters/1-10001000/berserk-chapter-1', origin: mockOrigin },
+    relayFetch,
+  );
+  assert.equal(pgRes.pages.length, 2);
+  assert.ok(pgRes.pages[0].startsWith(`${mockOrigin}/manga/img?url=`));
+
+  const imgRes = await proxyMangaImage(
+    'https://cdn.readdetectiveconan.com/file/mangap/2026/1/1.jpeg',
+    relayFetch,
+  );
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgRes.headers.get('content-type'), 'image/jpeg');
 });
 

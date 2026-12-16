@@ -1,9 +1,17 @@
+import { NOTIFICATIONS_CONFIG } from '@/src/config/env';
 import { BoundedTtlCache } from '@/src/services/tmdbCache';
 
 const MANGADEX_API = 'https://api.mangadex.org';
 const MANGADEX_UPLOADS = 'https://uploads.mangadex.org';
-const REQUEST_TIMEOUT_MS = 12_000;
+const DIRECT_TIMEOUT_MS = 6_500;
+const WORKER_TIMEOUT_MS = 10_000;
 const USER_AGENT = 'StreamZ/1.0';
+
+const isAbortedOrCanceledError = (err: unknown): boolean => {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'AbortError') return true;
+  return /fetch request has been canceled|aborted|timed out|timeout/i.test(err.message);
+};
 
 export type MangaCategoryId =
   | 'popular'
@@ -126,6 +134,11 @@ interface RawMangaEntity {
 const listCache = new BoundedTtlCache<MangaBrowseResponse>(8 * 60 * 1000, 60);
 const detailCache = new BoundedTtlCache<MangaItem>(15 * 60 * 1000, 80);
 
+export const clearMangaServiceCache = (): void => {
+  listCache.clear();
+  detailCache.clear();
+};
+
 const pickLocalized = (map: Record<string, string> | undefined): string => {
   if (!map || typeof map !== 'object') return '';
   if (map.en?.trim()) return map.en.trim();
@@ -193,6 +206,41 @@ export const mapRawMangaEntity = (raw: RawMangaEntity): MangaItem | null => {
   };
 };
 
+const mangaWorkerFetchJson = async <T>(
+  pathWithQuery: string,
+  signal?: AbortSignal,
+): Promise<T> => {
+  const baseUrl = NOTIFICATIONS_CONFIG.enabled
+    ? NOTIFICATIONS_CONFIG.workerUrl.trim().replace(/\/+$/, '')
+    : '';
+  if (!baseUrl) {
+    throw new Error('Worker gateway unavailable');
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), WORKER_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${baseUrl}${pathWithQuery}`, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Manga gateway returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (isAbortedOrCanceledError(err)) {
+      throw new Error('Manga catalog request timed out. Tap Try again.');
+    }
+    throw err instanceof Error ? err : new Error('Unable to load manga catalog.');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+};
+
 const mangaFetchJson = async <T>(
   pathWithQuery: string,
   signal?: AbortSignal,
@@ -200,7 +248,7 @@ const mangaFetchJson = async <T>(
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), DIRECT_TIMEOUT_MS);
 
   try {
     const res = await fetch(`${MANGADEX_API}${pathWithQuery}`, {
@@ -215,8 +263,8 @@ const mangaFetchJson = async <T>(
     }
     return (await res.json()) as T;
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Manga catalog request timed out. Try again.');
+    if (isAbortedOrCanceledError(err)) {
+      throw new Error('Manga catalog request timed out. Tap Try again.');
     }
     throw err instanceof Error ? err : new Error('Unable to load manga catalog.');
   } finally {
@@ -245,6 +293,25 @@ export const browseManga = async (
   const cacheKey = `browse:${category}:${page}:${limit}`;
   const cached = listCache.get(cacheKey);
   if (cached) return cached;
+
+  try {
+    const workerRes = await mangaWorkerFetchJson<Partial<MangaBrowseResponse>>(
+      `/manga/catalog?category=${encodeURIComponent(category)}&page=${page}&limit=${limit}`,
+      signal,
+    );
+    if (Array.isArray(workerRes?.items) && workerRes.items.length > 0) {
+      const normalized: MangaBrowseResponse = {
+        items: workerRes.items,
+        total: typeof workerRes.total === 'number' ? workerRes.total : workerRes.items.length,
+        hasMore: Boolean(workerRes.hasMore),
+      };
+      listCache.set(cacheKey, normalized);
+      return normalized;
+    }
+  } catch {
+    if (signal?.aborted) throw new Error('Request canceled');
+    // Fall back to direct MangaDex when Worker gateway is unreachable.
+  }
 
   const params = new URLSearchParams();
   params.set('limit', String(limit));
@@ -301,6 +368,24 @@ export const searchManga = async (
   const cached = listCache.get(cacheKey);
   if (cached) return cached;
 
+  try {
+    const workerRes = await mangaWorkerFetchJson<Partial<MangaBrowseResponse>>(
+      `/manga/catalog?q=${encodeURIComponent(trimmed)}&page=${page}&limit=${limit}`,
+      signal,
+    );
+    if (Array.isArray(workerRes?.items)) {
+      const normalized: MangaBrowseResponse = {
+        items: workerRes.items,
+        total: typeof workerRes.total === 'number' ? workerRes.total : workerRes.items.length,
+        hasMore: Boolean(workerRes.hasMore),
+      };
+      listCache.set(cacheKey, normalized);
+      return normalized;
+    }
+  } catch {
+    if (signal?.aborted) throw new Error('Request canceled');
+  }
+
   const params = new URLSearchParams();
   params.set('title', trimmed);
   params.set('limit', String(limit));
@@ -336,6 +421,22 @@ export const fetchMangaDetail = async (
   const cached = detailCache.get(mangaId);
   if (cached) return cached;
 
+  try {
+    const workerRes = await mangaWorkerFetchJson<{ item?: MangaItem | null }>(
+      `/manga/title?id=${encodeURIComponent(mangaId)}`,
+      signal,
+    );
+    if (workerRes && 'item' in workerRes) {
+      if (workerRes.item) detailCache.set(mangaId, workerRes.item);
+      return workerRes.item ?? null;
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Request canceled');
+    if (mangaId.startsWith('mp:')) {
+      throw err instanceof Error ? err : new Error('Unable to load manga details.');
+    }
+  }
+
   const params = new URLSearchParams();
   params.append('includes[]', 'cover_art');
   params.append('includes[]', 'author');
@@ -364,6 +465,25 @@ export const fetchMangaChapters = async (
   const offset = Math.max(0, options.offset ?? 0);
   const order = options.order ?? 'asc';
   const lang = (options.language ?? 'en').trim() || 'en';
+
+  try {
+    const workerRes = await mangaWorkerFetchJson<Partial<MangaChapterListResponse>>(
+      `/manga/chapters?id=${encodeURIComponent(mangaId)}&lang=${encodeURIComponent(lang)}&order=${order}&offset=${offset}&limit=${limit}`,
+      signal,
+    );
+    if (Array.isArray(workerRes?.chapters)) {
+      return {
+        chapters: workerRes.chapters,
+        total: typeof workerRes.total === 'number' ? workerRes.total : workerRes.chapters.length,
+        hasMore: Boolean(workerRes.hasMore),
+      };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Request canceled');
+    if (mangaId.startsWith('mp:')) {
+      throw err instanceof Error ? err : new Error('Unable to load manga chapters.');
+    }
+  }
 
   const params = new URLSearchParams();
   params.set('limit', String(limit));
@@ -433,6 +553,26 @@ export const fetchChapterPages = async (
   signal?: AbortSignal,
 ): Promise<MangaChapterPages> => {
   const dataSaver = options.dataSaver ?? true;
+
+  try {
+    const workerRes = await mangaWorkerFetchJson<Partial<MangaChapterPages>>(
+      `/manga/pages?chapterId=${encodeURIComponent(chapterId)}&dataSaver=${dataSaver ? 'true' : 'false'}`,
+      signal,
+    );
+    if (Array.isArray(workerRes?.pages) && workerRes.pages.length > 0) {
+      return {
+        chapterId,
+        pages: workerRes.pages,
+        dataSaver: Boolean(workerRes.dataSaver),
+      };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Request canceled');
+    if (chapterId.startsWith('mp:')) {
+      throw err instanceof Error ? err : new Error('Could not load chapter pages.');
+    }
+  }
+
   const json = await mangaFetchJson<{
     baseUrl?: string;
     chapter?: {

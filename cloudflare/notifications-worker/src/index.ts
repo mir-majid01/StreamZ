@@ -95,6 +95,14 @@ import {
   renderDeletionHtmlPage,
   requestAccountDeletion,
 } from './accountDeletion.js';
+import {
+  checkMangaRateLimits,
+  getMangaCatalogRelay,
+  getMangaChaptersRelay,
+  getMangaPagesRelay,
+  getMangaTitleRelay,
+  proxyMangaImage,
+} from './mangaRelay.js';
 import type { BroadcastRequest, Env, NotificationTopic } from './types.js';
 
 const ALLOWED_TOPICS = new Set<NotificationTopic>([
@@ -1331,6 +1339,92 @@ export default {
           502,
           { 'Cache-Control': 'no-store' },
         );
+      }
+    }
+
+    if (request.method === 'GET' && path === '/manga/img') {
+      try {
+        return await proxyMangaImage(url.searchParams.get('url'));
+      } catch (err) {
+        console.error('[worker] /manga/img error:', err instanceof Error ? err.message : err);
+        return new Response('Image relay unavailable', { status: 502 });
+      }
+    }
+
+    if (request.method === 'GET' && path.startsWith('/manga/')) {
+      const clientIp = request.headers.get('cf-connecting-ip') ?? '';
+      const rl = checkMangaRateLimits(clientIp);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Rate limit exceeded. Please retry shortly.', code: 'RATE_LIMITED' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSec) },
+        );
+      }
+
+      if (path === '/manga/catalog') {
+        try {
+          const result = await getMangaCatalogRelay({
+            category: url.searchParams.get('category'),
+            query: url.searchParams.get('q'),
+            page: Number(url.searchParams.get('page') ?? 1),
+            limit: Number(url.searchParams.get('limit') ?? 20),
+            origin: url.origin,
+            _env: env,
+          });
+          return json(result, 200, { 'Cache-Control': 'public, max-age=300' });
+        } catch (err) {
+          console.error('[worker] /manga/catalog error:', err instanceof Error ? err.message : err);
+          return json({ error: 'Could not load manga catalog right now.', code: 'UPSTREAM_ERROR' }, 502);
+        }
+      }
+
+      if (path === '/manga/title') {
+        const id = url.searchParams.get('id')?.trim() ?? '';
+        if (!id) return json({ error: 'id is required', code: 'BAD_REQUEST' }, 400);
+        try {
+          const result = await getMangaTitleRelay(id, url.origin);
+          return json(result, 200, { 'Cache-Control': 'public, max-age=600' });
+        } catch (err) {
+          console.error('[worker] /manga/title error:', err instanceof Error ? err.message : err);
+          return json({ error: 'Could not load manga details right now.', code: 'UPSTREAM_ERROR' }, 502);
+        }
+      }
+
+      if (path === '/manga/chapters') {
+        const id = url.searchParams.get('id')?.trim() ?? '';
+        if (!id) return json({ error: 'id is required', code: 'BAD_REQUEST' }, 400);
+        try {
+          const result = await getMangaChaptersRelay({
+            mangaId: id,
+            language: url.searchParams.get('lang') ?? 'en',
+            order: url.searchParams.get('order') === 'desc' ? 'desc' : 'asc',
+            offset: Number(url.searchParams.get('offset') ?? 0),
+            limit: Number(url.searchParams.get('limit') ?? 80),
+            origin: url.origin,
+          });
+          return json(result, 200, { 'Cache-Control': 'public, max-age=300' });
+        } catch (err) {
+          console.error('[worker] /manga/chapters error:', err instanceof Error ? err.message : err);
+          return json({ error: 'Could not load manga chapters right now.', code: 'UPSTREAM_ERROR' }, 502);
+        }
+      }
+
+      if (path === '/manga/pages') {
+        const chapterId = url.searchParams.get('chapterId')?.trim() ?? '';
+        if (!chapterId) return json({ error: 'chapterId is required', code: 'BAD_REQUEST' }, 400);
+        const dataSaver = url.searchParams.get('dataSaver') !== 'false';
+        try {
+          const result = await getMangaPagesRelay({
+            chapterId,
+            dataSaver,
+            origin: url.origin,
+          });
+          return json(result, 200, { 'Cache-Control': 'no-store' });
+        } catch (err) {
+          console.error('[worker] /manga/pages error:', err instanceof Error ? err.message : err);
+          return json({ error: 'Could not load chapter pages right now.', code: 'UPSTREAM_ERROR' }, 502);
+        }
       }
     }
 

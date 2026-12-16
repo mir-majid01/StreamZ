@@ -1,5 +1,6 @@
 import {
   browseManga,
+  clearMangaServiceCache,
   fetchChapterPages,
   fetchMangaChapters,
   formatChapterTitle,
@@ -7,8 +8,12 @@ import {
   searchManga,
 } from '@/src/services/MangaService';
 
-describe('MangaService (MangaDex browse, search, chapters & reader pages)', () => {
+describe('MangaService (Worker relay + direct MangaDex fallback, search, chapters & reader pages)', () => {
   const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    clearMangaServiceCache();
+  });
 
   afterEach(() => {
     global.fetch = originalFetch;
@@ -47,10 +52,14 @@ describe('MangaService (MangaDex browse, search, chapters & reader pages)', () =
     });
   });
 
-  it('requests safe/suggestive content ratings on browse & search', async () => {
+  it('falls back to direct MangaDex with safe/suggestive ratings when Worker gateway is unavailable', async () => {
     const requestedUrls: string[] = [];
     global.fetch = jest.fn(async (url) => {
-      requestedUrls.push(String(url));
+      const s = String(url);
+      if (s.includes('/manga/catalog')) {
+        return new Response('unavailable', { status: 503 });
+      }
+      requestedUrls.push(s);
       return new Response(
         JSON.stringify({
           data: [
@@ -79,6 +88,9 @@ describe('MangaService (MangaDex browse, search, chapters & reader pages)', () =
   it('filters unreadable empty chapters and constructs chapter page URLs safely', async () => {
     global.fetch = jest.fn(async (url) => {
       const s = String(url);
+      if (s.includes('/manga/chapters') || s.includes('/manga/pages')) {
+        return new Response('unavailable', { status: 503 });
+      }
       if (s.includes('/feed?')) {
         return new Response(
           JSON.stringify({
@@ -121,5 +133,47 @@ describe('MangaService (MangaDex browse, search, chapters & reader pages)', () =
       'https://cmd.mangadex.example/data-saver/abc123/p1.jpg',
       'https://cmd.mangadex.example/data-saver/abc123/p2.jpg',
     ]);
+  });
+
+  it('uses the Cloudflare Worker manga gateway when healthy and translates Android cancel errors', async () => {
+    global.fetch = jest.fn(async (url) => {
+      const s = String(url);
+      if (s.includes('/manga/catalog?')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'mp:1/berserk',
+                title: 'Berserk',
+                description: 'Dark fantasy.',
+                coverUrl: 'https://worker.example/manga/img?url=cover',
+                status: 'ongoing',
+                year: 1989,
+                contentRating: 'safe',
+                tags: ['Action'],
+                availableLanguages: ['en'],
+              },
+            ],
+            total: 1,
+            hasMore: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    const catalog = await browseManga({ category: 'popular', page: 1, limit: 10 });
+    expect(catalog.items).toHaveLength(1);
+    expect(catalog.items[0].id).toBe('mp:1/berserk');
+
+    clearMangaServiceCache();
+    global.fetch = jest.fn(async () => {
+      throw new Error('fetch failed: Fetch request has been canceled');
+    }) as typeof fetch;
+
+    await expect(browseManga({ category: 'action', page: 1, limit: 10 })).rejects.toThrow(
+      'Manga catalog request timed out. Tap Try again.',
+    );
   });
 });
