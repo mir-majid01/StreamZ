@@ -101,4 +101,12 @@ describe('the prompt is dismissible', () => {
     expect(TELEGRAM_PROMPT_DISMISS_KEY).toContain('streamz.');
     expect(TELEGRAM_PROMPT_DISMISS_KEY).toContain('telegram');
   });
+
+  it('promotes the announcements channel, not the support profile', () => {
+    // The launch prompt is for the public channel; `supportTelegramUrl` stays
+    // the support contact used by the blocked/support screens.
+    const brand = read('src/config/brand.ts');
+    expect(brand).toContain("telegramChannelUrl: 'https://t.me/StreamZorg'");
+    expect(hook).toContain('BRAND.telegramChannelUrl');
+  });
 });

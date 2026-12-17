@@ -4,6 +4,8 @@ export const BRAND = {
   supportEmail: 'Mirmajid@proton.me',
   supportTelegram: '@Mirmajid01',
   supportTelegramUrl: 'https://t.me/Mirmajid01',
+  /** Public announcements channel, promoted by the launch prompt. */
+  telegramChannelUrl: 'https://t.me/StreamZorg',
   websiteUrl: 'https://streamz-launchpad.vercel.app',
   accentHex: '#E50914',
   scheme: 'streamz',

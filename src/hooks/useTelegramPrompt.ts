@@ -18,7 +18,7 @@ import {
  * storage failure is swallowed on purpose: a prompt that cannot be remembered
  * must never block the screen it is asking about.
  */
-export const useTelegramPrompt = (url: string = BRAND.supportTelegramUrl) => {
+export const useTelegramPrompt = (url: string = BRAND.telegramChannelUrl) => {
   const [visible, setVisible] = useState(false);
   // Guard against two AppState 'active' events racing the same storage read.
   const checkingRef = useRef(false);
