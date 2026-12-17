@@ -72,9 +72,26 @@ export const MusicPlayerOverlay = ({
         </HStack>
 
         {playback.kind === 'youtube' ? (
-          <Box className="w-full overflow-hidden rounded-xl" style={{ aspectRatio: 16 / 9 }}>
-            <TrailerWebView youtubeKey={playback.videoId} preview={false} muted={false} />
-          </Box>
+          <VStack space="md">
+            <Box className="w-full overflow-hidden rounded-xl" style={{ aspectRatio: 16 / 9 }}>
+              <TrailerWebView youtubeKey={playback.videoId} preview={false} muted={false} />
+            </Box>
+            {/* A label can refuse embedding for some tracks, which shows up as
+                a dead player with no explanation. Keep a hand-off visible so the
+                user is never stuck staring at it. */}
+            <Focusable
+              onPress={openFull}
+              className="self-start rounded-md border border-border px-3 py-2"
+              focusedClassName={`bg-primary/10 ${TV_FOCUS_BORDER_CLASSNAME}`}
+            >
+              <HStack space="xs" className="items-center">
+                <Icon as={ExternalLink} className="text-foreground" />
+                <Text size="sm" className="text-foreground">
+                  Won't play? Open in YouTube Music
+                </Text>
+              </HStack>
+            </Focusable>
+          </VStack>
         ) : (
           <VStack space="md" className="flex-1 items-center justify-center">
             {/* The player is always mounted so the preview plays even when the
