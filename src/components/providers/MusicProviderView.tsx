@@ -30,6 +30,11 @@ import {
   type MusicEntity,
 } from '@/src/services/MusicCatalogService';
 import { isSafeHttpsUrl } from '@/src/services/providerDiscovery';
+import { MusicPlayerOverlay } from '@/src/components/providers/MusicPlayerOverlay';
+import {
+  resolveMusicPlayback,
+  type MusicPlayback,
+} from '@/src/utils/musicPlayback';
 import {
   StreamZEmptyState,
   StreamZErrorState,
@@ -324,9 +329,15 @@ interface MusicProviderViewProps {
 /**
  * Separate Music discovery experience (`Artists`, `Albums`, `Playlists`,
  * `Popular Music`). Uses authenticated Worker endpoints for Apple Music,
- * YouTube Music, and Spotify, honestly falls back if a provider isn't
- * configured, and opens verified external HTTPS links rather than claiming
- * unauthorized in-app audio playback.
+ * YouTube Music, and Spotify, and honestly falls back if a provider isn't
+ * configured.
+ *
+ * Playback is in-app where the catalog genuinely allows it: YouTube Music
+ * tracks carry a real video id and play as a full track, while Apple Music and
+ * Spotify expose only a 30-second `previewUrl` and play as a labelled preview
+ * with an "Open full track" hand-off. Albums, playlists and artists are
+ * collections rather than single playable items, so they still open the
+ * service. See `src/utils/musicPlayback.ts` for the rule.
  */
 export const MusicProviderView = ({
   provider,
@@ -340,6 +351,11 @@ export const MusicProviderView = ({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<MusicCatalogResult | null>(null);
+  // The item currently playing in-app, or null when the overlay is closed.
+  const [playing, setPlaying] = useState<{
+    playback: MusicPlayback;
+    entity: MusicEntity;
+  } | null>(null);
 
   const loadCatalog = useCallback(
     async (forceRefresh = false) => {
@@ -369,10 +385,20 @@ export const MusicProviderView = ({
     void loadCatalog(false);
   }, [loadCatalog]);
 
-  const openEntity = useCallback((entity: MusicEntity) => {
-    if (!isSafeHttpsUrl(entity.externalUrl)) return;
-    void Linking.openURL(entity.externalUrl).catch(() => {});
-  }, []);
+  const openEntity = useCallback(
+    (entity: MusicEntity) => {
+      const playback = resolveMusicPlayback(entity, provider.id);
+      // Tracks with something playable in-app open the overlay; collections and
+      // anything else keep handing off to the service.
+      if (playback.kind === 'youtube' || playback.kind === 'preview') {
+        setPlaying({ playback, entity });
+        return;
+      }
+      if (!isSafeHttpsUrl(playback.url)) return;
+      void Linking.openURL(playback.url).catch(() => {});
+    },
+    [provider.id],
+  );
 
   const openOfficial = useCallback(() => {
     if (!isSafeHttpsUrl(provider.externalUrl)) return;
@@ -690,6 +716,13 @@ export const MusicProviderView = ({
         />
       )}
         </>
+      )}
+      {playing && (
+        <MusicPlayerOverlay
+          playback={playing.playback}
+          entity={playing.entity}
+          onClose={() => setPlaying(null)}
+        />
       )}
     </View>
   );
