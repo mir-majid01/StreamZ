@@ -922,3 +922,45 @@ Syncing the repository's actual build made the suite pass: **Worker 22/22, Teleg
 **Recommendation: ship, after product sign-off on items 18–20.** The defect that caused the ANR, the `std::bad_alloc` crash and the lmkd kill is fixed and has been observed fixed on a build containing it — which is the standard this report has held itself to since Phase 1. The remaining rapid-tap transient is a documented, bounded risk, not a release blocker.
 
 **Build to ship:** `2.3.27` / versionCode `20327`, from commit `9728503`, CI run `49893096323`, artifact `streamz-release-80`.
+
+---
+
+## 15. Release 2.3.28 — feature batch, CI build, published release
+
+### 15.1 What shipped
+
+| Commit | Change |
+|---|---|
+| `4623bba` | Telegram join prompt on Home, dismissed with the close button for the rest of the local calendar day |
+| `cdba9e7` | Prompt points at `https://t.me/StreamZorg` (`BRAND.telegramChannelUrl`); support contact untouched |
+| `04c9c0b` | In-app music playback: YouTube Music full track via the existing embed; Apple Music / Spotify 30-second `previewUrl` labelled as a preview with "Open full track"; collections still open the service |
+| `c593cf7` | Approximate download size beside each quality in the picker (`≈` label; variant peak bandwidth × runtime; hidden when runtime is unknown) |
+| `d005c11` | JioTV added as a Live TV playlist source (community catalogue, HTTPS streams, attributed label + homepage) |
+| `a06bf23` | "Won't play? Open in YouTube Music" hand-off in the player overlay when a label refuses embedding |
+
+ETV Win was left unchanged by explicit request.
+
+### 15.2 Gate and build
+
+- Mirror gate before build: `tsc --noEmit` clean; **68 suites / 1,103 tests** pass.
+- CI run `49988477153` on `a06bf23` (`fix/restoration-phase-2`): **success** for both jobs — `Tests and typecheck` (typecheck, unit tests, Firestore rules tests, Cloud Functions typecheck) and `Build APK`.
+- Artifact `streamz-release-81`: `app-release.apk` (82,772,071 bytes), SHA-256 `c4995cecf06434654f2b01dea86ec1b90f32af59af8989c95166e3b6ea828baa`; verified with `sha256sum -c` against the CI-produced digest artifact.
+- Installed with `adb install -r` over 2.3.27 (data preserved): `versionCode=20328`, `versionName=2.3.28`.
+- Signing certificate measured from the APK by `scripts/publish-release-policy.mjs` (`apksigner`): `9a883be09b1e3c90f26e6c907b86338078d25b6940b484c9992b24b7c7c511d4` — identical to the live policy's pinned certificate.
+
+### 15.3 Device checks before handing over
+
+- Home shows `v2.3.28`.
+- First launch of the new build: **"Join our Telegram"** prompt rendered with `Close` and `Not now` actions.
+- Tapping `Close` dismissed it; Home was interactive afterwards.
+- Force-stop + relaunch the same day: prompt did not reappear (day-dismissal holds).
+- Detail opened for *Inception* (search flow) without issue.
+
+Not verified by QA before release: music playback in the catalog, the size estimate inside the quality picker, and JioTV channels loading in Live TV. The user took over device testing at this point and requested immediate release.
+
+### 15.4 Published release and broadcast
+
+- GitHub Release **`StreamZ v2.3.28`** (`v2.3.28`, target `a06bf23`), Latest, assets `app-release.apk` (digest `sha256:c4995cec…` matching the CI artifact) and `app-release.apk.sha256`.
+- `releasePolicy/latest` in `streamz-c98b9` published via `scripts/publish-release-policy.mjs --apply` and read back: `latestVersion 2.3.28`, `latestVersionCode 20328`, `minimumSupportedVersion 2.3.21`, `minimumSupportedVersionCode 1`, digest/size/certificate as measured from the published APK. Public APK URL answers HTTP 200 with 82,772,071 bytes.
+- Release broadcast sent to the `streamz-users` FCM topic (same payload the Worker's release check sends: title "StreamZ v2.3.28 is available", body = first line of the policy's release notes, data `type=release, screen=Update, version=2.3.28`, channel `streamz-announcements`, tag `streamz-release-2.3.28`) at 06:39:14 UTC. FCM accepted the message after a `validate_only` pass.
+- `config/notificationState.lastAnnouncedVersion` set to `2.3.28` in the same step so the scheduled 06:45 UTC cron tick would not send a duplicate broadcast.
