@@ -116,6 +116,7 @@ import {
   isMovie,
   type Episode,
   type MediaItem,
+  type MovieDetails,
   type TVShowDetails,
   type VideoResult,
 } from '@/src/types';
@@ -249,6 +250,23 @@ export const DetailScreen = ({
     item.id,
     selectedSeason,
   );
+
+  // Runtime behind the approximate download size shown per quality. A movie
+  // carries it on its details; a TV download uses the selected episode's
+  // runtime. Null when unknown, which hides the estimate rather than guessing.
+  const downloadDurationMinutes = useMemo(() => {
+    if (movie) {
+      const runtime = (details as MovieDetails | null)?.runtime;
+      return runtime && runtime > 0 ? runtime : null;
+    }
+    const target = downloadTarget;
+    if (!target || target.season == null || target.episode == null) return null;
+    const episode = episodes.find(
+      (e) =>
+        e.season_number === target.season && e.episode_number === target.episode,
+    );
+    return episode?.runtime && episode.runtime > 0 ? episode.runtime : null;
+  }, [movie, details, downloadTarget, episodes]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1232,6 +1250,7 @@ export const DetailScreen = ({
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
+        durationMinutes={downloadDurationMinutes}
         onSelect={onPickDownloadQuality}
         onClose={() => {
           setDownloadTarget(null);
@@ -1672,6 +1691,7 @@ export const DetailScreen = ({
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
+        durationMinutes={downloadDurationMinutes}
         onSelect={onPickDownloadQuality}
         onClose={() => {
           setDownloadTarget(null);

@@ -24,6 +24,8 @@ import {
 } from '@/src/utils/audioTracks';
 import type { HlsAudioRendition, Variant } from '@/src/utils/hlsVariants';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
+import { estimateDownloadSizeBytes } from '@/src/utils/downloadSize';
+import { formatBytes } from '@/src/services/DownloadService';
 
 export interface DownloadQualityChoice {
   height: number;
@@ -78,6 +80,9 @@ interface DownloadQualitySheetProps {
   variants: Variant[];
   resolving: boolean;
   resolveError?: string | null;
+  /** Runtime of the title being downloaded, in minutes. Drives the approximate
+   *  size shown beside each quality; omitted or 0 hides the estimate. */
+  durationMinutes?: number | null;
   onSelect: (choice: DownloadQualityChoice) => void;
   onClose: () => void;
 }
@@ -106,6 +111,7 @@ export const DownloadQualitySheet = ({
   variants,
   resolving,
   resolveError,
+  durationMinutes,
   onSelect,
   onClose,
 }: DownloadQualitySheetProps) => {
@@ -453,11 +459,25 @@ export const DownloadQualitySheet = ({
                           <Text className="font-semibold text-foreground">
                             {choice.label}
                           </Text>
-                          {!!choice.bandwidth && (
-                            <Text size="xs" className="text-muted-foreground">
-                              {formatBitrate(choice.bandwidth)}
-                            </Text>
-                          )}
+                          {(() => {
+                            const estimate = estimateDownloadSizeBytes(
+                              choice.bandwidth ?? 0,
+                              durationMinutes,
+                            );
+                            const bitrate = choice.bandwidth
+                              ? formatBitrate(choice.bandwidth)
+                              : '';
+                            if (!bitrate && !estimate) return null;
+                            const parts = [bitrate];
+                            if (estimate) {
+                              parts.push(`≈ ${formatBytes(estimate)}`);
+                            }
+                            return (
+                              <Text size="xs" className="text-muted-foreground">
+                                {parts.filter(Boolean).join(' · ')}
+                              </Text>
+                            );
+                          })()}
                         </HStack>
                       </Box>
                     </Focusable>
