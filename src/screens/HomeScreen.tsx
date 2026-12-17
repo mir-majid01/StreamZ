@@ -28,6 +28,8 @@ import { FLOATING_TAB_BAR_CLEARANCE } from '@/src/components/navigation/Floating
 import { MangaRow } from '@/src/components/MangaRow';
 import { StreamingPlatformsRow } from '@/src/components/providers';
 import { WatchHistoryRow } from '@/src/components/WatchHistoryRow';
+import { TelegramJoinPrompt } from '@/src/components/TelegramJoinPrompt';
+import { useTelegramPrompt } from '@/src/hooks/useTelegramPrompt';
 import { HomeScreenTV } from '@/src/components/tv/HomeScreenTV';
 import type { MangaItem } from '@/src/services/MangaService';
 import type { TVSideNavHandle } from '@/src/components/tv/TVSideNav';
@@ -78,6 +80,9 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
   const { entries: continueWatching, remove: removeContinue } =
     useContinueWatching();
   const { entries: watchHistory, remove: removeHistory } = useWatchHistory();
+  // "Join our Telegram" prompt: shown each time the app is opened, dismissed
+  // for the rest of the calendar day by its cross button.
+  const telegramPrompt = useTelegramPrompt();
 
   // Row-scoped selection mode: long-pressing a card in "Continue Watching"
   // only affects that row (and same for "My List"). Users tap "Done" in the
@@ -566,6 +571,12 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
           }
         />
       </Box>
+
+      <TelegramJoinPrompt
+        visible={telegramPrompt.visible}
+        onJoin={telegramPrompt.join}
+        onDismiss={telegramPrompt.dismiss}
+      />
     </Box>
   );
 };
