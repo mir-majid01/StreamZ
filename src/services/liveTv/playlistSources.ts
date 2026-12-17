@@ -52,6 +52,18 @@ export const LIVE_TV_PLAYLIST_SOURCES: PlaylistSource[] = [
     homepage: 'https://github.com/BuddyChewChew/tubi-scraper',
     license: 'No license file detected',
   },
+  {
+    id: 'jio-tv',
+    label: 'JioTV',
+    url: 'https://gist.github.com/bipuldey19/583ab22d8fc340e1e9e1ca8cf11659e9/raw',
+    homepage: 'https://gist.github.com/bipuldey19/583ab22d8fc340e1e9e1ca8cf11659e9',
+    // Community-maintained list of JioTV channel redirects (~1,000 channels,
+    // bundled with EPG). JioTV itself is a paid, DRM-protected service, so
+    // these are unofficial third-party redirects: availability, longevity and
+    // legality depend on whoever published and hosts each stream, and entries
+    // can stop working at any time. `label`/`homepage` carry the attribution.
+    license: 'Unspecified',
+  },
 ];
 
 /**

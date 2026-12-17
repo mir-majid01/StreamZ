@@ -37,6 +37,7 @@ describe('playlist source list used at runtime', () => {
         'samsung-tv-plus',
         'plex-tv',
         'tubi-tv',
+        'jio-tv',
         'ph',
       ]),
     );
