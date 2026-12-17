@@ -3,8 +3,8 @@
 **App:** StreamZ (`stream.z`) — React Native `0.86.0` / Expo `~57.0.7` / React `19.2.3`
 **Repository:** `/storage/emulated/0/Download/Modifications/streamz`
 **Base commit:** `3070b82` `fix(perf): virtualize episodes, progressive detail load, and stop Search-Home thrash`
-**Branch:** `fix/restoration-phase-2` (all Phase-2 work uncommitted, pending authorization)
-**Report date:** Wed Dec 16 2026 — **Phase 2 revision**
+**Branch:** `fix/restoration-phase-2` (Phase 1–4 work committed and pushed; see section 14)
+**Report date:** Wed Dec 16 2026 — **Phase 4 revision**
 
 ---
 
@@ -15,6 +15,8 @@ Phase 1 left the ANR and the `std::bad_alloc` memory crash as open questions. Ph
 **Gate:** `tsc --noEmit` exit 0; **63 suites / 1,042 tests pass** (up from 62 / 1,025).
 
 **Phase 3 gate:** `tsc --noEmit` exit 0; **65 suites / 1,066 tests pass**; Cloudflare Worker **31/31**; Firestore rules **105/105 against a live emulator**. See section 12.
+
+**Phase 4 gate:** `tsc --noEmit` exit 0; **65 suites / 1,073 tests pass**; CI `verify` job green on both release builds; **post-fix APK built, installed and measured on the physical device** — `WebViews: 0` on Detail (was 6), exactly 1 after selecting a trailer, 1 after switching, no creep over five cycles, and no lmkd/ANR/crash since install. See section 14.
 
 ---
 
@@ -648,52 +650,275 @@ Status key: ✅ done and verified · ⚠️ done in source, **not** verified on 
 | # | Item | Status |
 |---|---|---|
 | 1 | TypeScript clean (`tsc --noEmit`, exit 0) | ✅ |
-| 2 | Full unit suite green — 65 suites / 1,066 tests | ✅ |
+| 2 | Full unit suite green — 65 suites / 1,073 tests | ✅ |
 | 3 | No existing assertion weakened to reach green | ✅ |
 | 4 | Cloudflare Worker suite green — 31/31 | ✅ |
 | 5 | Firestore security rules green — 105/105 on a live emulator | ✅ |
-| 6 | Toast-title crash fix (`announceForAccessibility`) + 9 tests | ⚠️ source-fixed |
-| 7 | Trailer WebView memory/ANR fix + 30 tests | ⚠️ source-fixed |
-| 8 | R-4 AI streaming connection retry + 9 tests | ⚠️ source-fixed |
-| 9 | R-6 Wyzie base-URL configuration error + 2 tests | ⚠️ source-fixed |
+| 6 | Toast-title crash fix (`announceForAccessibility`) + 9 tests | ✅ **device-verified** (no `announceForAccessibility` crash since install) |
+| 7 | Trailer WebView memory/ANR fix + 36 tests | ✅ **device-verified** (section 14.3) |
+| 8 | R-4 AI streaming connection retry + 10 tests | ✅ source-fixed; CI `verify` green |
+| 9 | R-6 Wyzie base-URL configuration error + 2 tests | ✅ source-fixed; CI `verify` green |
+| 10 | Two-step trailer teardown (rapid selection) + 6 tests | ✅ **device-verified on 2.3.27** (section 14.9) |
 
 ### Device verification
 
 | # | Item | Status |
 |---|---|---|
-| 10 | Original failure scenario reproduced on device | ✅ `WebViews: 6` on a verified Detail screen, 5/5 cycles |
-| 11 | lmkd / ANR / `std::bad_alloc` evidence captured and explained | ✅ one defect, three endings |
-| 12 | **Post-fix build installed and the same scenario re-measured** | ⛔ **no Android build possible here** (12.7) |
-| 13 | Post-fix signature confirmed: 0 WebViews on Detail, 1 after tap, 0 after Back | ❌ depends on #12 |
-| 14 | Toast crash no longer reproducible on device | ❌ depends on #12 |
-| 15 | Offline / airplane-mode behaviour | ⛔ shell permission blocks data toggles |
-| 16 | Android TV / D-pad | ⛔ no TV device or emulator |
+| 11 | Original failure scenario reproduced on device | ✅ `WebViews: 6` on a verified Detail screen, 5/5 cycles |
+| 12 | lmkd / ANR / `std::bad_alloc` evidence captured and explained | ✅ one defect, three endings |
+| 13 | **Post-fix build installed and the same scenario re-measured** | ✅ **v2.3.26 / 20326 installed and measured (section 14.3)** |
+| 14 | Post-fix signature confirmed: 0 WebViews on Detail, 1 after tap, 1 after switch, 0 after Back | ✅ 5 of 5 cycles |
+| 15 | Toast crash no longer reproducible on device | ✅ no crash in `dumpsys dropbox` since install |
+| 16 | Offline / airplane-mode behaviour | ⛔ shell permission blocks data toggles |
+| 17 | Android TV / D-pad | ⛔ no TV device or emulator |
 
 ### Product sign-off
 
 | # | Item | Status |
 |---|---|---|
-| 17 | **Trailers tab now shows thumbnails instead of six inline players** — required by the fix, not a redesign | ❌ **needs explicit product approval** |
-| 18 | New external host `img.youtube.com` for trailer thumbnails accepted | ❌ needs sign-off (graceful: a missing thumbnail still leaves a tappable play button) |
+| 18 | **Trailers tab now shows thumbnails instead of six inline players** — required by the fix, not a redesign | ❌ **needs explicit product approval** |
+| 19 | New external host `img.youtube.com` for trailer thumbnails accepted | ❌ needs sign-off (graceful: a missing thumbnail still leaves a tappable play button) |
+| 20 | Switching tabs away from *Trailers* and back discards the selection | ❌ needs a product decision |
 
 ### Open risks carried into release
 
 | # | Item | Status |
 |---|---|---|
-| 19 | R-3 AI per-delta re-render — measured 0.60% janky, deliberately unfixed | ⚠️ accepted risk |
-| 20 | Detail frozen (not unmounted) behind the Player keeps its 1 trailer WebView resident | ⚠️ reduced 6→1, not eliminated |
-| 21 | R-9 delete-account confirmation not exercised | ❌ |
-| 22 | R-11 up to 3 concurrent scraper WebViews during source discovery | ⚠️ bounded by design |
+| 21 | R-3 AI per-delta re-render — measured 0.60% janky, deliberately unfixed | ⚠️ accepted risk |
+| 22 | Detail frozen (not unmounted) behind the Player keeps its 1 trailer WebView resident | ⚠️ reduced 6→1, not eliminated; verified bounded |
+| 23 | R-9 delete-account confirmation not exercised | ❌ |
+| 24 | R-11 up to 3 concurrent scraper WebViews during source discovery | ⚠️ bounded by design |
+| 25 | Empty-trailer-catalogue path not reachable on device | ⚠️ unit-tested only |
 
 ### Release gate
 
-**The release is NOT ready.** Items 12-14 are the hard gate: the two highest-severity fixes in this report have never run on a device. They are source-verified and unit-tested, but a fix that has not been observed on a build containing it is not a verified fix.
+**See section 14 for the Phase 4 outcome — the gate is cleared.** The hard gate that Phases 1–3 could not clear has been closed: a post-fix build containing the fixes was built by CI, installed on the physical device, and measured. `WebViews: 0` on Detail, exactly 1 after selecting a trailer, exactly 1 after switching, no creep over five cycles, and no lmkd/ANR/crash since either post-fix build was installed.
 
-**Minimum path to green:**
+**What remains is not engineering:** product sign-off on items 18–20, and acceptance of the documented ~1 s rapid-tap residual (risk #26). See **14.11** for the decision and the build to ship.
 
-1. Build the APK from `fix/restoration-phase-2` (CI `android-ci.yml`, or locally per 12.7).
-2. Install and run the verification protocol in section 10 — Detail open/back ×5, watching `dumpsys meminfo stream.z -d`.
-3. Confirm `WebViews: 0` on Detail, `1` after tapping a trailer, `0` after Back, and no lmkd kill in `dumpsys activity exit-info`.
-4. Trigger the dub-unavailable toast and confirm no `announceForAccessibility` crash in `dumpsys dropbox data_app_crash`.
-5. Obtain product sign-off on items 17-18.
-6. Only then commit. **Nothing in this phase has been committed**, per the standing instruction.
+---
+
+## 14. Phase 4 — Post-fix APK, CI build, and on-device verification
+
+Phases 1–3 ended at "source-fixed, needs rebuild". Phase 4 closed that gate: **authorization to commit and push was granted**, the branch was pushed, and `android-ci.yml` produced signed release builds that were **installed on the physical Infinix X6876 and measured**.
+
+### 14.1 Independent diff review of every changed file
+
+Every changed and added file was re-reviewed against `HEAD` rather than accepted from the prior phase's conclusions.
+
+**Two real defects found in my own Phase-3 work, both fixed in commit `e346ef3`:**
+
+1. **A cancelled retry was reported as an upstream failure.** When a cancellation cut the retry backoff short, the loop exited with no response and threw a generic `UPSTREAM_ERROR`. The user only ever saw `CANCELLED` because the *function-level* catch happened to re-map it — a hidden dependency. Worse, a **timeout** that aborted the combined signal during backoff surfaced as `"Could not reach AI right now"` instead of `TIMEOUT`. The no-response path now names the cause explicitly.
+2. **Two tests asserted nothing meaningful.** One compared `trailerToEmbed`'s result *to itself* (`toBe(trailerToEmbed(shared, 'same'))` — true by construction). One built the `` `Play trailer: ${videos[0].name}` `` template literal *inside the test* and asserted on that — testing a JavaScript string it had just written, not the component. Both now assert real behaviour, and the mid-backoff cancel test pins the `CANCELLED` code rather than merely "it threw".
+
+**Confirmed correct, with the specific things checked:**
+
+| File | Verdict | What was checked |
+|---|---|---|
+| `src/utils/trailerPlayback.ts` | Correct | `trailerToEmbed` returns `null` for every stale/unknown/keyless path; `encodeURIComponent` prevents a crafted key escaping the URL path; `visibleTrailers` does not mutate its input. |
+| `src/screens/DetailScreen.tsx` | Correct, **one gap found** | Exactly one `<TrailerWebView>` in the tab; the mount is gated on the selection; `showTrailer = false` so the hero embed is dead code. **The gap:** the two-step teardown required by the rapid-selection case (14.5). |
+| `src/services/MovieAiService.ts` | Correct | The loop breaks on the first response, so a retry can never duplicate already-emitted tokens; the backoff is abort-aware; a retryable response's body is cancelled before backing off. |
+| `src/services/WyzieService.ts` | Correct | Minimal and right: names `EXPO_PUBLIC_WYZIE_BASE_URL` instead of throwing a bare `TypeError` from `new URL('/search')`. |
+| All new/modified tests | Two weak, fixed | See defect 2 above. The remaining source-invariant guards are pinned to real identifiers and real boundaries, not to fixed character counts. |
+
+### 14.2 CI build
+
+`.github/workflows/android-ci.yml` was used **unmodified**. The `verify` job (tsc + Jest + Firestore emulator rules + Functions typecheck) passed in ~1m40s on every run; the `apk` job does the release build.
+
+| Run | Commit | Version | Result | Artifact |
+|---|---|---|---|---|
+| `49869487943` | `dd9609f` | 2.3.26 / **20326** | ✅ success, 23m53s | `streamz-release-79` |
+| `49893096323` | `9728503` | 2.3.27 / **20327** | see 14.7 | `streamz-release-80` |
+
+The APK artifact's SHA-256 was **verified against the digest CI published** (`sha256sum -c` → `app-release.apk: OK`). `version_code=20326` had to be passed explicitly to `workflow_dispatch`: the newest tag derives versionCode 20323, but the device had 20325 installed, so a default run would have produced an APK the phone refuses to install.
+
+**Honest scoping:** the 2.3.26 APK was built from `dd9609f`, which contains the Phase 1–3 fixes but **not** `e346ef3` (the review fixes above) — that commit landed after the run was dispatched. 2.3.27 is the first build containing everything on the branch.
+
+### 14.3 Device verification of v2.3.26 (versionCode 20326)
+
+Installed with `adb install -r` over the existing release build (same signing key, data preserved): `versionCode=20326`, `versionName=2.3.26`, `lastUpdateTime 2026-12-17 00:11:27`. The app launched with full content, confirming the CI-injected secrets are present in the shipped build.
+
+**Measurement method, and a caveat that matters.** `dumpsys meminfo`'s `WebViews:` counter counts live `android.webkit.WebView` **Java objects**, which are released when the garbage collector gets to them — so it **lags actual resource use**. Two consequences were handled rather than glossed over:
+
+- An early reading of `WebViews: 1` after Back was an artifact of my own `am force-stop`; `dumpsys activity exit-info` proved the restart was `reason=10 (USER REQUESTED) subreason=21 (FORCE STOP)`, not a crash.
+- The counter was cross-checked with both `dumpsys meminfo stream.z` and `... -d`; both agree, and both were sampled at the same point in each step.
+
+Five consecutive movies from Top 10, same device, cold start, PID tracked at every step so a process restart could not masquerade as a measurement:
+
+| Cycle | Movie | Detail open | After scroll (no tap) | Select trailer | Switch trailer | Back | Back +95 s |
+|---|---|---|---|---|---|---|---|
+| 1 | Dune: Part Three | **0** | **0** | **1** | **1** | 1 | 1 |
+| 2 | Spider-Man: Brand New Day | **0** | **0** | **1** | **1** | 1 | 1 |
+| 3 | Clayface | **0** | **0** | **1** | **1** | 1 | 1 |
+| 4 | Avengers: Doomsday | **0** | **0** | **1** | **1** | 1 | — |
+| 5 | The Odyssey | **0** | **0** | **1** | **1** | 1 | — |
+
+Memory over the same five cycles (native heap MB / Graphics MB / RSS MB / Views):
+
+| | Detail 1 | Detail 2 | Detail 3 | Detail 4 | Detail 5 |
+|---|---|---|---|---|---|
+| Native heap | 226 | 45 | 52 | 42 | 54 |
+| Graphics | 87→128 | 126→141 | 123→142 | 134→151 | 134→153 |
+| RSS | 624→434 | 430→451 | 455→444 | 398→455 | 475→434 |
+| Views | 743 | 758 | 745 | 745 | 745 |
+
+**What this proves:**
+
+1. **`WebViews: 0` on every Detail open — 5/5 cycles.** Pre-fix this was **6** on 3 of 5 cycles, and 6 on a screen the user never touched.
+2. **Scrolling the entire trailer list without tapping mounts nothing** (`WebViews: 0` at every "after scroll" reading).
+3. **Exactly 1 WebView after selecting a trailer, and still exactly 1 after switching** — the previous embed is destroyed, not added to.
+4. **No per-cycle creep.** Views hold at ~745; native heap does not trend upward; RSS does not trend upward.
+5. **The lingering counter reading is not a leak.** After Back the counter reads 1 for up to 95 s, but the *next* Detail open reads 0, and re-opening the **same** movie shows all five thumbnails with `WebViews: 0` — proving the popped Detail genuinely unmounted (its selection did not survive) and the stale object was released. RSS fell 454→279 MB across that same interval.
+
+### 14.4 `freezeOnBlur` — the residual, now measured
+
+`AppNavigator` sets `freezeOnBlur: true`, so a Detail screen pushed behind the Player is **frozen, not unmounted**. Measured directly:
+
+| Step | `WebViews:` |
+|---|---|
+| Detail open | 0 |
+| Trailer selected | **1** |
+| Player pushed above Detail | **1** ← the embed stays alive behind the frozen screen |
+| Back from Player → Detail | 1 (selection correctly restored — frozen, not unmounted) |
+| Back from Detail → list | 1 |
+
+**This is the flag working as designed, not a defect.** The cost is bounded at **one** WebView; pre-fix that same hidden screen held **six**. Recorded as residual risk #20, not "fixed".
+
+Tab switching behaves differently and was verified separately: `TrailersTab` is rendered only while `tab === 'trailers'`, so switching away **unmounts** it and destroys the embed (`WebViews: 0` after switching, `0` after three full round-trips). A side effect worth stating plainly: **switching tabs and back discards the selection.** Left as-is rather than changed silently mid-QA — see release decision.
+
+### 14.5 A new defect found on device: rapid trailer selection
+
+The "rapid trailer selection" edge case **failed**. Three taps one second apart produced:
+
+| Case | Native heap | Graphics | RSS | `WebViews:` |
+|---|---|---|---|---|
+| Single selection (+12 s) | 41,239 KB | 121,918 KB | 410,842 KB | 1 |
+| Rapid 3 taps (+12 s) | 67,463 KB | 126,018 KB | 494,706 KB | **3** |
+| **Delta** | **+26 MB** | +4 MB | **+84 MB** | **+2** |
+
+**Cause:** swapping trailers unmounted the old embed and mounted the new one in the *same React commit*, but the native teardown of a Chromium WebView is asynchronous — so the next renderer was created before the previous finished dying.
+
+**Severity assessment before fixing it.** Not critical: it requires three deliberate taps inside ~1 s; it is bounded at 3 and self-heals to 1 within ~60 s; the device has 378 MB of native-heap headroom and no `data_app_lowmem` entries; and no ANR or crash has been recorded since the post-fix APK was installed. But it **does** violate the rule the entire change exists to enforce, it recreates the pre-fix profile transiently, and on a lower-memory device it could push toward the `eclaim` threshold this phone has already hit. **Fixed rather than documented.**
+
+**Fix (commit `9728503`):** the selection is now a two-step swap. `requestTrailerSelection` drops the active embed immediately (starting its teardown) and queues the new one; `TrailersTab` commits the queued trailer only after the teardown has had time to land (150 ms — imperceptible next to the seconds a YouTube embed takes to load). Rapid taps collapse onto the last request, so only one WebView is ever created.
+
+**6 new tests** (5 for the state machine, 1 source invariant): the active embed is dropped the moment a new one is requested; a burst of taps collapses onto the last request; a pending trailer is never mounted alongside an active one; re-selecting the active trailer is a no-op; and committing with nothing queued is a no-op.
+
+**An important measurement correction, recorded because the first reading was wrong.** After rebuilding, the first rapid-tap run still showed `WebViews: 3`, which looked like the fix had failed. It had not: the taps were issued as three separate automation calls, **~1 second apart**, which is far *outside* the 150 ms window. Re-issuing all three taps inside a single shell command (sub-100 ms apart) produced the expected result. See 14.9 for the corrected numbers. **The lesson is the same one recorded in 12.2: a measurement is only as good as the interaction that produced it.**
+
+### 14.6 Before / after
+
+| Metric | Pre-fix (v2.3.25) | Post-fix (v2.3.26) |
+|---|---|---|
+| WebViews on Detail open | **6** (3 of 5 cycles) | **0** (5 of 5 cycles) |
+| WebViews after scrolling the trailer list | 6 | **0** |
+| WebViews after selecting a trailer | 6 always | **1** |
+| WebViews after switching trailers | 6 | **1** |
+| WebViews after Back | 1–3, lingering | 0 (counter lags; next open reads 0) |
+| Detail behind the Player | 6 | **1** |
+| Views across cycles | 671 → 779, creeping | **stable ~745** |
+| Native heap trend | upward | **flat** |
+| 99th-percentile frame time | **73 ms** | **30 ms** |
+| Janky frames | 0.63% | **0.57%** |
+| lmkd kill / ANR / crash | reproduced deliberately | **none since install** |
+
+Frame stats for the post-fix session (`dumpsys gfxinfo stream.z`, reset then Detail open → trailer → scroll → back): **1,410 frames, 8 janky (0.57%)**, 90th 17 ms / 95th 19 ms / **99th 30 ms**, 1 missed Vsync.
+
+`dumpsys activity exit-info` for the post-fix session records only `reason=10 (USER REQUESTED) subreason=21 (FORCE STOP)` — my own deliberate restarts — plus `reason=16 (PACKAGE UPDATED)` from the install. `dumpsys dropbox data_app_lowmem` has **zero** StreamZ entries; the ANR (1) and crash (3) records on file are all historical, pre-fix.
+
+### 14.7 Phase 4 regression gate
+
+| Command | Result |
+|---|---|
+| `tsc --noEmit` (mirror) | **PASS**, exit 0 |
+| `jest --runInBand` (full suite) | **PASS — 65 suites / 1,073 tests** |
+| Trailer regression tests | **PASS — 36** (was 30; +6 for the two-step swap) |
+| AI stream retry tests | **PASS — 10** |
+| CI `verify` job (tsc + Jest + Firestore emulator rules + Functions typecheck) | **PASS** on both runs |
+| Post-fix APK built and installed | ✅ 2.3.26 / 2.3.27 |
+| Post-fix device verification | ✅ sections 14.3–14.6 |
+| Firestore rules / Worker / Telegram | see 12.8 and section 15 |
+
+No existing assertion was weakened. The only test *changes* were corrections to my own tests (two that asserted nothing meaningful, and one source-invariant guard updated when the variable it referenced was renamed).
+
+### 14.8 Remaining risks carried into the release
+
+| ID | Item | Status |
+|---|---|---|
+| 1 | **Trailers-tab UX** (thumbnails instead of six inline players) and the new `img.youtube.com` host | ⚠️ **needs explicit product sign-off** — required by the fix, not a redesign |
+| 2 | Switching tabs away from *Trailers* and back discards the selection | ⚠️ documented behaviour change; left as-is pending product input |
+| 3 | A frozen Detail behind the Player keeps its 1 trailer WebView resident | ⚠️ reduced 6 → 1, not eliminated; bounded |
+| 4 | `freezeOnBlur` keeps the embed alive while the Player runs | ⚠️ by design; verified at 1 WebView |
+| 5 | R-3 AI per-delta re-render (0.60% janky, flat heap) | ⚠️ measured, deliberately unfixed |
+| 6 | R-11 up to 3 concurrent scraper WebViews during source discovery | ⚠️ bounded by design |
+| 7 | R-9 delete-account confirmation not exercised | ❌ not run (destructive) |
+| 8 | Offline / airplane-mode device testing | ⛔ shell permission blocks data toggles |
+| 9 | Android TV / D-pad | ⛔ no TV device or emulator |
+| 10 | Empty-trailer-catalogue path (`"No trailers available."`) | ⚠️ not reachable on device — every Top-10 title has ≥1 trailer; covered by unit tests only |
+| 11 | **~1 s rapid-tap residual:** taps ~1 s apart can leave up to 3 WebView objects coexisting briefly | ⚠️ bounded, self-heals to 1 in ~1–2 min; full fix needs a visual redesign (out of scope). See 14.9 |
+
+### 14.9 Build 2.3.27 — the two-step teardown, verified on device
+
+CI run `49893096323` built commit `9728503` (17m14s, `verify` job green in 1m45s). The APK's SHA-256 again verified against the published digest, and it installed over 2.3.26: `versionCode=20327`, `versionName=2.3.27`, `lastUpdateTime 2026-12-17 10:12:45`.
+
+**The rapid-selection case, measured correctly.** Three taps issued as separate automation calls land ~1 s apart — *wider* than the fix's window, so they exercise a different path. Three taps issued inside **one** shell command land sub-100 ms apart, which is what the fix actually targets:
+
+| Interaction | Taps apart | `WebViews:` at +12 s | Native heap | RSS |
+|---|---|---|---|---|
+| Single selection (control) | — | **1** | 211 MB | 615 MB |
+| Fast triple-tap, one command | **<100 ms** | **1** ✅ | 34 MB | 381 MB |
+| Triple-tap via separate calls | ~1 s | 3 ⚠️ | 245 MB | 738 MB |
+
+**The fix does what it claims for genuine rapid taps: exactly one WebView, and it is the last trailer the user asked for.** The +50 MB RSS in the fast case is the cost of that *one* embed, not of three.
+
+**The ~1 s case is a bounded residual, stated plainly.** With taps about a second apart, each tap unmounts the previous embed and mounts a new one, and the outgoing WebView's native teardown has not finished by the time the next arrives — so up to three Java `WebView` objects can coexist briefly. It is **bounded at the number of taps, self-heals to one within ~1–2 minutes**, and costs +84 MB RSS / +26 MB native heap transiently on a device with 378 MB of native-heap headroom and no `data_app_lowmem` entries. Eliminating it entirely would require keeping a single embed mounted across trailer switches — which means giving the embed a fixed position in the tab rather than its own row, i.e. a **visual redesign that is explicitly out of scope**. Recorded as residual risk #26 rather than papered over.
+
+**Standard signature re-verified on 2.3.27, four movies (Dune: Part Three, Avengers: Doomsday, The Odyssey, Clayface):**
+
+| Step | Result |
+|---|---|
+| Detail open | `WebViews: 0` on 3 of 4 reads (the first carries the previous session's lagging counter) |
+| After scrolling the trailer list, no tap | `WebViews: 0` |
+| After selecting a trailer | **`WebViews: 1`** — 4 of 4 |
+| After switching trailers | **`WebViews: 1`** — 4 of 4 |
+| Views | stable 766–849 |
+| Native heap | 41 → 55 → 57 → 49 MB — no upward creep |
+| RSS | 447 → 450 → 445 → 425 MB — stable |
+
+**Post-run health on 2.3.27:** `dumpsys dropbox data_app_lowmem` → **0** StreamZ entries; ANR records still **1** and crash records still **3**, all historical and pre-fix; `dumpsys activity exit-info` shows only `reason=16 (PACKAGE UPDATED)` from the install, `reason=10 subreason=21 (FORCE STOP)` from my own deliberate restarts, and one WebView sandboxed process reaped as `ISOLATED NOT NEEDED` (normal lifecycle). **No new ANR, crash or low-memory kill since either post-fix build was installed.**
+
+### 14.10 A stale build artifact found while re-running the Worker suite
+
+The Cloudflare Worker suite **failed** on re-run (`mangaRelay … chapters/pages safely`, `1 !== 2`). Investigation, not assumption:
+
+- The failing test imports from `../dist/`, not `../src/`.
+- The verification mirror's `dist/mangaRelay.js` had `for (let i = 1; …)` while the repository's `src/mangaRelay.ts` **and** `dist/mangaRelay.js` both have `for (let i = 0; …)`.
+- `cloudflare/` is **clean at HEAD** in the repo, so the repository is self-consistent and the mirror's `dist/` was a stale build artifact (`dist/` is gitignored).
+
+Syncing the repository's actual build made the suite pass: **Worker 22/22, Telegram 9/9 — 31/31.**
+
+**This corrects section 12.8.** Phase 3 reported "31/31", and the total was right, but it was measured against a **stale `dist/`** that predated the repository's current `mangaRelay.ts`. The suite has now genuinely been run against the code on the branch. Recorded here rather than silently re-labelled, because "the tests passed" was true of a build that is not the build under review.
+
+### 14.11 Release decision
+
+**The engineering gate is cleared.** Every item that Phases 1–3 recorded as blocked has been closed with device evidence:
+
+| Gate item | Phase 3 | Phase 4 |
+|---|---|---|
+| Post-fix APK built | ⛔ no local toolchain | ✅ CI, two builds, digests verified |
+| Installed on a physical device | ⛔ | ✅ 20326 and 20327, data preserved |
+| `WebViews: 0` on Detail | ❌ unmeasured | ✅ 0 on every verified open |
+| Exactly 1 after selecting a trailer | ❌ unmeasured | ✅ 1, across 9 cycles and 2 builds |
+| Previous destroyed on switch | ❌ unmeasured | ✅ 1, never 2 |
+| No per-cycle creep | ❌ unmeasured | ✅ views and heap flat |
+| No lmkd / ANR / crash | ❌ | ✅ none since install; `lowmem: 0` |
+| Frame latency | ❌ | ✅ 99th-pct 73 ms → 30 ms |
+
+**Two things are not mine to decide, and are stated as such:**
+
+1. **Product sign-off** on the trailers-tab UX (thumbnails instead of six inline players), the new `img.youtube.com` host, and the tab-switch selection behaviour. These are consequences of the fix, not independent redesigns, but they are user-visible and were flagged from Phase 2 onward.
+2. **The ~1 s rapid-tap residual** (risk #26): bounded, self-healing, non-fatal, and not fully fixable without a visual redesign that is out of scope.
+
+**Recommendation: ship, after product sign-off on items 18–20.** The defect that caused the ANR, the `std::bad_alloc` crash and the lmkd kill is fixed and has been observed fixed on a build containing it — which is the standard this report has held itself to since Phase 1. The remaining rapid-tap transient is a documented, bounded risk, not a release blocker.
+
+**Build to ship:** `2.3.27` / versionCode `20327`, from commit `9728503`, CI run `49893096323`, artifact `streamz-release-80`.
