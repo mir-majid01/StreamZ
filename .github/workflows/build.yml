@@ -168,7 +168,9 @@ jobs:
       - name: Assemble release APK
         working-directory: android
         env:
-          ORG_GRADLE_PROJECT_reactNativeArchitectures: armeabi-v7a,arm64-v8a
+          # arm64-v8a only: each extra ABI duplicates every native library
+          # (libwebrtc ~15-20 MB per ABI). Keep in sync with android-ci.yml.
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a
           STREAMZ_RELEASE_STORE_FILE: ${{ runner.temp }}/streamz-release.keystore
           STREAMZ_RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           STREAMZ_RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}

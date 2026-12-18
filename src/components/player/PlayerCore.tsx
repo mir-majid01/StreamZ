@@ -146,10 +146,18 @@ import { useVideoQuality } from '@/src/hooks/useVideoQuality';
 import { File } from 'expo-file-system';
 import {
   fetchHlsMasterInfo,
+  fetchHlsPlaylistType,
   formatResolutionLabel,
   type HlsAudioRendition,
+  type HlsPlaylistType,
   type Variant,
 } from '@/src/utils/hlsVariants';
+import {
+  buildPlaybackIdentityKey,
+  evaluateTruncation,
+  isTruncationDecisionPending,
+  type TruncationReason,
+} from '@/src/utils/truncationGuard';
 import {
   buildSiblingQualitySources,
   mergeVideoVariants,
@@ -226,6 +234,52 @@ interface PlayerCoreProps {
    * but the loaded media tracks do not include that language at all.
    */
   onAudioLanguageMismatch?: (claimedLanguage: string, resumeFrom: number) => void;
+  /**
+   * Expected length of this title in minutes (TMDB runtime / episode runtime).
+   * When set, a stream whose reported duration is drastically shorter is
+   * treated as truncated and reported via `onTruncatedStream` so the screen
+   * can fail over to a source that actually carries the full film.
+   */
+  expectedRuntimeMinutes?: number | null;
+  /**
+   * True once the expected-runtime lookup has settled — either it returned a
+   * runtime or it failed. While this is false the truncation guard waits
+   * instead of deciding, so a runtime that arrives late is still used.
+   */
+  expectedRuntimeSettled?: boolean;
+  /**
+   * The loaded stream's duration is drastically shorter than the title's
+   * expected runtime (e.g. 20 min of a 3-hour movie). Fires once per mounted
+   * source with the stream's duration and the current playhead.
+   */
+  onTruncatedStream?: (durationSeconds: number, resumeFrom: number) => void;
+  /**
+   * Sanitized diagnostics for truncated-stream detection. Receives the
+   * expected and actual runtimes plus a machine-readable reason so the screen
+   * can log or surface the detection without leaking URLs or keys.
+   */
+  onTruncatedDiagnostics?: (
+    payload: {
+      expectedRuntimeMinutes: number | null;
+      actualDurationSeconds: number | null;
+      isVod: boolean;
+      reason: TruncationReason;
+    },
+  ) => void;
+  /**
+   * Skip re-applying the persisted preferred-quality pin on this mount. Used
+   * by the pinned-quality retry: when a pinned rendition errors, the screen
+   * remounts the SAME stream with this flag so playback restarts on adaptive
+   * quality instead of pinning the rendition that just failed.
+   */
+  skipInitialQualityPin?: boolean;
+  /**
+   * The user's pinned quality rendition failed in the native player (while
+   * the stream itself may be perfectly fine at other renditions). The screen
+   * gets one chance to remount the same stream on adaptive quality before
+   * failing the whole source over.
+   */
+  onPinnedQualityFailed?: (resumeFrom: number, qualityLabel: string) => void;
 }
 
 /** Android has no PiP concept below API 26; iOS/tvOS support it wherever the
@@ -292,6 +346,12 @@ export const PlayerCore = ({
   onPlayRecommendation,
   privateVault = false,
   onAudioLanguageMismatch,
+  expectedRuntimeMinutes = null,
+  expectedRuntimeSettled = false,
+  onTruncatedStream,
+  onTruncatedDiagnostics,
+  skipInitialQualityPin = false,
+  onPinnedQualityFailed,
 }: PlayerCoreProps) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isFocused = useIsFocused();
@@ -800,6 +860,20 @@ export const PlayerCore = ({
   const isHls =
     !!masterUri && (sourceObj?.type === 'm3u8' || masterUri.includes('.m3u8'));
   const [hlsVariants, setHlsVariants] = useState<Variant[]>([]);
+  /**
+   * Playlist classification for the manifest we probed.
+   *
+   * It is scoped to `mediaKey` (the manifest identity) and carries a
+   * `resolved` flag, because "not classified yet" and "classified as
+   * UNKNOWN" are different states: the first must not be mistaken for the
+   * second, or the truncation guard would finalise its one-shot decision
+   * before the manifest probe ever finished.
+   */
+  const [hlsClassification, setHlsClassification] = useState<{
+    mediaKey: string;
+    type: HlsPlaylistType;
+    resolved: boolean;
+  }>({ mediaKey: '', type: 'UNKNOWN', resolved: false });
   const [nativeVideoTracks, setNativeVideoTracks] = useState<VideoTrack[]>([]);
   const [detectedResolutionLabel, setDetectedResolutionLabel] = useState<string | null>(null);
   const [selectedVariantUri, setSelectedVariantUri] = useState<string | null>(
@@ -808,6 +882,61 @@ export const PlayerCore = ({
   const variants = useMemo<NativeVariant[]>(
     () => mergeVideoVariants(hlsVariants, nativeVideoTracks, masterUri),
     [hlsVariants, nativeVideoTracks, masterUri],
+  );
+  /**
+   * Fingerprint of the request headers. Using the header *contents* rather
+   * than the object identity keeps the manifest effect from re-running (and
+   * re-downloading the master) when the parent hands down an equivalent but
+   * freshly allocated headers object.
+   */
+  const sourceHeadersFingerprint = useMemo(() => {
+    const headers = sourceObj?.headers;
+    if (!headers) return '';
+    return Object.keys(headers)
+      .sort()
+      .map((key) => `${key}=${headers[key]}`)
+      .join('&');
+  }, [sourceObj?.headers]);
+  /**
+   * Identity of the manifest we probe. Changing it invalidates the previous
+   * classification — a stale VOD verdict must never survive into another
+   * stream.
+   */
+  const mediaIdentityKey = useMemo(
+    () => `${masterUri ?? ''}#${sourceHeadersFingerprint}`,
+    [masterUri, sourceHeadersFingerprint],
+  );
+  /**
+   * Identity of the *playback* the truncation guard is scoped to. This is
+   * deliberately wider than `mediaIdentityKey`: the same master URL can be
+   * reused for another title, episode or session, and the one-shot decision
+   * must be re-made for each of them.
+   */
+  const playbackIdentityKey = useMemo(
+    () =>
+      buildPlaybackIdentityKey({
+        itemId: item?.id != null ? String(item.id) : null,
+        mediaType: item?.media_type ?? null,
+        title: title ?? null,
+        season: season ?? null,
+        episode: episode ?? null,
+        imdbId: imdbId ?? null,
+        masterUri: masterUri ?? null,
+        sourceUri:
+          typeof sourceObj?.uri === 'string' ? sourceObj.uri : null,
+        headersFingerprint: sourceHeadersFingerprint,
+      }),
+    [
+      item?.id,
+      item?.media_type,
+      title,
+      season,
+      episode,
+      imdbId,
+      masterUri,
+      sourceObj?.uri,
+      sourceHeadersFingerprint,
+    ],
   );
   const didApplyInitialQualityRef = useRef(false);
   const { pickInitial: pickInitialVariant } = useVideoQuality();
@@ -1165,6 +1294,31 @@ export const PlayerCore = ({
     sidecarTextTracks,
   ]);
 
+  // Subtitle failures otherwise only surface inside the settings drawer, so
+  // "nothing shows up" looks like a broken player rather than a subtitle
+  // problem. Toast the first failure of each kind; the ref resets when the
+  // error clears (e.g. the user picks a track that works).
+  const lastSubtitleToastRef = useRef<string | null>(null);
+  useEffect(() => {
+    const message = nativeSubtitleError ?? wyzieCueError ?? wyzieError;
+    if (!message) {
+      lastSubtitleToastRef.current = null;
+      return;
+    }
+    if (lastSubtitleToastRef.current === message) return;
+    lastSubtitleToastRef.current = message;
+    toast.show({
+      placement: 'top',
+      duration: 3600,
+      render: ({ id }) => (
+        <Toast nativeID={id} action="warning" variant="solid">
+          <ToastTitle>Subtitles unavailable</ToastTitle>
+          <ToastDescription>{message}</ToastDescription>
+        </Toast>
+      ),
+    });
+  }, [nativeSubtitleError, wyzieCueError, wyzieError, toast]);
+
   // -------------------------------------------------------------------------
   // Player state (mirrors what expo-video's `useEvent`/`player.*` used to
   // expose, now derived from react-native-video's declarative props/events).
@@ -1356,6 +1510,10 @@ export const PlayerCore = ({
   useEffect(() => {
     setNativeVideoTracks([]);
     setDetectedResolutionLabel(null);
+    // Any manifest change invalidates the previous classification. The
+    // `resolved: false` state means "not classified yet", which is distinct
+    // from "classified as UNKNOWN" — the truncation guard waits for it.
+    setHlsClassification({ mediaKey: mediaIdentityKey, type: 'UNKNOWN', resolved: false });
     if (!isHls || !masterUri || isOfflineSource) {
       setHlsVariants([]);
       setHlsAudioRenditions([]);
@@ -1366,20 +1524,78 @@ export const PlayerCore = ({
     }
     let cancelled = false;
     hlsRenditionsSettledRef.current = false;
-    fetchHlsMasterInfo(masterUri, sourceObj?.headers).then((info) => {
+    fetchHlsMasterInfo(masterUri, sourceObj?.headers, undefined, {
+      // Classify from the child media playlists: the VOD/LIVE markers live
+      // there, never on the master.
+      classifyFromChildren: true,
+      // Reuse the manifest the detail screen already probed instead of
+      // downloading it a second time.
+      reuseCached: true,
+    }).then((info) => {
       if (!cancelled) {
         if (info.ok) markPlayback('manifest');
         hlsAudioRenditionsRef.current = info.audioRenditions;
         hlsRenditionsSettledRef.current = true;
         setHlsVariants(info.variants);
         setHlsAudioRenditions(info.audioRenditions);
+        setHlsClassification({
+          mediaKey: mediaIdentityKey,
+          type: info.playlistType,
+          resolved: true,
+        });
         evaluateAudioMismatch();
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [isHls, masterUri, isOfflineSource, sourceObj?.headers, evaluateAudioMismatch]);
+  }, [
+    isHls,
+    masterUri,
+    isOfflineSource,
+    sourceObj?.headers,
+    mediaIdentityKey,
+    evaluateAudioMismatch,
+  ]);
+
+  /**
+   * Re-classify from the rendition the player is actually pinned to.
+   *
+   * The manifest probe classifies from the child playlists of every variant
+   * (all of them must agree). When the user pins a quality — or the stored
+   * preference pins one at mount — that rendition's child playlist is the one
+   * being played, so its own verdict is authoritative. The child response was
+   * already downloaded during the probe, so this costs no extra request.
+   *
+   * Only a URI that really is one of the master's variants is used: the
+   * merged quality list also contains synthetic track URIs for native-only
+   * tracks, which are not fetchable.
+   */
+  useEffect(() => {
+    if (!selectedVariantUri) return;
+    if (!hlsVariants.some((variant) => variant.uri === selectedVariantUri)) return;
+    if (hlsClassification.mediaKey !== mediaIdentityKey) return;
+    let cancelled = false;
+    fetchHlsPlaylistType(selectedVariantUri, sourceObj?.headers, undefined, {
+      reuseCached: true,
+    }).then((type) => {
+      if (cancelled) return;
+      setHlsClassification((current) => {
+        if (current.mediaKey !== mediaIdentityKey) return current;
+        if (current.resolved && current.type === type) return current;
+        return { mediaKey: mediaIdentityKey, type, resolved: true };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedVariantUri,
+    hlsVariants,
+    hlsClassification.mediaKey,
+    mediaIdentityKey,
+    sourceObj?.headers,
+  ]);
 
   // -------------------------------------------------------------------------
   // Source construction. The `source` PROP given to `<Video>` is built ONCE
@@ -1447,11 +1663,17 @@ export const PlayerCore = ({
   useEffect(() => {
     if (didApplyInitialQualityRef.current) return;
     if (!variants.length) return;
+    // Pinned-quality retry mount: the preferred rendition just errored, so
+    // start this mount on adaptive quality instead of pinning it again.
+    if (skipInitialQualityPin) {
+      didApplyInitialQualityRef.current = true;
+      return;
+    }
     const initial = pickInitialVariant(variants);
     didApplyInitialQualityRef.current = true;
     if (!initial) return;
     setSelectedVariantUri(initial.uri);
-  }, [variants, pickInitialVariant]);
+  }, [variants, pickInitialVariant, skipInitialQualityPin]);
 
   const onSelectQuality = useCallback((variant: Variant | null) => {
     setSelectedVariantUri(variant?.uri ?? null);
@@ -1565,16 +1787,119 @@ export const PlayerCore = ({
     [resumeFrom, finishSidecarResume, onPlaybackConfirmed],
   );
 
+  // -------------------------------------------------------------------------
+  // Truncated-stream guard. A scraped source can hand back a file that only
+  // carries part of the title — a partial upload reads as a perfectly normal
+  // 20-minute stream. When the loaded duration is drastically shorter than
+  // the title's known runtime, report it once so `PlayerScreen` can fail over
+  // to a source that carries the whole film instead of letting the user watch
+  // a stub to its (false) end.
+  //
+  // Safeguards:
+  //   * VOD only — the playlist must be classified as VOD (EXT-X-ENDLIST or
+  //     EXT-X-PLAYLIST-TYPE:VOD). LIVE and UNKNOWN playlists are skipped
+  //     entirely because live HLS playlists can report finite sliding-window
+  //     durations that are not the title's full runtime.
+  //   * The decision is scoped to `playbackIdentityKey`, so a previous title's
+  //     verdict never suppresses a new one.
+  //   * A "pending" evaluation is NOT a decision: while the manifest
+  //     classification, the player duration or the expected runtime is still
+  //     outstanding the guard waits. Finalising early (on the first render,
+  //     where the duration is 0 and the type is unknown) is what used to make
+  //     this guard dead code.
+  //   * Conservative thresholds avoid false positives on legitimate shorter
+  //     cuts (theatrical vs extended, TV edits) or inaccurate metadata.
+  //   * Diagnostics are reported (expected, actual, reason) without URLs/keys.
+  //   * The screen enforces a per-session failover cap via maxTruncatedFailovers.
+  // -------------------------------------------------------------------------
+  const decidedTruncationIdentityRef = useRef<string | null>(null);
+  const onTruncatedStreamRef = useRef(onTruncatedStream);
+  const onTruncatedDiagnosticsRef = useRef(onTruncatedDiagnostics);
+  onTruncatedStreamRef.current = onTruncatedStream;
+  onTruncatedDiagnosticsRef.current = onTruncatedDiagnostics;
+
+  useEffect(() => {
+    if (isLocalDownload) return;
+    // Already decided for this exact playback (title / episode / source /
+    // session). A different identity gets its own decision.
+    if (
+      !isTruncationDecisionPending(
+        decidedTruncationIdentityRef.current,
+        playbackIdentityKey,
+      )
+    ) {
+      return;
+    }
+    // The manifest classification must belong to the media we are playing.
+    if (hlsClassification.mediaKey !== mediaIdentityKey) return;
+    const evaluation = evaluateTruncation({
+      playlistType: hlsClassification.resolved ? hlsClassification.type : null,
+      durationSeconds: duration,
+      expectedRuntimeMinutes,
+      expectedRuntimeSettled: expectedRuntimeSettled === true,
+    });
+    // Still waiting for evidence — do NOT consume the one-shot decision.
+    if (evaluation.status === 'pending') return;
+
+    // A decision has been made for this playback identity.
+    decidedTruncationIdentityRef.current = playbackIdentityKey;
+
+    if (evaluation.status === 'skipped') {
+      onTruncatedDiagnosticsRef.current?.({
+        expectedRuntimeMinutes:
+          expectedRuntimeMinutes != null && Number.isFinite(expectedRuntimeMinutes)
+            ? expectedRuntimeMinutes
+            : null,
+        actualDurationSeconds:
+          Number.isFinite(duration) && duration > 0 ? duration : null,
+        isVod: hlsClassification.type === 'VOD',
+        reason: evaluation.reason,
+      });
+      return;
+    }
+
+    onTruncatedDiagnosticsRef.current?.({
+      expectedRuntimeMinutes,
+      actualDurationSeconds: duration,
+      isVod: true,
+      reason: evaluation.reason,
+    });
+    if (evaluation.reason === 'truncated') {
+      onTruncatedStreamRef.current?.(duration, currentTimeRef.current);
+    }
+  }, [
+    duration,
+    expectedRuntimeMinutes,
+    expectedRuntimeSettled,
+    isLocalDownload,
+    hlsClassification,
+    mediaIdentityKey,
+    playbackIdentityKey,
+  ]);
+
   const onError = useCallback(
     (e: OnVideoErrorData) => {
       recordPlaybackError(e);
-      setStatus('error');
       if (isLocalDownload) {
+        setStatus('error');
         setErrorMessage(
           "This download can't be decoded on this device — delete it and re-download.",
         );
         return;
       }
+      // A pinned rendition can be broken while the rest of the stream plays
+      // fine (1080p segments 404 while 480/720 are healthy). Failing the
+      // whole source over here is how "switched to 1080p, ended up watching
+      // 480p from somewhere else" happens — hand the screen a chance to
+      // remount this SAME stream on adaptive quality first.
+      if (selectedVariantUri != null && onPinnedQualityFailed) {
+        const failedLabel = selectedVariant?.label ?? 'That quality';
+        setStatus('loading');
+        setErrorMessage(null);
+        onPinnedQualityFailed(currentTimeRef.current, failedLabel);
+        return;
+      }
+      setStatus('error');
       const err = e.error;
       setErrorMessage(
         err?.localizedDescription ||
@@ -1587,7 +1912,13 @@ export const PlayerCore = ({
       // fresh `PlayerCore` against the next one.
       onPlaybackFailed?.(currentTimeRef.current);
     },
-    [onPlaybackFailed, isLocalDownload],
+    [
+      onPlaybackFailed,
+      isLocalDownload,
+      selectedVariantUri,
+      selectedVariant,
+      onPinnedQualityFailed,
+    ],
   );
 
   const onProgress = useCallback(

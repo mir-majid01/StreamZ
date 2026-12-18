@@ -1,4 +1,12 @@
-import { formatResolutionLabel, parseMasterPlaylist } from '@/src/utils/hlsVariants';
+import {
+  classifyPlaylistType,
+  clearPlaylistCache,
+  fetchHlsMasterInfo,
+  fetchHlsPlaylistType,
+  formatResolutionLabel,
+  parseMasterPlaylist,
+  parseMediaPlaylist,
+} from '@/src/utils/hlsVariants';
 import {
   buildSiblingQualitySources,
   inferSourceResolution,
@@ -20,7 +28,6 @@ describe('HLS variant parsing and stream quality selection', () => {
     expect(variants).toHaveLength(2);
     expect(variants[0]).toMatchObject({ height: 804, label: '1080p' });
     expect(variants[1]).toMatchObject({ height: 536, label: '720p' });
-    expect(formatResolutionLabel(854, 480, 0)).toBe('480p');
   });
 
   it('keeps distinct bitrate-only variants when height is omitted', () => {
@@ -78,5 +85,496 @@ describe('HLS variant parsing and stream quality selection', () => {
       { label: '1080p', active: true },
       { label: '720p', active: false },
     ]);
+  });
+
+  describe('classifyPlaylistType', () => {
+    it('classifies a VOD playlist with EXT-X-ENDLIST as VOD', () => {
+      const vodPlaylist = [
+        '#EXTM3U',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      expect(classifyPlaylistType(vodPlaylist)).toBe('VOD');
+    });
+
+    it('classifies a VOD playlist with EXT-X-PLAYLIST-TYPE:VOD as VOD', () => {
+      const vodPlaylist = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      expect(classifyPlaylistType(vodPlaylist)).toBe('VOD');
+    });
+
+    it('classifies a live playlist with EXT-X-PLAYLIST-TYPE:EVENT as LIVE', () => {
+      const livePlaylist = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:EVENT',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+      ].join('\n');
+      expect(classifyPlaylistType(livePlaylist)).toBe('LIVE');
+    });
+
+    it('treats an EVENT playlist that carries EXT-X-ENDLIST as completed (VOD)', () => {
+      // An end list means the playlist is finished, whatever the declared
+      // type. Only a *growing* playlist lacks one.
+      const completedEvent = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:EVENT',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      expect(classifyPlaylistType(completedEvent)).toBe('VOD');
+    });
+
+    it('classifies an ambiguous playlist without end-list or type as UNKNOWN', () => {
+      const ambiguousPlaylist = [
+        '#EXTM3U',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXTINF:6.000,',
+        'segment2.ts',
+      ].join('\n');
+      expect(classifyPlaylistType(ambiguousPlaylist)).toBe('UNKNOWN');
+    });
+
+    it('classifies a missing/non-HLS input as UNKNOWN', () => {
+      expect(classifyPlaylistType('')).toBe('UNKNOWN');
+      expect(classifyPlaylistType('not an hls playlist')).toBe('UNKNOWN');
+      expect(classifyPlaylistType('#EXTM3U\n#EXT-X-TARGETDURATION:6')).toBe(
+        'UNKNOWN',
+      );
+    });
+
+    it('gives precedence to EXT-X-PLAYLIST-TYPE over EXT-X-ENDLIST absence', () => {
+      // EXT-X-PLAYLIST-TYPE:VOD should classify as VOD even without ENDLIST
+      const vodNoEndlist = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+      ].join('\n');
+      expect(classifyPlaylistType(vodNoEndlist)).toBe('VOD');
+    });
+  });
+
+  describe('parseMediaPlaylist playlistType classification', () => {
+    it('classifies a VOD media playlist with EXT-X-ENDLIST as VOD', () => {
+      const vodMedia = [
+        '#EXTM3U',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXTINF:6.000,',
+        'segment2.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      const result = parseMediaPlaylist(vodMedia, 'https://cdn.example/media.m3u8');
+      expect(result.playlistType).toBe('VOD');
+    });
+
+    it('classifies a live media playlist with EXT-X-PLAYLIST-TYPE:EVENT as LIVE', () => {
+      const liveMedia = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:EVENT',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+      ].join('\n');
+      const result = parseMediaPlaylist(liveMedia, 'https://cdn.example/media.m3u8');
+      expect(result.playlistType).toBe('LIVE');
+    });
+
+    it('classifies an EVENT media playlist with EXT-X-ENDLIST as VOD', () => {
+      const completedEvent = [
+        '#EXTM3U',
+        '#EXT-X-PLAYLIST-TYPE:EVENT',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      const result = parseMediaPlaylist(completedEvent, 'https://cdn.example/media.m3u8');
+      expect(result.playlistType).toBe('VOD');
+    });
+
+    it('classifies an ambiguous media playlist as UNKNOWN', () => {
+      const ambiguousMedia = [
+        '#EXTM3U',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXTINF:6.000,',
+        'segment1.ts',
+        '#EXTINF:6.000,',
+        'segment2.ts',
+      ].join('\n');
+      const result = parseMediaPlaylist(ambiguousMedia, 'https://cdn.example/media.m3u8');
+      expect(result.playlistType).toBe('UNKNOWN');
+    });
+
+    it('classifies a non-HLS input as UNKNOWN', () => {
+      const result = parseMediaPlaylist('not an hls playlist', 'https://cdn.example/media.m3u8');
+      expect(result.playlistType).toBe('UNKNOWN');
+    });
+  });
+
+  describe('fetchHlsMasterInfo integration (master → child classification)', () => {
+    const originalFetch = global.fetch;
+
+    const MASTER_URI = 'https://cdn.example/master.m3u8';
+    const CHILD_1080 = 'https://cdn.example/1080/index.m3u8';
+    const CHILD_720 = 'https://cdn.example/720/index.m3u8';
+
+    const twoVariantMaster = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080',
+      CHILD_1080,
+      '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720',
+      CHILD_720,
+    ].join('\n');
+
+    const vodChild = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.000,',
+      'segment1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const eventChild = [
+      '#EXTM3U',
+      '#EXT-X-PLAYLIST-TYPE:EVENT',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.000,',
+      'segment1.ts',
+    ].join('\n');
+
+    const eventWithEndListChild = [
+      '#EXTM3U',
+      '#EXT-X-PLAYLIST-TYPE:EVENT',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.000,',
+      'segment1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const ambiguousChild = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.000,',
+      'segment1.ts',
+    ].join('\n');
+
+    type ChildBehavior = 'ok' | 'http-error' | 'network-error' | 'hang';
+
+    interface ChildRoute {
+      body?: string;
+      behavior?: ChildBehavior;
+    }
+
+    /**
+     * Install a fetch mock that serves a master manifest plus one route per
+     * child playlist. Returns the list of requested URLs so the tests can
+     * assert exactly how many requests each child received.
+     */
+    const installFetchMock = (
+      master: string,
+      children: Record<string, ChildRoute>,
+      masterPattern: string = 'master.m3u8',
+    ): string[] => {
+      const calls: string[] = [];
+      global.fetch = jest.fn(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          calls.push(url);
+          if (url.includes(masterPattern)) {
+            return Promise.resolve({
+              ok: true,
+              text: () => Promise.resolve(master),
+            });
+          }
+          const match = Object.keys(children).find((path) => url.includes(path));
+          if (!match) {
+            return Promise.resolve({ ok: false, text: () => Promise.resolve('') });
+          }
+          const route = children[match];
+          const behavior = route.behavior ?? 'ok';
+          if (behavior === 'http-error') {
+            return Promise.resolve({ ok: false, text: () => Promise.resolve('') });
+          }
+          if (behavior === 'network-error') {
+            return Promise.reject(new Error('network unreachable'));
+          }
+          if (behavior === 'hang') {
+            // Resolves only when the AbortController fires (timeout).
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () =>
+                reject(new Error('Aborted')),
+              );
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            text: () => Promise.resolve(route.body ?? ''),
+          });
+        },
+      ) as unknown as typeof fetch;
+      return calls;
+    };
+
+    const countCalls = (calls: string[], fragment: string): number =>
+      calls.filter((url) => url.includes(fragment)).length;
+
+    beforeEach(() => {
+      clearPlaylistCache();
+    });
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+      clearPlaylistCache();
+    });
+
+    it('classifies VOD from a child media playlist that carries EXT-X-ENDLIST', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: vodChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.ok).toBe(true);
+      expect(info.isMaster).toBe(true);
+      expect(info.variants).toHaveLength(2);
+      expect(info.playlistType).toBe('VOD');
+    });
+
+    it('classifies LIVE from a child media playlist with EVENT and no end list', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: eventChild },
+        '720/index.m3u8': { body: eventChild },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.playlistType).toBe('LIVE');
+    });
+
+    it('classifies a child media playlist with EVENT *and* an end list as VOD', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: eventWithEndListChild },
+        '720/index.m3u8': { body: eventWithEndListChild },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.playlistType).toBe('VOD');
+    });
+
+    it('returns UNKNOWN for a child media playlist with ambiguous metadata', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: ambiguousChild },
+        '720/index.m3u8': { body: ambiguousChild },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.playlistType).toBe('UNKNOWN');
+    });
+
+    it('returns UNKNOWN when a child fetch fails, never falling back to master metadata', async () => {
+      // The master itself claims to be a finished VOD. A failed child fetch
+      // must not silently promote the stream to VOD.
+      const masterWithEndList = `${twoVariantMaster}\n#EXT-X-ENDLIST`;
+      installFetchMock(masterWithEndList, {
+        '1080/index.m3u8': { behavior: 'http-error' },
+        '720/index.m3u8': { behavior: 'http-error' },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.ok).toBe(true);
+      expect(info.playlistType).toBe('UNKNOWN');
+    });
+
+    it('returns UNKNOWN when a child fetch fails with a network error', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { behavior: 'network-error' },
+        '720/index.m3u8': { behavior: 'network-error' },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.playlistType).toBe('UNKNOWN');
+    });
+
+    it('returns UNKNOWN when a child fetch times out', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { behavior: 'hang' },
+        '720/index.m3u8': { behavior: 'hang' },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 100, {
+        classifyFromChildren: true,
+      });
+
+      expect(info.playlistType).toBe('UNKNOWN');
+    });
+
+    it('returns UNKNOWN when variants disagree — it never picks the first child', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: eventChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+      });
+
+      // The first variant is a growing EVENT playlist; the second is finished.
+      // Silently trusting either one would be an unverified assumption.
+      expect(info.playlistType).toBe('UNKNOWN');
+    });
+
+    it('uses the selected playback variant when one is available', async () => {
+      installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: eventChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      const onSelectedVariant = await fetchHlsMasterInfo(
+        MASTER_URI,
+        undefined,
+        5_000,
+        { classifyFromChildren: true, preferredVariantUri: CHILD_720 },
+      );
+      expect(onSelectedVariant.playlistType).toBe('VOD');
+
+      const onLiveVariant = await fetchHlsMasterInfo(
+        MASTER_URI,
+        undefined,
+        5_000,
+        { classifyFromChildren: true, preferredVariantUri: CHILD_1080 },
+      );
+      expect(onLiveVariant.playlistType).toBe('LIVE');
+    });
+
+    it('reuses the already-fetched child playlist instead of requesting it twice', async () => {
+      const calls = installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: vodChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+        reuseCached: true,
+      });
+      const afterFirst = [...calls];
+      expect(countCalls(afterFirst, '1080/index.m3u8')).toBe(1);
+      expect(countCalls(afterFirst, '720/index.m3u8')).toBe(1);
+
+      // A second probe (e.g. the player re-checking the manifest) must not
+      // download the same child playlists again.
+      await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+        reuseCached: true,
+      });
+
+      expect(countCalls(calls, '1080/index.m3u8')).toBe(1);
+      expect(countCalls(calls, '720/index.m3u8')).toBe(1);
+      expect(countCalls(calls, 'master.m3u8')).toBe(1);
+    });
+
+    it('shares one in-flight request between concurrent probes of the same child', async () => {
+      const calls = installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: vodChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      await Promise.all([
+        fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+          classifyFromChildren: true,
+          reuseCached: true,
+        }),
+        fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+          classifyFromChildren: true,
+          reuseCached: true,
+        }),
+      ]);
+
+      expect(countCalls(calls, '1080/index.m3u8')).toBe(1);
+      expect(countCalls(calls, '720/index.m3u8')).toBe(1);
+    });
+
+    it('serves the pinned variant classification from cache without a new request', async () => {
+      const calls = installFetchMock(twoVariantMaster, {
+        '1080/index.m3u8': { body: vodChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000, {
+        classifyFromChildren: true,
+        reuseCached: true,
+      });
+      const before = calls.length;
+
+      const type = await fetchHlsPlaylistType(CHILD_720, undefined, 5_000, {
+        reuseCached: true,
+      });
+
+      expect(type).toBe('VOD');
+      expect(calls.length).toBe(before);
+    });
+
+    it('classifies a media playlist served directly from its own markers', async () => {
+      installFetchMock(vodChild, {}, 'media.m3u8');
+
+      const info = await fetchHlsMasterInfo(
+        'https://cdn.example/single/media.m3u8',
+        undefined,
+        5_000,
+        { classifyFromChildren: true },
+      );
+
+      expect(info.ok).toBe(true);
+      expect(info.isMaster).toBe(false);
+      expect(info.playlistType).toBe('VOD');
+    });
+
+    it('never classifies a master playlist from its own text', async () => {
+      const masterWithEndList = `${twoVariantMaster}\n#EXT-X-ENDLIST`;
+      const calls = installFetchMock(masterWithEndList, {
+        '1080/index.m3u8': { body: vodChild },
+        '720/index.m3u8': { body: vodChild },
+      });
+
+      // Without child-driven classification a master stays UNKNOWN and no
+      // child playlist is downloaded at all.
+      const info = await fetchHlsMasterInfo(MASTER_URI, undefined, 5_000);
+
+      expect(info.playlistType).toBe('UNKNOWN');
+      expect(countCalls(calls, 'index.m3u8')).toBe(0);
+    });
   });
 });

@@ -49,34 +49,109 @@ export interface HlsAudioRendition {
   autoselect: boolean;
 }
 
+/**
+ * How a playlist behaves over time.
+ *
+ *   * `VOD`    — finite. The playlist is complete (`#EXT-X-ENDLIST`) or
+ *                explicitly declares `#EXT-X-PLAYLIST-TYPE:VOD`.
+ *   * `LIVE`   — still growing (`#EXT-X-PLAYLIST-TYPE:EVENT` without an end
+ *                list). Its reported duration is a sliding window, not the
+ *                runtime of the title.
+ *   * `UNKNOWN`— not enough evidence. Failed fetches, missing markers and
+ *                ambiguous manifests all land here so callers stay
+ *                conservative instead of guessing.
+ */
+export type HlsPlaylistType = 'VOD' | 'LIVE' | 'UNKNOWN';
+
 export interface HlsMasterInfo {
   ok: boolean;
   isMaster: boolean;
   variants: Variant[];
   audioRenditions: HlsAudioRendition[];
+  /**
+   * Playlist type classification derived from manifest metadata.
+   *
+   * A *master* playlist is never classified from its own text — the VOD/LIVE
+   * markers live on the child media playlists — so it stays `UNKNOWN` unless
+   * the caller asked for child-driven classification
+   * (`FetchHlsMasterInfoOptions.classifyFromChildren`).
+   */
+  playlistType: HlsPlaylistType;
 }
 
 /**
- * Lower is more likely to decode on Android MediaCodec without FFmpeg.
- * AVC first, then HEVC, then Dolby Vision / unknown.
+ * Score a variant for decode/quality preference. Higher is better.
+ *
+ * Design principles:
+ *   * Do NOT assume AVC is always preferable to HEVC — a 1080p HEVC Main10
+ *     rendition can be a better choice than a 480p AVC Baseline rendition.
+ *   * Account for HDR / Dolby Vision presence (bonus, since they require
+ *     specific decoder support but offer higher fidelity).
+ *   * Account for codec profile hints from the codec string where parseable
+ *     (e.g. avc1.640028 = AVC High; hev1.2.4.L153 = HEVC Main10).
+ *   * Use resolution and bitrate as the dominant tiebreakers — these correlate
+ *     with perceived quality more than codec family alone.
+ *
+ * Because the app runs in React Native JS without access to the device's
+ * MediaCodec capabilities list, this is a heuristic, not a device query.
+ * Callers that can probe actual decoder support should override this ordering.
  */
-export const codecRank = (codecs?: string): number => {
-  const c = (codecs ?? '').toLowerCase();
-  if (c.includes('avc1') || c.includes('avc3')) return 0;
-  if (c.includes('dvh1') || c.includes('dvhe') || c.includes('dvav')) return 2;
-  if (c.includes('hev1') || c.includes('hvc1')) return 1;
-  return 1;
+export const variantScore = (variant: Variant): number => {
+  const c = (variant.codecs ?? '').toLowerCase();
+  let score = 0;
+
+  // --- Resolution band (dominant factor) ---
+  if (variant.height >= 2160) score += 4000;
+  else if (variant.height >= 1440) score += 3000;
+  else if (variant.height >= 1080) score += 2000;
+  else if (variant.height >= 720) score += 1000;
+  else if (variant.height >= 480) score += 500;
+  else if (variant.height >= 360) score += 300;
+  else if (variant.height > 0) score += 100;
+
+  // --- Bitrate (secondary tiebreak within same resolution) ---
+  // Scale down so a small bitrate difference never overrides a resolution band.
+  score += Math.round(variant.bandwidth / 20_000);
+
+  // --- Codec family (no AVC > HEVC assumption) ---
+  const isAvc = /avc1|avc3/.test(c);
+  const isHevc = /hev1|hvc1/.test(c);
+  const isDolbyVision = /dvh1|dvhe|dvav/.test(c);
+
+  if (isDolbyVision) score += 200; // HDR container, worth preferring when decodeable
+  else if (isHevc) score += 100;   // HEVC is efficient at high resolutions
+  else if (isAvc) score += 100;    // AVC is widely decodeable
+  // Unknown codecs get no codec bonus — fall through to resolution/bitrate.
+
+  // --- Codec profile hints from the codec string ---
+  // AVC: avc1.PPPLLLL where PPP is hex profile (64=High, 4d=Main, 42=Baseline)
+  // HEVC: hev1.P.LLL.TTT where P is profile (1=Main, 2=Main10)
+  const avcProfileMatch = c.match(/avc1\.([0-9a-f]{2})/);
+  if (avcProfileMatch) {
+    const profile = parseInt(avcProfileMatch[1], 16);
+    if (profile >= 0x64) score += 50;   // High profile
+    else if (profile >= 0x4d) score += 25; // Main profile
+    // Baseline and below get no bonus
+  }
+  const hevcProfileMatch = c.match(/hev1\.([0-9]+)\./);
+  if (hevcProfileMatch) {
+    const profile = parseInt(hevcProfileMatch[1], 10);
+    if (profile >= 2) score += 75; // Main10 / 10-bit — better for HDR content
+    else if (profile === 1) score += 25; // Main profile
+  }
+
+  return score;
 };
 
-/** Prefer AVC over HEVC/DV; same rank keeps the higher bandwidth. */
+/**
+ * Pick the better of two variants. Higher score wins; equal scores keep the
+ * existing variant (stable, no flip-flopping).
+ */
 export const isPreferredVariant = (
   candidate: Variant,
   existing: Variant,
 ): boolean => {
-  const rankA = codecRank(candidate.codecs);
-  const rankB = codecRank(existing.codecs);
-  if (rankA !== rankB) return rankA < rankB;
-  return candidate.bandwidth > existing.bandwidth;
+  return variantScore(candidate) > variantScore(existing);
 };
 
 /** Extract a key/value from a `#EXT-X-STREAM-INF` attribute list. */
@@ -87,6 +162,41 @@ const attr = (line: string, key: string): string | undefined => {
   const match = re.exec(line);
   if (!match) return undefined;
   return match[1].replace(/^"|"$/g, '');
+};
+
+/**
+ * Classify a playlist as VOD, LIVE, or UNKNOWN based on manifest metadata.
+ *
+ * Classification rules (HLS spec):
+ *   * `#EXT-X-ENDLIST` present → the playlist is complete → VOD.
+ *     This wins over `#EXT-X-PLAYLIST-TYPE:EVENT`: an EVENT playlist that has
+ *     an end list is finished, and only a *growing* playlist lacks one.
+ *   * `#EXT-X-PLAYLIST-TYPE:VOD` → the playlist is complete → VOD.
+ *   * `#EXT-X-PLAYLIST-TYPE:EVENT` without an end list → still growing →
+ *     LIVE. Never confirmed VOD.
+ *   * No end list and no playlist-type → insufficient evidence → UNKNOWN.
+ *
+ * Note: master playlists typically point to variant playlists and never
+ * carry these markers themselves. When the master lacks explicit markers,
+ * UNKNOWN is the safe result — truncated-stream detection stays off rather
+ * than risking a false positive on a live stream.
+ */
+export const classifyPlaylistType = (text: string): HlsPlaylistType => {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('#EXTM3U')) return 'UNKNOWN';
+
+  // `#EXT-X-ENDLIST` is the strongest signal: the playlist is complete, so it
+  // is finite regardless of the declared playlist type.
+  if (/#EXT-X-ENDLIST/.test(trimmed)) return 'VOD';
+
+  const playlistTypeMatch = /#EXT-X-PLAYLIST-TYPE:\s*(\S+)/i.exec(trimmed);
+  if (playlistTypeMatch) {
+    const type = playlistTypeMatch[1].toUpperCase();
+    if (type === 'VOD') return 'VOD';
+    if (type === 'EVENT') return 'LIVE';
+  }
+
+  return 'UNKNOWN';
 };
 
 /**
@@ -241,6 +351,7 @@ export const parseMasterPlaylistFull = (
     isMaster: variants.length > 0,
     variants,
     audioRenditions,
+    playlistType: classifyPlaylistType(text),
   };
 };
 
@@ -250,6 +361,45 @@ export const parseMasterPlaylistFull = (
  */
 const PLAYLIST_PROBE_TIMEOUT_MS = 9_000;
 const PLAYLIST_FETCH_TIMEOUT_MS = 20_000;
+
+/**
+ * How long a playlist response may be reused.
+ *
+ * The detail screen probes a stream's manifest and the player probes it again
+ * moments later; without a cache the same master *and* the same child media
+ * playlists are downloaded twice. 60s is short enough that a rotated live
+ * window or a re-signed URL is picked up quickly, and long enough to cover
+ * the detail → playback transition.
+ */
+const PLAYLIST_CACHE_TTL_MS = 60_000;
+/** Bound on cached entries so a long session cannot grow the cache forever. */
+const PLAYLIST_CACHE_MAX_ENTRIES = 32;
+
+interface PlaylistTextCacheEntry {
+  at: number;
+  text: string;
+}
+
+const playlistTextCache = new Map<string, PlaylistTextCacheEntry>();
+const inFlightPlaylistText = new Map<string, Promise<string | null>>();
+
+/** Stable, non-cryptographic hash so auth headers never live in a map key. */
+const hashString = (value: string): string => {
+  let hash = 5381;
+  for (let i = 0; i < value.length; i += 1) {
+    hash = ((hash << 5) + hash + value.charCodeAt(i)) | 0;
+  }
+  return (hash >>> 0).toString(36);
+};
+
+const playlistCacheKey = (uri: string, headers?: Record<string, string>): string => {
+  if (!headers) return uri;
+  const fingerprint = Object.keys(headers)
+    .sort()
+    .map((key) => `${key}=${headers[key]}`)
+    .join('\n');
+  return `${uri}\n#${hashString(fingerprint)}`;
+};
 
 const fetchWithTimeout = async (
   uri: string,
@@ -265,27 +415,176 @@ const fetchWithTimeout = async (
   }
 };
 
+/**
+ * Fetch a playlist body as text, optionally reusing a recent response.
+ *
+ * Returns `null` on network failure or a non-2xx response so callers can
+ * distinguish "could not fetch" from "fetched but unparsable".
+ */
+const fetchPlaylistText = async (
+  uri: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = PLAYLIST_FETCH_TIMEOUT_MS,
+  reuseCached: boolean = false,
+): Promise<string | null> => {
+  const key = playlistCacheKey(uri, headers);
+  if (reuseCached) {
+    const cached = playlistTextCache.get(key);
+    if (cached && Date.now() - cached.at < PLAYLIST_CACHE_TTL_MS) {
+      return cached.text;
+    }
+    const pending = inFlightPlaylistText.get(key);
+    if (pending) return pending;
+  }
+
+  const request = (async () => {
+    try {
+      const res = await fetchWithTimeout(uri, { headers }, timeoutMs);
+      if (!res.ok) return null;
+      return await res.text();
+    } catch {
+      return null;
+    }
+  })();
+
+  if (reuseCached) inFlightPlaylistText.set(key, request);
+  try {
+    const text = await request;
+    if (reuseCached && text != null) {
+      playlistTextCache.set(key, { at: Date.now(), text });
+      while (playlistTextCache.size > PLAYLIST_CACHE_MAX_ENTRIES) {
+        const oldest = playlistTextCache.keys().next();
+        if (oldest.done) break;
+        playlistTextCache.delete(oldest.value);
+      }
+    }
+    return text;
+  } finally {
+    if (reuseCached) inFlightPlaylistText.delete(key);
+  }
+};
+
+export interface FetchHlsMasterInfoOptions {
+  /**
+   * Classify the stream from its child media playlists instead of the master
+   * text. Required to get a meaningful `playlistType` for a real master
+   * playlist, because the VOD/LIVE markers live on the children.
+   */
+  classifyFromChildren?: boolean;
+  /**
+   * Classify from this variant's child playlist only — used when the player
+   * has pinned a specific rendition, so the classification reflects the
+   * stream that is actually being played rather than an arbitrary variant.
+   */
+  preferredVariantUri?: string;
+  /** Reuse a recently fetched manifest instead of downloading it again. */
+  reuseCached?: boolean;
+}
+
+/**
+ * Classify a stream from the child media playlists of its variants.
+ *
+ * Rules (deliberately conservative):
+ *   * A failed, empty or ambiguous child makes the whole classification
+ *     `UNKNOWN`. The master's own metadata is NEVER used as a fallback.
+ *   * Without a preferred variant, every variant's child is fetched and all
+ *     of them must agree. Children that disagree are ambiguous — picking the
+ *     first one would be an unverified assumption about the other renditions.
+ *   * With a preferred variant, only that child's verdict is used.
+ */
+const classifyFromChildPlaylists = async ({
+  variants,
+  headers,
+  preferredVariantUri,
+  timeoutMs,
+  reuseCached,
+}: {
+  variants: Variant[];
+  headers?: Record<string, string>;
+  preferredVariantUri?: string;
+  timeoutMs: number;
+  reuseCached: boolean;
+}): Promise<HlsPlaylistType> => {
+  if (!variants.length) return 'UNKNOWN';
+
+  const preferred = preferredVariantUri
+    ? variants.find((variant) => variant.uri === preferredVariantUri)
+    : undefined;
+  const targets = preferred ? [preferred] : variants;
+
+  const results = await Promise.all(
+    targets.map(async (variant) => {
+      const media = await fetchMediaPlaylist(variant.uri, headers, {
+        reuseCached,
+        timeoutMs,
+      });
+      return {
+        uri: variant.uri,
+        // A child that could not be parsed into segments is not evidence.
+        usable: media.segments.length > 0,
+        type: media.playlistType,
+      };
+    }),
+  );
+
+  if (results.some((result) => !result.usable)) return 'UNKNOWN';
+
+  const types = new Set(results.map((result) => result.type));
+  if (types.size !== 1) return 'UNKNOWN';
+  const [only] = Array.from(types);
+  return only;
+};
+
 export const fetchHlsMasterInfo = async (
   masterUri: string,
   headers?: Record<string, string>,
   timeoutMs: number = PLAYLIST_PROBE_TIMEOUT_MS,
+  options: FetchHlsMasterInfoOptions = {},
 ): Promise<HlsMasterInfo> => {
+  const empty: HlsMasterInfo = {
+    ok: false,
+    isMaster: false,
+    variants: [],
+    audioRenditions: [],
+    playlistType: 'UNKNOWN',
+  };
   try {
-    const res = await fetchWithTimeout(masterUri, { headers }, timeoutMs);
-    if (!res.ok) {
-      return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
-    }
-    const text = await res.text();
+    const text = await fetchPlaylistText(
+      masterUri,
+      headers,
+      timeoutMs,
+      options.reuseCached === true,
+    );
+    if (text == null) return empty;
     const trimmed = text.trimStart();
-    if (!trimmed.startsWith('#EXTM3U')) {
-      return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
+    if (!trimmed.startsWith('#EXTM3U')) return empty;
+
+    const masterInfo = parseMasterPlaylistFull(trimmed, masterUri);
+
+    let playlistType: HlsPlaylistType = 'UNKNOWN';
+    if (!masterInfo.isMaster) {
+      // The URI served a media playlist directly — its own markers decide.
+      playlistType = masterInfo.playlistType;
+    } else if (options.classifyFromChildren) {
+      // A master playlist is never classified from its own text: the markers
+      // live on the child media playlists, and a failed child fetch must not
+      // silently fall back to master metadata.
+      playlistType = await classifyFromChildPlaylists({
+        variants: masterInfo.variants,
+        headers,
+        preferredVariantUri: options.preferredVariantUri,
+        timeoutMs,
+        reuseCached: options.reuseCached === true,
+      });
     }
+
     return {
       ok: true,
-      ...parseMasterPlaylistFull(trimmed, masterUri),
+      ...masterInfo,
+      playlistType,
     };
   } catch {
-    return { ok: false, isMaster: false, variants: [], audioRenditions: [] };
+    return empty;
   }
 };
 
@@ -336,6 +635,13 @@ export interface MediaPlaylist {
   mapInits: string[];
   targetDuration: number;
   totalDuration: number;
+  /**
+   * Playlist type classification derived from manifest metadata.
+   * `VOD` when EXT-X-ENDLIST or EXT-X-PLAYLIST-TYPE:VOD is present.
+   * `LIVE` when EXT-X-PLAYLIST-TYPE:EVENT is present.
+   * `UNKNOWN` when neither marker is available to make a determination.
+   */
+  playlistType: 'VOD' | 'LIVE' | 'UNKNOWN';
 }
 
 /**
@@ -375,8 +681,19 @@ export const parseMediaPlaylist = (
   let totalDuration = 0;
 
   if (!text.startsWith('#EXTM3U')) {
-    return { segments, key, mapInit, keys, mapInits, targetDuration, totalDuration };
+    return {
+      segments,
+      key,
+      mapInit,
+      keys,
+      mapInits,
+      targetDuration,
+      totalDuration,
+      playlistType: 'UNKNOWN',
+    };
   }
+
+  const playlistType = classifyPlaylistType(text);
 
   const lines = text.split(/\r?\n/);
   let pendingDuration = 0;
@@ -434,8 +751,33 @@ export const parseMediaPlaylist = (
     pendingDuration = 0;
   }
 
-  return { segments, key, mapInit, keys, mapInits, targetDuration, totalDuration };
+  return {
+    segments,
+    key,
+    mapInit,
+    keys,
+    mapInits,
+    targetDuration,
+    totalDuration,
+    playlistType,
+  };
 };
+
+export interface FetchMediaPlaylistOptions {
+  /** Reuse a recently fetched response for the same URI + headers. */
+  reuseCached?: boolean;
+  /** Wall-clock timeout for the fetch. Defaults to 20s. */
+  timeoutMs?: number;
+}
+
+const mediaPlaylistCache = new Map<
+  string,
+  { at: number; data: FetchedMediaPlaylist }
+>();
+const inFlightMediaPlaylists = new Map<
+  string,
+  Promise<FetchedMediaPlaylist>
+>();
 
 /**
  * Fetch a media playlist URI, parse it, and return the parsed data plus the
@@ -444,10 +786,16 @@ export const parseMediaPlaylist = (
  *
  * Returns an empty playlist on any network / parse error so callers can
  * treat "no segments" as "abort job".
+ *
+ * With `reuseCached` the response is memoised for `PLAYLIST_CACHE_TTL_MS`
+ * (keyed by URI + auth fingerprint) and concurrent requests for the same URI
+ * share one in-flight promise. The downloader leaves caching off so it always
+ * walks a fresh manifest.
  */
 export const fetchMediaPlaylist = async (
   playlistUri: string,
   headers?: Record<string, string>,
+  options: FetchMediaPlaylistOptions = {},
 ): Promise<FetchedMediaPlaylist> => {
   const empty: FetchedMediaPlaylist = {
     segments: [],
@@ -456,15 +804,78 @@ export const fetchMediaPlaylist = async (
     targetDuration: 0,
     totalDuration: 0,
     rawText: '',
+    playlistType: 'UNKNOWN',
   };
-  try {
-    const res = await fetchWithTimeout(playlistUri, { headers });
-    if (!res.ok) return empty;
-    const text = await res.text();
-    return { ...parseMediaPlaylist(text, playlistUri), rawText: text };
-  } catch {
-    return empty;
+  const reuseCached = options.reuseCached === true;
+  const key = playlistCacheKey(playlistUri, headers);
+  if (reuseCached) {
+    const cached = mediaPlaylistCache.get(key);
+    if (cached && Date.now() - cached.at < PLAYLIST_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const pending = inFlightMediaPlaylists.get(key);
+    if (pending) return pending;
   }
+
+  const request = (async () => {
+    try {
+      const res = await fetchWithTimeout(
+        playlistUri,
+        { headers },
+        options.timeoutMs ?? PLAYLIST_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) return empty;
+      const text = await res.text();
+      return { ...parseMediaPlaylist(text, playlistUri), rawText: text };
+    } catch {
+      return empty;
+    }
+  })();
+
+  if (reuseCached) inFlightMediaPlaylists.set(key, request);
+  try {
+    const data = await request;
+    if (reuseCached && data.segments.length > 0) {
+      // Only successful responses are cached — a transient failure must not
+      // poison the cache for the whole TTL.
+      mediaPlaylistCache.set(key, { at: Date.now(), data });
+      while (mediaPlaylistCache.size > PLAYLIST_CACHE_MAX_ENTRIES) {
+        const oldest = mediaPlaylistCache.keys().next();
+        if (oldest.done) break;
+        mediaPlaylistCache.delete(oldest.value);
+      }
+    }
+    return data;
+  } finally {
+    if (reuseCached) inFlightMediaPlaylists.delete(key);
+  }
+};
+
+/**
+ * Classify a single child media playlist (the one the player is actually
+ * using). Reuses a cached response when one is available, so pinning a
+ * quality after the manifest was probed costs no extra request.
+ */
+export const fetchHlsPlaylistType = async (
+  childUri: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = PLAYLIST_PROBE_TIMEOUT_MS,
+  options: { reuseCached?: boolean } = {},
+): Promise<HlsPlaylistType> => {
+  const media = await fetchMediaPlaylist(childUri, headers, {
+    reuseCached: options.reuseCached === true,
+    timeoutMs,
+  });
+  if (!media.segments.length) return 'UNKNOWN';
+  return media.playlistType;
+};
+
+/** Drop every cached playlist response (tests + explicit refreshes). */
+export const clearPlaylistCache = (): void => {
+  playlistTextCache.clear();
+  inFlightPlaylistText.clear();
+  mediaPlaylistCache.clear();
+  inFlightMediaPlaylists.clear();
 };
 
 const isRemoteHttpUri = (uri: string): boolean =>

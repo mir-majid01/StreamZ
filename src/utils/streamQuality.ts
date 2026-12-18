@@ -1,6 +1,10 @@
 import type { VideoTrack } from 'react-native-video';
 import type { StreamflixSource } from '@/src/services/StreamflixService';
-import { formatResolutionLabel, type Variant } from '@/src/utils/hlsVariants';
+import {
+  variantScore,
+  formatResolutionLabel,
+  type Variant,
+} from '@/src/utils/hlsVariants';
 
 export interface NativeVariant extends Variant {
   trackIndex?: number;
@@ -53,13 +57,40 @@ export const mergeVideoVariants = (
   if (hlsVariants.length > 0) {
     if (!nativeTracks?.length) return hlsVariants;
     return hlsVariants.map((variant) => {
-      const matched = nativeTracks.find(
-        (t) =>
-          (variant.height > 0 && t.height === variant.height) ||
-          (variant.bandwidth > 0 &&
+      // Height matches first. When several native tracks share the variant's
+      // height (e.g. an AVC and a 10-bit HEVC 1080p rendition), prefer the
+      // one with the better overall score (resolution, bitrate, HDR, profile)
+      // rather than assuming AVC is always preferable to HEVC.
+      const heightMatches =
+        variant.height > 0
+          ? nativeTracks
+              .filter((t) => t.height === variant.height)
+              .sort((a, b) => {
+                const scoreA = variantScore({
+                  ...variant,
+                  height: a.height ?? 0,
+                  width: a.width ?? 0,
+                  bandwidth: a.bitrate ?? 0,
+                  codecs: a.codecs,
+                });
+                const scoreB = variantScore({
+                  ...variant,
+                  height: b.height ?? 0,
+                  width: b.width ?? 0,
+                  bandwidth: b.bitrate ?? 0,
+                  codecs: b.codecs,
+                });
+                return scoreB - scoreA;
+              })
+          : [];
+      const matched =
+        heightMatches[0] ??
+        nativeTracks.find(
+          (t) =>
+            variant.bandwidth > 0 &&
             t.bitrate &&
-            Math.abs(t.bitrate - variant.bandwidth) < 50_000),
-      );
+            Math.abs(t.bitrate - variant.bandwidth) < 50_000,
+        );
       return matched ? { ...variant, trackIndex: matched.index } : variant;
     });
   }

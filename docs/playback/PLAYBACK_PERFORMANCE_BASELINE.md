@@ -68,7 +68,7 @@ replaced before logging.
 
 | Check | Before Phase 3 (2.3.28 gate) | After Phase 3 changes |
 |---|---|---|
-| Full Jest | 68 suites / 1,103 tests | **71 suites / 1,166 tests, all pass** |
+| Full Jest | 68 suites / 1,103 tests | **71 suites / 1,166 tests, all pass** (Phase 3 gate; the Phase 1 + Phase 2 tree now stands at 72 suites / 1,229 tests) |
 | Playback-focused selection | 8 suites / 134 tests (audit baseline, different selection) | **9 suites / 147 tests, all pass** |
 | `tsc --noEmit` | clean | **clean** |
 | Telemetry tests | none (no instrumentation) | **17 tests** in `playback-phase3.test.ts` (deterministic fake clock) |
@@ -140,3 +140,108 @@ known-dead dub pick. Record per-session: `config`, `listing`, `ranking`,
 emulator-5554` is connected, but only release 2.3.28 is installed and the changed
 tree has not been built/installed as an APK in this environment. Therefore no
 before/after device latency or rebuffer numbers are claimed in this document.
+
+---
+
+## 6. APK size optimization (Phase 2 audit)
+
+### 6.1 Configuration audit
+
+| Configuration | Before | After |
+|---|---|---|
+| `android-ci.yml` | `armeabi-v7a,arm64-v8a` | `arm64-v8a` |
+| `build.yml` | `armeabi-v7a,arm64-v8a` | `arm64-v8a` |
+| `gradle.properties` | `armeabi-v7a,arm64-v8a,x86,x86_64` | `arm64-v8a` |
+
+All three release-build configuration points now target `arm64-v8a` only.
+
+### 6.2 Expected size impact
+
+Each extra ABI duplicates all native libraries. `libwebrtc.so` alone is
+~15–20 MB per ABI. Dropping `armeabi-v7a` (and `x86`/`x86_64` from local
+builds) is expected to reduce the release APK by roughly 40 MB, from ~85 MB
+to ~45–50 MB.
+
+### 6.3 Compatibility loss
+
+32-bit-only devices (roughly pre-2017 phones) can no longer install the
+release APK. All 64-bit devices are unaffected. Emulator x86_64 testing
+requires a `-PreactNativeArchitectures=x86_64` Gradle override.
+
+### 6.4 Not evaluated
+
+- `expo.useLegacyPackaging=true` would compress `.so` files inside the APK
+  for another ~8–12 MB download savings at the cost of slower install. No
+  before/after measurement was taken, so it was deliberately left at `false`.
+- No APK build was performed in this environment (no `node_modules`, no
+  Android SDK). Actual APK size and installed size are not measured.
+- No ABI inspection of a built artifact was performed.
+
+## 7. HLS manifest classification — measured (Phase 2)
+
+Measured against a real local HTTP server (`node:http`) driving the real
+`fetchHlsMasterInfo` path. The jest-expo environment replaces `global.fetch`
+with a stub that never opens a socket, so the harness substituted a
+socket-backed transport; the classification logic under test is unchanged.
+These are loopback numbers — they characterise request counts, parallelism and
+cache behaviour, **not** real-world CDN latency.
+
+### 7.1 Child requests per classification probe
+
+| Variants | Master requests | Child requests | Latency (0 ms server delay) |
+|---|---|---|---|
+| 1 | 1 | 1 | 58 ms |
+| 3 | 1 | 3 | 31 ms |
+| 5 | 1 | 5 | 29 ms |
+| 8 | 1 | 8 | 32 ms |
+| 12 | 1 | 12 | 40 ms |
+| 20 | 1 | 20 | 65 ms |
+
+Child requests scale 1:1 with the variant count. This is the cost of
+*not* assuming `variants[0]` represents the manifest: every variant's child
+playlist is fetched and all must agree.
+
+### 7.2 Children are fetched in parallel
+
+5 variants, 120 ms artificial delay per child:
+
+- measured **141 ms**
+- a sequential implementation would take ≈ **600 ms**
+- speedup **4.26×**
+
+Latency stays close to a single child's delay as the variant count grows
+(5 variants: 25 ms → 47 ms, 75 ms → 95 ms, 150 ms → 172 ms), confirming the
+fan-out is concurrent rather than additive.
+
+### 7.3 Timeout behaviour
+
+One child hung for 10 s with `timeoutMs = 400`:
+
+- measured **439 ms**, classification `UNKNOWN`
+
+The result is bounded by the timeout, not by the hung child, and a failed
+child never promotes the stream to `VOD`.
+
+### 7.4 Cache hit rate and request sharing
+
+5-variant manifest, then 5 repeated probes:
+
+- cold call: 5 child + 1 master request, 56 ms
+- 5 warm calls: **0** new requests, median **2 ms** → 100 % cache hit rate
+- 4 concurrent probes: **0** new requests (in-flight request sharing)
+- pinned-variant refinement after a probe: **0** new requests, **1 ms**
+
+### 7.5 Default probe path (detail screen, dub probing, downloads)
+
+- **0** child requests, 1 master request, 6 ms
+
+These callers never needed the classification, so they no longer download a
+child playlist at all.
+
+### 7.6 Not measured
+
+- Real-world CDN latency (no network access to a live provider here).
+- Device-level startup impact; the extra child requests happen off the
+  critical render path but have not been timed on hardware.
+- The native player's own manifest fetches are **not** deduplicated by this
+  cache — ExoPlayer/AVFoundation fetch their own child and segment playlists.

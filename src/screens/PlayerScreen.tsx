@@ -216,19 +216,36 @@ export const PlayerScreen = ({
     !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
   const toast = useToast();
   const notifySelectedDubUnavailable = useCallback(
-    (description = 'Trying another stream.') => {
+    (
+      description = 'Trying another stream.',
+      title = 'Selected audio dub unavailable',
+    ) => {
       toast.show({
         placement: 'top',
         duration: 3200,
         render: ({ id }) => (
           <Toast nativeID={id} action="warning" variant="solid">
-            <ToastTitle>Selected audio dub unavailable</ToastTitle>
+            <ToastTitle>{`${title}`}</ToastTitle>
             <ToastDescription>{description}</ToastDescription>
           </Toast>
         ),
       });
     },
     [toast],
+  );
+  /**
+   * Title for the "your explicit pick failed, substituting" toast. A quality
+   * sibling pick carries a resolution, a dub pick carries a language; saying
+   * "dub unavailable" when the user picked 1080p is exactly the kind of
+   * mismatch that made the quality switcher feel broken.
+   */
+  const pickUnavailableTitle = useCallback(
+    (pick: StreamflixSource | undefined): string => {
+      if (pick?.resolution) return `${pick.resolution}p unavailable`;
+      if (pick?.language?.trim()) return 'Selected audio dub unavailable';
+      return 'Selected stream unavailable';
+    },
+    [],
   );
   // The pre-playback screen is full-bleed landscape, so its centred block has to
   // be inset by the notch/cutout and dodge the back arrow — "centred" is not the
@@ -242,6 +259,66 @@ export const PlayerScreen = ({
   const [episode, setEpisode] = useState<number | undefined>(initialEpisode);
   const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState<string | undefined>(initialSubtitle);
+  /**
+   * Expected length of this title in minutes (TMDB runtime / episode runtime),
+   * used by PlayerCore's truncated-stream guard. Null when unknown — the
+   * guard stays off rather than guessing. Usually a cache hit: the detail
+   * screen fetched the same TMDB record before navigation.
+   */
+  const [expectedRuntimeMinutes, setExpectedRuntimeMinutes] = useState<
+    number | null
+  >(null);
+  /**
+   * True once the runtime lookup for the CURRENT target has settled — either
+   * it produced a runtime or it failed. `PlayerCore` waits while this is
+   * false so a runtime that arrives late is still used for the truncation
+   * comparison instead of being mistaken for "runtime unavailable".
+   */
+  const [expectedRuntimeSettled, setExpectedRuntimeSettled] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setExpectedRuntimeMinutes(null);
+    setExpectedRuntimeSettled(false);
+    void (async () => {
+      try {
+        if (type === 'movie') {
+          const details = await TMDBService.getMovieDetails(item.id);
+          const runtime = details?.runtime;
+          if (!cancelled) {
+            setExpectedRuntimeMinutes(
+              runtime != null && runtime > 0 ? runtime : null,
+            );
+            setExpectedRuntimeSettled(true);
+          }
+        } else if (season != null) {
+          const seasonDetails = await TMDBService.getSeasonDetails(
+            item.id,
+            season,
+          );
+          const epRuntime = seasonDetails?.episodes?.find(
+            (e) => e.episode_number === episode,
+          )?.runtime;
+          if (!cancelled) {
+            setExpectedRuntimeMinutes(
+              epRuntime != null && epRuntime > 0 ? epRuntime : null,
+            );
+            setExpectedRuntimeSettled(true);
+          }
+        } else {
+          // No season (live TV / movie without a season): there is no runtime
+          // to wait for, so the guard stays off for good.
+          if (!cancelled) setExpectedRuntimeSettled(true);
+        }
+      } catch {
+        // Runtime unknown — truncation check stays off. TMDB being unreachable
+        // must never break playback.
+        if (!cancelled) setExpectedRuntimeSettled(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [type, item.id, season, episode]);
   const [source, setSource] = useState<ReactVideoSource | null>(null);
   /**
    * Set to `true` when the WebViewScraper gives up. Renders a "No video
@@ -294,6 +371,13 @@ export const PlayerScreen = ({
   const [triedServerIds, setTriedServerIds] = useState<Set<string>>(
     new Set(),
   );
+  // Truncated-stream failovers already spent for the CURRENT target. Reset
+  // alongside `triedServerIds` on every target change (item/episode/server)
+  // so an exhausted cap from one title can never silence the guard for the
+  // next. Declared here, with the other per-target state, so every reset site
+  // below can reach it.
+  const TRUNCATED_FAILOVER_LIMIT = 2;
+  const [truncatedFailoverCount, setTruncatedFailoverCount] = useState(0);
 
   // Best-effort IMDb id lookup for the current item — fills a playback
   // server's `{imdbId}` URL placeholder, if its pattern uses one. Swallow
@@ -606,6 +690,7 @@ export const PlayerScreen = ({
     (id: string, resumeFromSeconds: number) => {
       if (id === activeServer.id) return;
       setTriedServerIds(new Set());
+      setTruncatedFailoverCount(0);
       setLastFailure(null);
       switchToServer(id, resumeFromSeconds, { persist: true });
     },
@@ -790,6 +875,8 @@ export const PlayerScreen = ({
   markTriedStreamflixRef.current = markTriedStreamflix;
   const notifySelectedDubUnavailableRef = useRef(notifySelectedDubUnavailable);
   notifySelectedDubUnavailableRef.current = notifySelectedDubUnavailable;
+  const pickUnavailableTitleRef = useRef(pickUnavailableTitle);
+  pickUnavailableTitleRef.current = pickUnavailableTitle;
 
   useEffect(() => {
     if (!gateAuthorized) return;
@@ -1024,6 +1111,21 @@ export const PlayerScreen = ({
                 false,
               );
               if (outcome === 'stop') return;
+              // The user's explicit pick (a quality sibling or dub) has a
+              // ready URI but failed to extract — say so instead of quietly
+              // substituting another candidate downstream.
+              if (
+                !usingFlixquest &&
+                preferredStreamflixSourceId === current.id &&
+                explicitDubAttemptRef.current
+              ) {
+                notifySelectedDubUnavailableRef.current(
+                  smartPlayEnabled
+                    ? 'Trying another working stream.'
+                    : 'No alternative stream is available.',
+                  pickUnavailableTitleRef.current(picked),
+                );
+              }
               cursor += 1;
               continue;
             }
@@ -1117,6 +1219,7 @@ export const PlayerScreen = ({
                 smartPlayEnabled
                   ? 'Trying another working stream.'
                   : 'No alternative stream is available.',
+                pickUnavailableTitleRef.current(picked),
               );
             }
             cursor += 1;
@@ -1231,7 +1334,8 @@ export const PlayerScreen = ({
           if (explicitDubAttemptRef.current) {
             explicitDubAttemptRef.current = null;
             notifySelectedDubUnavailableRef.current(
-              'The selected dub could not be verified. Trying a fallback stream.',
+              'The selected stream could not be verified. Trying a fallback stream.',
+              pickUnavailableTitleRef.current(picked),
             );
           }
           setTryingStreamflixSource(null);
@@ -1256,6 +1360,7 @@ export const PlayerScreen = ({
             smartPlayEnabled
               ? 'Trying another working stream.'
               : 'No alternative stream is available.',
+            pickUnavailableTitleRef.current(picked),
           );
         }
         onScrapeErrorRef.current();
@@ -1562,12 +1667,38 @@ export const PlayerScreen = ({
           (s) => !triedStreamflixIdsRef.current.has(s.id),
         );
         if (next) {
+          // Never substitute silently: the user watched something switch out
+          // from under them with no explanation (a pinned 1080p rendition
+          // failing over to a 480p source looked exactly like a broken
+          // quality picker). Say what happened.
+          toast.show({
+            placement: 'top',
+            duration: 3200,
+            render: ({ id }) => (
+              <Toast nativeID={id} action="warning" variant="solid">
+                <ToastTitle>This stream could not play</ToastTitle>
+                <ToastDescription>
+                  Switching to another source.
+                </ToastDescription>
+              </Toast>
+            ),
+          });
           handleSelectStreamflixSource(next.id, resumeFromSeconds, {
             failover: true,
           });
           return;
         }
       }
+      toast.show({
+        placement: 'top',
+        duration: 3200,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>This stream could not play</ToastTitle>
+            <ToastDescription>Switching to another server.</ToastDescription>
+          </Toast>
+        ),
+      });
       tryNextServer(resumeFromSeconds);
     },
     [
@@ -1578,6 +1709,135 @@ export const PlayerScreen = ({
       handleSelectStreamflixSource,
       tryNextServer,
       markTriedStreamflix,
+      toast,
+    ],
+  );
+
+  // -------------------------------------------------------------------------
+  // Pinned-quality retry. A broken rendition (1080p segments 404 while
+  // 480/720 are fine) used to fail the whole source over, landing the user on
+  // a lower quality from a different stream with no explanation. Instead,
+  // remount the SAME stream once on adaptive quality; only a second failure
+  // falls through to `handlePlaybackFailed` failover.
+  // -------------------------------------------------------------------------
+  const [qualityRetryNonce, setQualityRetryNonce] = useState(0);
+  const [skipQualityPinForSourceId, setSkipQualityPinForSourceId] = useState<
+    string | null
+  >(null);
+  const handlePinnedQualityFailed = useCallback(
+    (resumeFrom: number, qualityLabel: string) => {
+      toast.show({
+        placement: 'top',
+        duration: 3200,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>{`${qualityLabel} could not play`}</ToastTitle>
+            <ToastDescription>
+              Retrying this stream at adaptive quality.
+            </ToastDescription>
+          </Toast>
+        ),
+      });
+      setSkipQualityPinForSourceId(activeStreamflixSourceId);
+      setEffectiveResumeFrom(resumeFrom);
+      setQualityRetryNonce((n) => n + 1);
+    },
+    [activeStreamflixSourceId, toast],
+  );
+
+  // -------------------------------------------------------------------------
+  // Truncated-stream failover. The loaded stream carries only part of the
+  // title (a partial upload reads as a normal short stream). Prefer another
+  // source that carries the whole film; when nothing better exists, keep
+  // playing but tell the user why the movie "ends" early instead of leaving
+  // them to discover it.
+  //
+  // A per-target failover limit prevents repeated source switching when every
+  // candidate is truncated. The counter is reset with the other per-target
+  // state (see `handleSelectEpisode` / `handleRetry` / `handleSelectServer`),
+  // so switching episodes, servers or titles starts a fresh cycle. Playback
+  // position is preserved across failover via `effectiveResumeFrom`.
+  // -------------------------------------------------------------------------
+  const handleTruncatedStream = useCallback(
+    (durationSeconds: number, resumeFrom: number) => {
+      if (playingDownloaded || directPlayback) return;
+      // Guests follow the host's stream; failing over on their own would
+      // desync the room.
+      if (roleRef.current === 'guest') return;
+      // Per-session failover limit: stop switching once every candidate has
+      // been tried and found truncated.
+      if (truncatedFailoverCount >= TRUNCATED_FAILOVER_LIMIT) {
+        const minutes = Math.max(1, Math.round(durationSeconds / 60));
+        const expectedLabel = expectedRuntimeMinutes
+          ? `a ~${expectedRuntimeMinutes}-minute title`
+          : 'the full title';
+        toast.show({
+          placement: 'top',
+          duration: 5000,
+          render: ({ id }) => (
+            <Toast nativeID={id} action="warning" variant="solid">
+              <ToastTitle>All sources truncated</ToastTitle>
+              <ToastDescription>{`Every source checked carried only about ${minutes} minutes of ${expectedLabel}. Keep this source or try another server.`}</ToastDescription>
+            </Toast>
+          ),
+        });
+        return;
+      }
+      const minutes = Math.max(1, Math.round(durationSeconds / 60));
+      const expectedLabel = expectedRuntimeMinutes
+        ? `a ~${expectedRuntimeMinutes}-minute title`
+        : 'the full title';
+      if (
+        smartPlayEnabled &&
+        usingRestResolver &&
+        activeStreamflixSourceId
+      ) {
+        markTriedStreamflix(activeStreamflixSourceId);
+        const next = streamflixSources.find(
+          (s) => !triedStreamflixIdsRef.current.has(s.id),
+        );
+        if (next) {
+          setTruncatedFailoverCount((n) => n + 1);
+          toast.show({
+            placement: 'top',
+            duration: 3600,
+            render: ({ id }) => (
+              <Toast nativeID={id} action="warning" variant="solid">
+                <ToastTitle>This source was truncated</ToastTitle>
+                <ToastDescription>{`It only carried ${minutes} minutes of ${expectedLabel}. Trying another source.`}</ToastDescription>
+              </Toast>
+            ),
+          });
+          handleSelectStreamflixSource(next.id, resumeFrom, {
+            failover: true,
+          });
+          return;
+        }
+      }
+      toast.show({
+        placement: 'top',
+        duration: 5000,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>This source was truncated</ToastTitle>
+            <ToastDescription>{`It only carries ${minutes} minutes of ${expectedLabel}. Try another server or source for the full film.`}</ToastDescription>
+          </Toast>
+        ),
+      });
+      setTruncatedFailoverCount((n) => n + 1);
+    },
+    [
+      playingDownloaded,
+      directPlayback,
+      smartPlayEnabled,
+      usingRestResolver,
+      activeStreamflixSourceId,
+      streamflixSources,
+      markTriedStreamflix,
+      handleSelectStreamflixSource,
+      expectedRuntimeMinutes,
+      toast,
+      truncatedFailoverCount,
     ],
   );
 
@@ -1690,6 +1950,7 @@ export const PlayerScreen = ({
   const handleRetry = useCallback(() => {
     setSessionServerId(null);
     setTriedServerIds(new Set());
+    setTruncatedFailoverCount(0);
     listedCacheRef.current = null;
     resetTriedStreamflix();
     StreamflixService.resetTransientCaches();
@@ -1716,6 +1977,7 @@ export const PlayerScreen = ({
       if (season === nextSeason && episode === nextEpisode) return;
       setSessionServerId(null);
       setTriedServerIds(new Set());
+      setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
@@ -1746,6 +2008,7 @@ export const PlayerScreen = ({
       if (season === nextSeason && episode === nextEpisode) return;
       setSessionServerId(null);
       setTriedServerIds(new Set());
+      setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
       resetTriedStreamflix();
       setPreferredStreamflixSourceId(null);
@@ -1771,6 +2034,7 @@ export const PlayerScreen = ({
   const resetPlaybackForParty = useCallback(() => {
     setSessionServerId(null);
     setTriedServerIds(new Set());
+    setTruncatedFailoverCount(0);
     listedCacheRef.current = null;
     resetTriedStreamflix();
     setPreferredStreamflixSourceId(null);
@@ -2000,7 +2264,9 @@ export const PlayerScreen = ({
         // always mounts a fresh `<Video>` against the newly-resolved source
         // — `source` already transits through `null` on every switch (see
         // `switchToServer`), but the explicit id keeps this key legible.
-        key={`${type === 'tv' ? `${season}-${episode}` : `movie-${item.id}`}-${activeServer.id}-${activeStreamflixSourceId ?? ''}`}
+        // The retry nonce remounts the SAME source once on adaptive quality
+        // after a pinned rendition fails (see `handlePinnedQualityFailed`).
+        key={`${type === 'tv' ? `${season}-${episode}` : `movie-${item.id}`}-${activeServer.id}-${activeStreamflixSourceId ?? ''}-${qualityRetryNonce}`}
         source={source}
         title={title}
         subtitle={subtitle}
@@ -2009,6 +2275,37 @@ export const PlayerScreen = ({
         episode={episode}
         imdbId={imdbId}
         resumeFrom={effectiveResumeFrom}
+        expectedRuntimeMinutes={expectedRuntimeMinutes}
+        expectedRuntimeSettled={expectedRuntimeSettled}
+        onTruncatedStream={
+          playingDownloaded || directPlayback
+            ? undefined
+            : handleTruncatedStream
+        }
+        onTruncatedDiagnostics={playingDownloaded || directPlayback ? undefined : (payload) => {
+          // Sanitized diagnostics: expected vs actual runtime, reason.
+          // No URLs, keys, or credentials are included.
+          if (__DEV__) {
+            console.log(
+              '[playback] truncated diagnostics:',
+              JSON.stringify({
+                expected: payload.expectedRuntimeMinutes,
+                actualSeconds: payload.actualDurationSeconds,
+                isVod: payload.isVod,
+                reason: payload.reason,
+              }),
+            );
+          }
+        }}
+        skipInitialQualityPin={
+          qualityRetryNonce > 0 &&
+          skipQualityPinForSourceId === activeStreamflixSourceId
+        }
+        onPinnedQualityFailed={
+          playingDownloaded || directPlayback
+            ? undefined
+            : handlePinnedQualityFailed
+        }
         onBack={handleBack}
         onLeaveParty={handleLeaveParty}
         onSelectEpisode={

@@ -313,8 +313,9 @@ describe('PlayerScreen wiring for explicit dubs, failover and position', () => {
 
   it('reports meaningful failure instead of silently falling through', () => {
     expect(screen).toContain('const notifySelectedDubUnavailable = useCallback(');
-    expect(screen).toContain('<ToastTitle>Selected audio dub unavailable</ToastTitle>');
-    expect(screen).toContain('The selected dub could not be verified. Trying a fallback stream.');
+    expect(screen).toContain("title = 'Selected audio dub unavailable'");
+    expect(screen).toContain('<ToastTitle>{`${title}`}</ToastTitle>');
+    expect(screen).toContain('The selected stream could not be verified. Trying a fallback stream.');
     expect(screen).toContain("'That dub is no longer listed. Using the best available stream.'");
     expect(screen).toContain('The current source does not provide ${claimedLanguage} audio.');
   });
