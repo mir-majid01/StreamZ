@@ -34,6 +34,13 @@ import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
 import { clearReopenResume } from '@/src/utils/reopenResume';
+import {
+  endPlaybackSession,
+  markPlayback,
+  recordPlaybackError,
+  recordPlaybackFailover,
+  startPlaybackSession,
+} from '@/src/utils/playbackTelemetry';
 import { TMDBService } from '@/src/services/TMDBService';
 import { buildEmbedUrl } from '@/src/utils/streamUrl';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
@@ -208,6 +215,21 @@ export const PlayerScreen = ({
   const gateAuthorized =
     !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
   const toast = useToast();
+  const notifySelectedDubUnavailable = useCallback(
+    (description = 'Trying another stream.') => {
+      toast.show({
+        placement: 'top',
+        duration: 3200,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>Selected audio dub unavailable</ToastTitle>
+            <ToastDescription>{description}</ToastDescription>
+          </Toast>
+        ),
+      });
+    },
+    [toast],
+  );
   // The pre-playback screen is full-bleed landscape, so its centred block has to
   // be inset by the notch/cutout and dodge the back arrow — "centred" is not the
   // same as "readable" on a device with a pill.
@@ -292,11 +314,27 @@ export const PlayerScreen = ({
    * must not cancel that attempt.
    */
   const imdbIdForListingRef = useRef<string | null>(null);
+  const imdbSettledRef = useRef(false);
+  const imdbReadyPromiseRef = useRef<Promise<void> | null>(null);
+  const resolveImdbReadyRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     let cancelled = false;
     setImdbId(null);
     setImdbSettled(false);
     imdbIdForListingRef.current = null;
+    imdbSettledRef.current = false;
+    const ready = new Promise<void>((resolve) => {
+      resolveImdbReadyRef.current = resolve;
+    });
+    imdbReadyPromiseRef.current = ready;
+    const markSettled = () => {
+      if (cancelled || imdbSettledRef.current) return;
+      imdbSettledRef.current = true;
+      setImdbSettled(true);
+      const resolveReady = resolveImdbReadyRef.current;
+      resolveImdbReadyRef.current = null;
+      resolveReady?.();
+    };
     /**
      * The lookup is a best-effort enrichment — Vidrock folds the id into its search, every
      * other provider ignores it — so it must never be the reason a title sits on
@@ -306,7 +344,7 @@ export const PlayerScreen = ({
      * even asked a provider for sources. Past this budget the listing starts without it.
      */
     const budget = setTimeout(() => {
-      if (!cancelled) setImdbSettled(true);
+      if (!cancelled) markSettled();
     }, IMDB_LOOKUP_BUDGET_MS);
     const request =
       type === 'tv'
@@ -317,15 +355,19 @@ export const PlayerScreen = ({
         if (cancelled) return;
         imdbIdForListingRef.current = res.imdb_id ?? null;
         setImdbId(res.imdb_id ?? null);
-        setImdbSettled(true);
+        markSettled();
       })
       .catch(() => {
-        if (cancelled) return;
-        setImdbSettled(true);
+        markSettled();
       });
     return () => {
       cancelled = true;
       clearTimeout(budget);
+      // Release any resolver awaiting the old target so it can observe its
+      // own cancellation instead of hanging on this promise.
+      const resolveReady = resolveImdbReadyRef.current;
+      resolveImdbReadyRef.current = null;
+      resolveReady?.();
     };
   }, [item.id, type]);
 
@@ -334,6 +376,7 @@ export const PlayerScreen = ({
   const finish = useCallback((s: ReactVideoSource) => {
     if (resolvedRef.current) return;
     resolvedRef.current = true;
+    markPlayback('resolution_done');
     setSource(s);
   }, []);
 
@@ -395,6 +438,25 @@ export const PlayerScreen = ({
   const playingDownloaded = localJob?.status === 'completed';
 
   const localSubtitles = playingDownloaded ? localJob.subtitles : undefined;
+
+  // One secret-free telemetry session per playback target. Switching episode on
+  // the same mounted screen starts a fresh session rather than blending two.
+  useEffect(() => {
+    startPlaybackSession({
+      mode: directPlayback ? 'direct' : localSourceId ? 'offline' : 'stream',
+      mediaType: type,
+    });
+    markPlayback('screen_mount');
+    return () => {
+      endPlaybackSession('target_change');
+    };
+    // Only the playback target defines the lifecycle; callback/prop churn does not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.id, type, season, episode]);
+
+  useEffect(() => {
+    if (gateAuthorized) markPlayback('config_ready');
+  }, [gateAuthorized]);
 
   // Track which episode key we've already toasted about, so switching
   // between episodes shows the "data saving" toast at most once each.
@@ -607,6 +669,8 @@ export const PlayerScreen = ({
   );
   const [dubsLoading, setDubsLoading] = useState(false);
   const explicitDubAttemptRef = useRef<string | null>(null);
+  const dubValidationRef = useRef<{ id: string; token: number } | null>(null);
+  const dubValidationTokenRef = useRef(0);
   /**
    * The scorer's per-candidate breakdown for the current listing, kept only so
    * the developer-only rail can say *why* a source sits where it does. Nothing
@@ -657,21 +721,26 @@ export const PlayerScreen = ({
       explicitDubAttemptRef.current = null;
       const unpacked = StreamflixService.flattenAlternates([resolved]);
       if (unpacked.length > 0) {
-        setVerifiedDubIds((prev) => {
-          const next = new Set(prev);
-          for (const u of unpacked) {
-            if (u.uri) next.add(u.id);
-          }
-          return next;
-        });
-        setStreamflixSources((prev) => {
+        // Having a URI is not proof a dub is playable; only the playback
+        // confirmation below or a successful probe marks it verified.
+        const mergeUnpacked = (prev: StreamflixSource[]) => {
           if (!prev.length) return prev;
           const byId = new Map(prev.map((s) => [s.id, s]));
           for (const u of unpacked) {
             byId.set(u.id, { ...(byId.get(u.id) ?? {}), ...u });
           }
           return Array.from(byId.values());
-        });
+        };
+        setStreamflixSources(mergeUnpacked);
+        // The listing cache feeds re-resolution after a source switch; an
+        // unpacked alternate must be in it or an explicit pick of that dub
+        // looks "no longer listed" on the very next resolve.
+        if (listedCacheRef.current) {
+          listedCacheRef.current = {
+            ...listedCacheRef.current,
+            sources: mergeUnpacked(listedCacheRef.current.sources),
+          };
+        }
       }
       const inferredType =
         onDemandSourceType(resolved.uri) ??
@@ -719,6 +788,8 @@ export const PlayerScreen = ({
   onScrapeErrorRef.current = onScrapeError;
   const markTriedStreamflixRef = useRef(markTriedStreamflix);
   markTriedStreamflixRef.current = markTriedStreamflix;
+  const notifySelectedDubUnavailableRef = useRef(notifySelectedDubUnavailable);
+  notifySelectedDubUnavailableRef.current = notifySelectedDubUnavailable;
 
   useEffect(() => {
     if (!gateAuthorized) return;
@@ -735,6 +806,19 @@ export const PlayerScreen = ({
     const currentServer = activeServerRef.current;
     const currentItem = itemRef.current;
     const run = async () => {
+      // Bounded wait for the IMDb enrichment the listing call can use. The
+      // lookup settles itself at IMDB_LOOKUP_BUDGET_MS, so a black-holed TMDB
+      // delays the first listing by at most that budget and a healthy one
+      // usually supplies the id first. Awaiting the promise (rather than adding
+      // `imdbSettled` to the effect deps) means a late answer cannot cancel
+      // the listing already in flight.
+      if (
+        imdbReadyPromiseRef.current &&
+        !imdbSettledRef.current
+      ) {
+        await imdbReadyPromiseRef.current;
+        if (cancelled || resolvedRef.current) return;
+      }
       const listOnce = (budgetMs: number) =>
         withinBudget(
           (signal) =>
@@ -767,6 +851,7 @@ export const PlayerScreen = ({
           effectController.signal,
         );
       try {
+        markPlayback('listing_start');
         const targetKey = `${currentServer.id}:${currentItem.id}:${type}:${season ?? ''}:${episode ?? ''}`;
         const cachedList =
           listedCacheRef.current?.key === targetKey
@@ -795,6 +880,7 @@ export const PlayerScreen = ({
           }
         }
         if (cancelled || resolvedRef.current) return;
+        markPlayback('listing_done');
         listedCacheRef.current = { key: targetKey, sources: listed };
         // Deterministic best-first order, from `rankSources`: same candidates
         // always produce the same order, whatever order the host returned them
@@ -807,8 +893,10 @@ export const PlayerScreen = ({
           ),
         });
         setSourceRanking(ranked);
+        markPlayback('ranking_done');
         const ordered = ranked.map((entry) => entry.source);
         setStreamflixSources(ordered);
+        if (ordered.length > 0) markPlayback('first_candidate');
         if (!listed.length) {
           onScrapeErrorRef.current();
           return;
@@ -819,6 +907,14 @@ export const PlayerScreen = ({
         const picked = preferredStreamflixSourceId
           ? ordered.find((s) => s.id === preferredStreamflixSourceId)
           : undefined;
+        if (preferredStreamflixSourceId && !picked) {
+          // The explicitly selected dub vanished from the listing; don't
+          // silently pretend the top-ranked stream was the user's pick.
+          explicitDubAttemptRef.current = null;
+          notifySelectedDubUnavailableRef.current(
+            'That dub is no longer listed. Using the best available stream.',
+          );
+        }
         const pickedLang = picked?.language?.trim().toLowerCase();
         const restAfterPicked = picked
           ? ordered.filter((s) => s.id !== picked.id)
@@ -910,6 +1006,7 @@ export const PlayerScreen = ({
         let fallbackUncertainDirect: StreamflixSource | null = null;
         let fallbackTimeoutDirect: StreamflixSource | null = null;
         let cursor = 0;
+        markPlayback('resolution_start');
 
         while (cursor < order.length) {
           if (cancelled || resolvedRef.current) return;
@@ -953,6 +1050,7 @@ export const PlayerScreen = ({
                   candidate.headers,
                   batchSignal,
                 );
+                markPlayback('probe_done');
                 if (status === 'ok') return { status: 'ok', value: candidate };
                 if (status === 'dead') {
                   deadDirectIds.add(candidate.id);
@@ -1015,18 +1113,11 @@ export const PlayerScreen = ({
                 .some((s) => s.language?.trim().toLowerCase() === pickedLang);
             if (explicitDubAttemptRef.current && !hasMoreSameLang) {
               explicitDubAttemptRef.current = null;
-              toast.show({
-                placement: 'top',
-                duration: 3200,
-                render: ({ id }) => (
-                  <Toast nativeID={id} action="warning" variant="solid">
-                    <ToastTitle>Selected audio dub unavailable</ToastTitle>
-                    <ToastDescription>
-                      Switching to another working stream.
-                    </ToastDescription>
-                  </Toast>
-                ),
-              });
+              notifySelectedDubUnavailableRef.current(
+                smartPlayEnabled
+                  ? 'Trying another working stream.'
+                  : 'No alternative stream is available.',
+              );
             }
             cursor += 1;
             continue;
@@ -1137,6 +1228,12 @@ export const PlayerScreen = ({
 
         const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;
         if (directFallback && !cancelled && !resolvedRef.current) {
+          if (explicitDubAttemptRef.current) {
+            explicitDubAttemptRef.current = null;
+            notifySelectedDubUnavailableRef.current(
+              'The selected dub could not be verified. Trying a fallback stream.',
+            );
+          }
           setTryingStreamflixSource(null);
           playResolvedSourceRef.current(directFallback);
           return;
@@ -1153,10 +1250,19 @@ export const PlayerScreen = ({
           );
           if (outcome === 'stop') return;
         }
+        if (explicitDubAttemptRef.current && !cancelled && !resolvedRef.current) {
+          explicitDubAttemptRef.current = null;
+          notifySelectedDubUnavailableRef.current(
+            smartPlayEnabled
+              ? 'Trying another working stream.'
+              : 'No alternative stream is available.',
+          );
+        }
         onScrapeErrorRef.current();
       } catch (error) {
         // eslint-disable-next-line no-console
         console.log(providerTag, 'player: error', friendlyScraperError(error));
+        recordPlaybackError(error);
         if (isBudgetFailure(error)) {
           // The listing itself ran out of budget. Recorded without a label:
           // there is no single candidate to blame, and naming the provider here
@@ -1196,29 +1302,102 @@ export const PlayerScreen = ({
   const handleSelectStreamflixSource = useCallback(
     (id: string, resumeFromSeconds: number, opts?: { failover?: boolean }) => {
       if (usingRestResolver && id === activeStreamflixSourceId) return;
-      if (!opts?.failover) {
-        resetTriedStreamflix();
-        StreamflixService.resetTransientCaches();
-        explicitDubAttemptRef.current = id;
-      }
-      if (!usingStreamflix && !usingFlixquest) {
-        const streamflixServerId =
-          servers.find(isStreamflixServer)?.id ?? STREAMFLIX_SERVER_ID;
-        const dubTargetKey = `${streamflixServerId}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
-        if (fallbackDubSources.length > 0) {
-          listedCacheRef.current = {
-            key: dubTargetKey,
-            sources: fallbackDubSources,
-          };
-          setStreamflixSources(fallbackDubSources);
+
+      const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
+        if (!opts?.failover) {
+          resetTriedStreamflix();
+          StreamflixService.resetTransientCaches();
+          explicitDubAttemptRef.current = id;
         }
-        setSessionServerId(streamflixServerId);
+        if (!usingStreamflix && !usingFlixquest) {
+          const streamflixServerId =
+            servers.find(isStreamflixServer)?.id ?? STREAMFLIX_SERVER_ID;
+          const dubTargetKey = `${streamflixServerId}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+          const fallbackPool = fallbackOverride ?? fallbackDubSources;
+          if (fallbackPool.length > 0) {
+            listedCacheRef.current = {
+              key: dubTargetKey,
+              sources: fallbackPool,
+            };
+            setStreamflixSources(fallbackPool);
+          }
+          setSessionServerId(streamflixServerId);
+        }
+        setPreferredStreamflixSourceId(id);
+        resolvedRef.current = false;
+        setSource(null);
+        setNoSource(false);
+        setEffectiveResumeFrom(resumeFromSeconds);
+      };
+
+      const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
+      const candidate = pool.find((s) => s.id === id);
+      const isExplicitDub =
+        !opts?.failover && Boolean(candidate?.language?.trim());
+      if (isExplicitDub && candidate && !verifiedDubIds.has(id)) {
+        // Validate the announced dub before unmounting the current playback:
+        // a dead or unverified entry must not turn into a full-screen loader
+        // followed by a stream that cannot deliver the promised language.
+        if (dubValidationRef.current?.id === id) return;
+        const token = dubValidationTokenRef.current + 1;
+        dubValidationTokenRef.current = token;
+        dubValidationRef.current = { id, token };
+        void (async () => {
+          try {
+            const verified = await StreamflixService.probeLanguageDubs(
+              [candidate],
+              {
+                imdbId: imdbIdForListingRef.current,
+                timeoutMs: 6500,
+              },
+            );
+            if (dubValidationTokenRef.current !== token) return;
+            const hit = verified.find((v) => v.id === id);
+            if (!hit?.uri) {
+              notifySelectedDubUnavailableRef.current('Kept the current audio.');
+              return;
+            }
+            const byId = new Map(verified.map((v) => [v.id, v]));
+            setVerifiedDubIds((prev) => {
+              const next = new Set(prev);
+              for (const v of verified) next.add(v.id);
+              return next;
+            });
+            const merge = (prev: StreamflixSource[]) =>
+              prev.map((s) => {
+                const checked = byId.get(s.id);
+                return checked ? { ...s, ...checked } : s;
+              });
+            if (usingRestResolver) {
+              setStreamflixSources(merge);
+              if (listedCacheRef.current) {
+                listedCacheRef.current = {
+                  ...listedCacheRef.current,
+                  sources: merge(listedCacheRef.current.sources),
+                };
+              }
+              dubValidationRef.current = null;
+              switchToSource();
+            } else {
+              const mergedFallback = merge(fallbackDubSources);
+              setFallbackDubSources(mergedFallback);
+              dubValidationRef.current = null;
+              switchToSource(mergedFallback);
+            }
+          } catch {
+            if (dubValidationTokenRef.current === token) {
+              notifySelectedDubUnavailableRef.current('Kept the current audio.');
+            }
+          } finally {
+            if (dubValidationRef.current?.token === token) {
+              dubValidationRef.current = null;
+            }
+          }
+        })();
+        return;
       }
-      setPreferredStreamflixSourceId(id);
-      resolvedRef.current = false;
-      setSource(null);
-      setNoSource(false);
-      setEffectiveResumeFrom(resumeFromSeconds);
+
+      switchToSource();
     },
     [
       usingRestResolver,
@@ -1232,6 +1411,8 @@ export const PlayerScreen = ({
       season,
       episode,
       fallbackDubSources,
+      streamflixSources,
+      verifiedDubIds,
     ],
   );
 
@@ -1313,6 +1494,12 @@ export const PlayerScreen = ({
         };
         if (usingStreamflix) {
           setStreamflixSources((prev) => mergeInto(prev));
+          if (listedCacheRef.current) {
+            listedCacheRef.current = {
+              ...listedCacheRef.current,
+              sources: mergeInto(listedCacheRef.current.sources),
+            };
+          }
         } else {
           setFallbackDubSources((prev) =>
             mergeInto(prev).filter((s) => Boolean(s.language?.trim())),
@@ -1350,6 +1537,17 @@ export const PlayerScreen = ({
   // error handler. Also fails over, preserving how far playback got.
   const handlePlaybackFailed = useCallback(
     (resumeFromSeconds: number, reason: FailureReason = 'error') => {
+      recordPlaybackFailover(reason);
+      if (activeStreamflixSourceId) {
+        // It failed in the player, so its dub is no longer probe-verified;
+        // a later pick gets re-validated before tearing down playback again.
+        setVerifiedDubIds((prev) => {
+          if (!prev.has(activeStreamflixSourceId)) return prev;
+          const next = new Set(prev);
+          next.delete(activeStreamflixSourceId);
+          return next;
+        });
+      }
       const failing = streamflixSources.find(
         (s) => s.id === activeStreamflixSourceId,
       );
@@ -1386,7 +1584,15 @@ export const PlayerScreen = ({
   const handlePlaybackConfirmed = useCallback(() => {
     setPlaybackConfirmed(true);
     setLastFailure(null);
-  }, []);
+    if (activeStreamflixSourceId) {
+      setVerifiedDubIds((prev) => {
+        if (prev.has(activeStreamflixSourceId)) return prev;
+        const next = new Set(prev);
+        next.add(activeStreamflixSourceId);
+        return next;
+      });
+    }
+  }, [activeStreamflixSourceId]);
 
   /**
    * What can honestly be claimed about the current attempt. `playing` requires a
@@ -1794,7 +2000,7 @@ export const PlayerScreen = ({
         // always mounts a fresh `<Video>` against the newly-resolved source
         // — `source` already transits through `null` on every switch (see
         // `switchToServer`), but the explicit id keeps this key legible.
-        key={`${type === 'tv' ? `${season}-${episode}` : 'movie'}-${activeServer.id}-${activeStreamflixSourceId ?? ''}`}
+        key={`${type === 'tv' ? `${season}-${episode}` : `movie-${item.id}`}-${activeServer.id}-${activeStreamflixSourceId ?? ''}`}
         source={source}
         title={title}
         subtitle={subtitle}
@@ -1827,6 +2033,7 @@ export const PlayerScreen = ({
         onPlaybackConfirmed={handlePlaybackConfirmed}
         onAudioLanguageMismatch={(claimedLanguage, resumeFrom) => {
           if (playingDownloaded || directPlayback) return;
+          recordPlaybackFailover('audio_mismatch');
           const badId = activeStreamflixSourceId;
           if (badId) {
             markTriedStreamflix(badId);
@@ -1850,7 +2057,7 @@ export const PlayerScreen = ({
               <Toast nativeID={id} action="warning" variant="solid">
                 <ToastTitle>{`${claimedLanguage} audio unavailable on this title`}</ToastTitle>
                 <ToastDescription>
-                  The provider returned an English-only stream for this episode.
+                  {`The current source does not provide ${claimedLanguage} audio. Try another source or dub.`}
                 </ToastDescription>
               </Toast>
             ),

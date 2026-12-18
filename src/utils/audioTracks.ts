@@ -116,11 +116,20 @@ export const toAudioTrackOptions = (tracks: AudioTrack[]): AudioTrackOption[] =>
  * `null`, meaning nobody told us and the UI should say "Default" rather than
  * highlight a row it has no way to confirm.
  */
+export const hasAudioTrackIndex = (
+  tracks: AudioTrack[],
+  index: number | null | undefined,
+): boolean =>
+  index != null &&
+  tracks.some((track, position) => (track.index ?? position) === index);
+
 export const resolveActiveAudioIndex = (
   tracks: AudioTrack[],
   pickedIndex: number | null,
 ): number | null =>
-  pickedIndex ?? tracks.find((track) => track.selected)?.index ?? null;
+  (hasAudioTrackIndex(tracks, pickedIndex) ? pickedIndex : null) ??
+  tracks.find((track) => track.selected)?.index ??
+  null;
 
 /**
  * What to say in the audio menu when there is nothing to pick.
@@ -256,4 +265,86 @@ export const buildPreferredAudioOrder = (preferredCode: string): string[] => {
   if (!norm) return ['en', 'hi'];
   if (norm === 'en') return ['en'];
   return [norm, 'en'];
+};
+
+
+/**
+ * Whether the native track report carries enough language metadata to say a
+ * claimed dub language is genuinely absent. Untagged single-track streams
+ * ("Track 1", language `und`) are not evidence either way.
+ */
+export const tracksExposeAudioLanguage = (tracks: AudioTrack[]): boolean =>
+  tracks.some(
+    (track) =>
+      Boolean(normalizeAudioLanguageCode(track.language)) ||
+      Boolean(normalizeAudioLanguageCode(track.title)),
+  );
+
+export type AudioSwitchVerdict = 'confirmed' | 'pending' | 'unconfirmed' | 'failed';
+
+/**
+ * Decide what a fresh native audio-track report says about a pending switch.
+ * `confirmed` requires the target track to be reported selected; a report with
+ * no boolean `selected` flags cannot confirm or refute it (`unconfirmed`).
+ */
+export const evaluateAudioSwitch = (
+  tracks: AudioTrack[],
+  targetIndex: number,
+): AudioSwitchVerdict => {
+  const target = tracks.find(
+    (track, position) => (track.index ?? position) === targetIndex,
+  );
+  if (!target) return 'failed';
+  if (target.selected === true) return 'confirmed';
+  const reportsSelection = tracks.some(
+    (track) => typeof track.selected === 'boolean',
+  );
+  if (!reportsSelection) return 'unconfirmed';
+  return 'pending';
+};
+
+/** Time a manual native audio switch waits for confirmation before reverting. */
+export const AUDIO_SWITCH_CONFIRM_TIMEOUT_MS = 3000;
+
+
+/**
+ * The exact point at which a claimed source language can be called missing.
+ *
+ * Inputs are facts, not closures: `hlsSettled` keeps a mismatch from firing on
+ * the first native report before the HLS master rendition list has arrived
+ * (EN and HI are separate renditions, so an early report looks English-only).
+ * A claimed language present in either the native track list or the rendition
+ * list is not a mismatch; an unlabelled single track on a non-HLS stream is no
+ * evidence either way. Returns the claimed language when a failover is due.
+ */
+export const evaluateAudioLanguageMismatch = ({
+  claimedLanguage,
+  tracks,
+  hlsRenditions,
+  hlsSettled,
+}: {
+  claimedLanguage?: string | null;
+  tracks: AudioTrack[];
+  hlsRenditions: HlsAudioRendition[];
+  hlsSettled: boolean;
+}): string | null => {
+  const claimed = claimedLanguage?.trim();
+  if (!claimed) return null;
+  const claimedNorm = normalizeAudioLanguageCode(claimed);
+  if (!claimedNorm) return null;
+  if (!hlsSettled) return null;
+  if (tracks.length === 0) return null;
+  if (findPreferredAudioTrackIndex(tracks, claimed) !== null) return null;
+  const hasClaimedInHls = hlsRenditions.some(
+    (r) =>
+      normalizeAudioLanguageCode(r.language ?? '') === claimedNorm ||
+      normalizeAudioLanguageCode(r.name ?? '') === claimedNorm,
+  );
+  if (hasClaimedInHls) return null;
+  // Untagged tracks on a non-HLS/master-less stream do not prove the dub is
+  // absent — only fail over when the report or manifest carries language facts.
+  if (!tracksExposeAudioLanguage(tracks) && hlsRenditions.length === 0) {
+    return null;
+  }
+  return claimed;
 };

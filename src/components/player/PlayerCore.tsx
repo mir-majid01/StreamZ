@@ -39,6 +39,17 @@ import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
+import {
+  markPlayback,
+  recordPlaybackBufferState,
+  recordPlaybackError,
+} from '@/src/utils/playbackTelemetry';
+import {
+  Toast,
+  ToastDescription,
+  ToastTitle,
+  useToast,
+} from '@/components/ui/toast';
 import { PlaybackOrb } from '@/src/components/player/PlaybackLoader';
 import { PlayerControls } from '@/src/components/player/PlayerControls';
 import { PlayerEpisodeDrawer } from '@/src/components/player/PlayerEpisodeDrawer';
@@ -72,11 +83,24 @@ import {
 } from '@/src/components/player/UpNextOverlay';
 import { useControlsVisibility } from '@/src/components/player/useControlsVisibility';
 import { formatTime, useTVRemote } from '@/src/components/player/useTVRemote';
-import { isRtlLanguage } from '@/src/constants/languages';
 import {
+  isRtlLanguage,
+  languageFromLabel,
+} from '@/src/constants/languages';
+import {
+  detectSubtitleFormatFromUri,
+  parseSubtitleText,
+} from '@/src/utils/subtitles';
+import { combineSubtitleErrors } from '@/src/utils/subtitleSearch';
+import {
+  AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
   audioTracksNotice,
   enrichAudioTrackOptions,
+  evaluateAudioLanguageMismatch,
+  evaluateAudioSwitch,
   findPreferredAudioTrackIndex,
+  formatAudioTrackLabel,
+  hasAudioTrackIndex,
   normalizeAudioLanguageCode,
   resolveActiveAudioIndex,
 } from '@/src/utils/audioTracks';
@@ -275,6 +299,7 @@ export const PlayerCore = ({
   const { upsert, advanceEpisode } = useContinueWatching();
   const { recordWatch } = useWatchHistory();
   const { settings: audioSettings } = useAudioSettings();
+  const toast = useToast();
   const { note: noteWatchSession } = useWatchSession(item, season, episode);
   const {
     enabled: partyEnabled,
@@ -360,6 +385,10 @@ export const PlayerCore = ({
     };
   }, []);
 
+  useEffect(() => {
+    markPlayback('player_mount');
+  }, []);
+
   const handleSelectServer = useCallback(
     (id: string) => {
       const resumeAt = currentTimeRef.current;
@@ -396,11 +425,23 @@ export const PlayerCore = ({
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(
     null,
   );
+  const selectedAudioIndexRef = useRef<number | null>(null);
+  selectedAudioIndexRef.current = selectedAudioIndex;
+  const audioTracksRef = useRef<AudioTrack[]>([]);
+  const hlsAudioRenditionsRef = useRef<HlsAudioRendition[]>([]);
+  const hlsRenditionsSettledRef = useRef(false);
   const manualAudioPickRef = useRef(false);
   const defaultAudioIndexRef = useRef<number | null>(null);
   const audioMismatchFiredRef = useRef(false);
   const onAudioLanguageMismatchRef = useRef(onAudioLanguageMismatch);
   onAudioLanguageMismatchRef.current = onAudioLanguageMismatch;
+  const audioSwitchTokenRef = useRef(0);
+  const pendingAudioSwitchRef = useRef<{
+    token: number;
+    targetIndex: number | null;
+    previousSelected: number | null;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
   const claimedSourceLanguage = useMemo(() => {
     const active = streamflixSources?.find((s) => s.id === activeStreamflixSourceId);
     return active?.language?.trim() || null;
@@ -408,50 +449,166 @@ export const PlayerCore = ({
   const claimedSourceLanguageRef = useRef(claimedSourceLanguage);
   claimedSourceLanguageRef.current = claimedSourceLanguage;
 
+  const clearPendingAudioSwitch = useCallback(() => {
+    const pending = pendingAudioSwitchRef.current;
+    if (pending?.timer != null) clearTimeout(pending.timer);
+    pendingAudioSwitchRef.current = null;
+  }, []);
+
+  useEffect(() => () => clearPendingAudioSwitch(), [clearPendingAudioSwitch]);
+
+  const showAudioSwitchProblem = useCallback(
+    (description: string) => {
+      toast.show({
+        placement: 'top',
+        duration: 3200,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>Audio track unavailable</ToastTitle>
+            <ToastDescription>{description}</ToastDescription>
+          </Toast>
+        ),
+      });
+    },
+    [toast],
+  );
+
+  const restoreAudioSelection = useCallback((previousSelected: number | null) => {
+    const restored =
+      previousSelected != null &&
+      hasAudioTrackIndex(audioTracksRef.current, previousSelected)
+        ? previousSelected
+        : null;
+    selectedAudioIndexRef.current = restored;
+    setSelectedAudioIndex(restored);
+    return restored;
+  }, []);
+
+  const beginAudioSwitch = useCallback(
+    (
+      targetIndex: number | null,
+      previousSelected: number | null,
+      targetLabel: string,
+    ) => {
+      const existing = pendingAudioSwitchRef.current;
+      if (existing?.timer != null) clearTimeout(existing.timer);
+      const token = audioSwitchTokenRef.current + 1;
+      audioSwitchTokenRef.current = token;
+      if (targetIndex == null) {
+        pendingAudioSwitchRef.current = null;
+        return;
+      }
+      pendingAudioSwitchRef.current = {
+        token,
+        targetIndex,
+        previousSelected,
+        timer: setTimeout(() => {
+          const current = pendingAudioSwitchRef.current;
+          if (!current || current.token !== token) return;
+          const verdict =
+            current.targetIndex != null
+              ? evaluateAudioSwitch(audioTracksRef.current, current.targetIndex)
+              : 'failed';
+          pendingAudioSwitchRef.current = null;
+          if (verdict === 'confirmed' || verdict === 'unconfirmed') return;
+          // The native player never reported the requested track selected
+          // (or the list changed underneath us): put the old choice back and
+          // say so instead of leaving a highlighted row that is not playing.
+          restoreAudioSelection(current.previousSelected);
+          showAudioSwitchProblem(
+            `Couldn't confirm “${targetLabel}”. Restored the previous audio track.`,
+          );
+        }, AUDIO_SWITCH_CONFIRM_TIMEOUT_MS),
+      };
+    },
+    [restoreAudioSelection, showAudioSwitchProblem],
+  );
+
+  const evaluateAudioMismatch = useCallback(() => {
+    if (audioMismatchFiredRef.current) return;
+    // Wait for the master manifest: native callbacks can arrive before the
+    // HLS audio renditions are known, and firing early caused false failovers.
+    const mismatch = evaluateAudioLanguageMismatch({
+      claimedLanguage: claimedSourceLanguageRef.current,
+      tracks: audioTracksRef.current,
+      hlsRenditions: hlsAudioRenditionsRef.current,
+      hlsSettled: hlsRenditionsSettledRef.current,
+    });
+    if (!mismatch) return;
+    audioMismatchFiredRef.current = true;
+    onAudioLanguageMismatchRef.current?.(mismatch, currentTimeRef.current);
+  }, []);
+
   const onAudioTracks = useCallback(
     (data: OnAudioTracksData) => {
       const tracks = data.audioTracks ?? [];
+      audioTracksRef.current = tracks;
       setAudioTracks(tracks);
       setAudioTracksReported(true);
-      if (defaultAudioIndexRef.current == null && tracks.length > 0) {
+
+      // Default index is a fallback for the "Default" pick; it must stay valid
+      // when the native track list changes, not stay frozen at first report.
+      if (
+        defaultAudioIndexRef.current == null ||
+        !hasAudioTrackIndex(tracks, defaultAudioIndexRef.current)
+      ) {
         defaultAudioIndexRef.current =
-          tracks.find((t) => t.selected)?.index ?? tracks[0]?.index ?? 0;
+          tracks.find((t) => t.selected)?.index ?? tracks[0]?.index ?? null;
       }
+
+      const pending = pendingAudioSwitchRef.current;
+      if (pending) {
+        if (pending.targetIndex == null) {
+          clearPendingAudioSwitch();
+        } else if (
+          evaluateAudioSwitch(tracks, pending.targetIndex) === 'confirmed'
+        ) {
+          clearPendingAudioSwitch();
+        }
+      }
+
+      const selected = selectedAudioIndexRef.current;
+      if (selected != null && !hasAudioTrackIndex(tracks, selected)) {
+        const failedPending =
+          pending != null && pending.targetIndex === selected;
+        clearPendingAudioSwitch();
+        if (failedPending) {
+          restoreAudioSelection(pending.previousSelected);
+          manualAudioPickRef.current =
+            selectedAudioIndexRef.current != null;
+          showAudioSwitchProblem(
+            'That audio track disappeared before it could be confirmed. Restored the previous audio track.',
+          );
+        } else if (manualAudioPickRef.current) {
+          selectedAudioIndexRef.current = null;
+          setSelectedAudioIndex(null);
+          manualAudioPickRef.current = false;
+          showAudioSwitchProblem(
+            'The selected audio track is no longer available.',
+          );
+        }
+      }
+
       const targetLang =
         claimedSourceLanguageRef.current || audioSettings.preferredLanguage;
       if (!manualAudioPickRef.current && targetLang) {
         const preferred = findPreferredAudioTrackIndex(tracks, targetLang);
         if (preferred !== null) {
+          selectedAudioIndexRef.current = preferred;
           setSelectedAudioIndex(preferred);
+          evaluateAudioMismatch();
           return;
         }
       }
-      if (
-        claimedSourceLanguageRef.current &&
-        tracks.length > 0 &&
-        !audioMismatchFiredRef.current
-      ) {
-        const claimedNorm = normalizeAudioLanguageCode(claimedSourceLanguageRef.current);
-        const hasClaimedInTracks = claimedNorm
-          ? findPreferredAudioTrackIndex(tracks, claimedSourceLanguageRef.current) !== null
-          : true;
-        const hasClaimedInHls = claimedNorm
-          ? hlsAudioRenditions.some(
-              (r) =>
-                normalizeAudioLanguageCode(r.language ?? '') === claimedNorm ||
-                normalizeAudioLanguageCode(r.name ?? '') === claimedNorm,
-            )
-          : true;
-        if (!hasClaimedInTracks && !hasClaimedInHls) {
-          audioMismatchFiredRef.current = true;
-          onAudioLanguageMismatchRef.current?.(
-            claimedSourceLanguageRef.current,
-            currentTimeRef.current,
-          );
-        }
-      }
+      evaluateAudioMismatch();
     },
-    [audioSettings.preferredLanguage, hlsAudioRenditions],
+    [
+      audioSettings.preferredLanguage,
+      clearPendingAudioSwitch,
+      evaluateAudioMismatch,
+      restoreAudioSelection,
+      showAudioSwitchProblem,
+    ],
   );
 
   // If the native player omitted ISO language tags on its reported audio tracks
@@ -476,6 +633,7 @@ export const PlayerCore = ({
       (opt) => normalizeAudioLanguageCode(opt.label) === targetCode,
     );
     if (match != null) {
+      selectedAudioIndexRef.current = match.index;
       setSelectedAudioIndex(match.index);
     }
   }, [
@@ -485,10 +643,52 @@ export const PlayerCore = ({
     selectedAudioIndex,
   ]);
 
-  const handleSelectAudio = useCallback((index: number | null) => {
-    manualAudioPickRef.current = true;
-    setSelectedAudioIndex(index);
-  }, []);
+  const handleSelectAudio = useCallback(
+    (index: number | null) => {
+      const previousSelected = selectedAudioIndexRef.current;
+      if (index != null && !hasAudioTrackIndex(audioTracksRef.current, index)) {
+        showAudioSwitchProblem(
+          'That audio track is not available on this stream.',
+        );
+        return;
+      }
+      manualAudioPickRef.current = true;
+      if (index == null) {
+        selectedAudioIndexRef.current = null;
+        setSelectedAudioIndex(null);
+        const defaultIndex = hasAudioTrackIndex(
+          audioTracksRef.current,
+          defaultAudioIndexRef.current,
+        )
+          ? defaultAudioIndexRef.current
+          : null;
+        if (defaultIndex != null && previousSelected !== null) {
+          beginAudioSwitch(defaultIndex, previousSelected, 'Default');
+        } else {
+          clearPendingAudioSwitch();
+        }
+        return;
+      }
+      const target = audioTracksRef.current.find(
+        (track, position) => (track.index ?? position) === index,
+      );
+      if (target?.selected === true) {
+        // The player already confirms this track is active; still make the
+        // explicit pick sticky so auto-selection can never overwrite it.
+        clearPendingAudioSwitch();
+        selectedAudioIndexRef.current = index;
+        setSelectedAudioIndex(index);
+        return;
+      }
+      selectedAudioIndexRef.current = index;
+      setSelectedAudioIndex(index);
+      const label = formatAudioTrackLabel(
+        target?.title || target?.language || `Track ${index + 1}`,
+      );
+      beginAudioSwitch(index, previousSelected, label);
+    },
+    [beginAudioSwitch, clearPendingAudioSwitch, showAudioSwitchProblem],
+  );
 
   // What the Audio row reports and highlights. `selectedAudioIndex` is only the
   // user's override, so before they touch anything this falls back to the
@@ -520,7 +720,7 @@ export const PlayerCore = ({
         id: s.id,
         name: s.name,
         language: s.language,
-        verified: Boolean(s.uri) || Boolean(verifiedDubIds?.has(s.id)),
+        verified: Boolean(verifiedDubIds?.has(s.id)),
       })),
     [streamflixSources, verifiedDubIds],
   );
@@ -539,6 +739,17 @@ export const PlayerCore = ({
     setTextTracks(data.textTracks ?? []);
   }, []);
 
+  // A previously chosen embedded track index is only valid while the player
+  // still reports that index. Clear a stale selection instead of passing a
+  // dead index to `selectedTextTrack` after the track list changes.
+  useEffect(() => {
+    if (selectedTextIndex == null) return;
+    const exists = textTracks.some(
+      (track, position) => (track.index ?? position) === selectedTextIndex,
+    );
+    if (!exists) setSelectedTextIndex(null);
+  }, [textTracks, selectedTextIndex]);
+
   const extraSubtitleTracks = useMemo<WyzieSubtitle[]>(
     () =>
       extractorSubtitles
@@ -547,8 +758,13 @@ export const PlayerCore = ({
           id: `stream:${i}:${t.file}`,
           url: t.file,
           display: `${t.label} (stream)`,
-          language: t.label.slice(0, 2).toLowerCase(),
-          format: 'srt',
+          // Normalize from the human label rather than slicing two chars
+          // (which produced "po" for Portuguese, "cc" for "CC English").
+          language:
+            normalizeAudioLanguageCode(t.label) || languageFromLabel(t.label),
+          // Detect the real container instead of hard-coding SRT: extractors
+          // serve VTT/ASS sidecars too.
+          format: detectSubtitleFormatFromUri(t.file),
         })),
     [extractorSubtitles],
   );
@@ -636,10 +852,13 @@ export const PlayerCore = ({
     selectTrack: selectWyzieTrack,
     cueAt,
     loading: loadingWyzieTracks,
+    loadingCues: loadingSubtitleCues,
     error: wyzieError,
+    warning: wyzieWarning,
     cueError: wyzieCueError,
   } = useSubtitles({
     tmdbId: item.id,
+    mediaType: item.media_type === 'tv' ? 'tv' : 'movie',
     season,
     episode,
     loadCues: !useNativeSidecar,
@@ -666,10 +885,13 @@ export const PlayerCore = ({
   // player's own index so selection maps straight back to selectedTextTrack.
   const embeddedSubtitleOptions = useMemo(
     () =>
-      textTracks.map((t) => ({
-        id: `${EMBEDDED_PREFIX}${t.index}`,
-        label: t.title || t.language || `Subtitle ${t.index + 1}`,
-      })),
+      textTracks.map((t, position) => {
+        const index = t.index ?? position;
+        return {
+          id: `${EMBEDDED_PREFIX}${index}`,
+          label: t.title || t.language || `Subtitle ${index + 1}`,
+        };
+      }),
     [textTracks],
   );
 
@@ -797,6 +1019,7 @@ export const PlayerCore = ({
   // failure has to be reported here too — otherwise the one render mode that hands
   // captions to ExoPlayer is the one that can fail without saying so.
   const [nativeSubtitleError, setNativeSubtitleError] = useState<string | null>(null);
+  const [nativeSubtitleLoading, setNativeSubtitleLoading] = useState(false);
 
   useEffect(() => {
     if (!useNativeSidecar || !selectedWyzieTrackId || !selectedWyzieSourceUri) {
@@ -804,6 +1027,7 @@ export const PlayerCore = ({
       setNativeVttUri(null);
       setNativeVttTrackId(null);
       setNativeSubtitleError(null);
+      setNativeSubtitleLoading(false);
       return;
     }
 
@@ -812,6 +1036,7 @@ export const PlayerCore = ({
     const isLocal = selectedWyzieIsLocal;
     let cancelled = false;
     setNativeSubtitleError(null);
+    setNativeSubtitleLoading(true);
 
     void (async () => {
       try {
@@ -819,13 +1044,28 @@ export const PlayerCore = ({
           ? await new File(sourceUri).text()
           : await WyzieService.fetchSubtitleText(sourceUri);
         if (cancelled) return;
+        const parsed = parseSubtitleText(raw);
+        if (parsed.length === 0) {
+          setNativeRawText(null);
+          setNativeVttUri(null);
+          setNativeVttTrackId(null);
+          setNativeSubtitleLoading(false);
+          setNativeSubtitleError(
+            raw.trim().length > 0
+              ? 'That subtitle file downloaded but contains no readable cues.'
+              : 'That subtitle file is empty.',
+          );
+          return;
+        }
         setNativeRawText(raw);
         setNativeVttTrackId(trackId);
+        setNativeSubtitleLoading(false);
       } catch (err) {
         if (!cancelled) {
           setNativeRawText(null);
           setNativeVttUri(null);
           setNativeVttTrackId(null);
+          setNativeSubtitleLoading(false);
           setNativeSubtitleError(err instanceof Error ? err.message : 'Subtitle download failed.');
         }
       }
@@ -1119,19 +1359,27 @@ export const PlayerCore = ({
     if (!isHls || !masterUri || isOfflineSource) {
       setHlsVariants([]);
       setHlsAudioRenditions([]);
+      hlsAudioRenditionsRef.current = [];
+      hlsRenditionsSettledRef.current = true;
+      evaluateAudioMismatch();
       return;
     }
     let cancelled = false;
+    hlsRenditionsSettledRef.current = false;
     fetchHlsMasterInfo(masterUri, sourceObj?.headers).then((info) => {
       if (!cancelled) {
+        if (info.ok) markPlayback('manifest');
+        hlsAudioRenditionsRef.current = info.audioRenditions;
+        hlsRenditionsSettledRef.current = true;
         setHlsVariants(info.variants);
         setHlsAudioRenditions(info.audioRenditions);
+        evaluateAudioMismatch();
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [isHls, masterUri, isOfflineSource, sourceObj?.headers]);
+  }, [isHls, masterUri, isOfflineSource, sourceObj?.headers, evaluateAudioMismatch]);
 
   // -------------------------------------------------------------------------
   // Source construction. The `source` PROP given to `<Video>` is built ONCE
@@ -1280,6 +1528,7 @@ export const PlayerCore = ({
 
   const onLoad = useCallback(
     (e: OnLoadData) => {
+      markPlayback('native_load');
       setStatus('ready');
       setDuration(e.duration);
       if (Array.isArray(e.videoTracks) && e.videoTracks.length > 0) {
@@ -1318,6 +1567,7 @@ export const PlayerCore = ({
 
   const onError = useCallback(
     (e: OnVideoErrorData) => {
+      recordPlaybackError(e);
       setStatus('error');
       if (isLocalDownload) {
         setErrorMessage(
@@ -1342,6 +1592,7 @@ export const PlayerCore = ({
 
   const onProgress = useCallback(
     (e: OnProgressData) => {
+      if (e.currentTime > 0) markPlayback('first_progress');
       setPlayableDuration(e.playableDuration);
       if (sidecarReloadInFlightRef.current) {
         const resumeAt = sidecarResumeSecRef.current;
@@ -1540,6 +1791,7 @@ export const PlayerCore = ({
 
   const onBuffer = useCallback(
     (e: { isBuffering?: boolean }) => {
+      recordPlaybackBufferState(Boolean(e.isBuffering));
       if (!partyRole) return;
       sendParty({ type: 'buffering', buffering: !!e.isBuffering });
     },
@@ -1875,8 +2127,15 @@ export const PlayerCore = ({
             subtitlesFollowVideo: aspect === 'contain',
           }}
           enterPictureInPictureOnLeave
-          onLoadStart={() => setStatus('loading')}
+          onLoadStart={() => {
+            setStatus('loading');
+            markPlayback('native_load_start');
+          }}
           onLoad={onLoad}
+          onReadyForDisplay={() => {
+            markPlayback('ready');
+            markPlayback('first_frame');
+          }}
           onAudioTracks={onAudioTracks}
           onTextTracks={onTextTracks}
           selectedAudioTrack={
@@ -2178,7 +2437,13 @@ export const PlayerCore = ({
         subtitleTracks={allSubtitleOptions}
         selectedSubtitleId={selectedSubtitleId}
         subtitlesLoading={loadingWyzieTracks}
-        subtitlesError={wyzieError ?? wyzieCueError ?? nativeSubtitleError}
+        subtitlesCueLoading={loadingSubtitleCues || nativeSubtitleLoading}
+        subtitlesError={combineSubtitleErrors([
+          wyzieError,
+          wyzieCueError,
+          nativeSubtitleError,
+        ])}
+        subtitlesWarning={wyzieWarning}
         onSelectSubtitle={handleSelectSubtitle}
         subtitleOffsetSeconds={subtitleOffsetSeconds}
         onChangeSubtitleOffset={setSubtitleOffsetSeconds}

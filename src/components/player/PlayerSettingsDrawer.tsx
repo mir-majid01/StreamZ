@@ -141,7 +141,11 @@ interface PlayerSettingsDrawerProps {
   subtitleTracks: SubtitleTrackOption[];
   selectedSubtitleId: string | null;
   subtitlesLoading?: boolean;
+  /** True while the selected subtitle's cue file is downloading/parsing. */
+  subtitlesCueLoading?: boolean;
   subtitlesError?: string | null;
+  /** Non-fatal provider problem shown while tracks are still listed. */
+  subtitlesWarning?: string | null;
   onSelectSubtitle: (id: string | null) => void;
   /** Current subtitle sync offset in seconds. Only meaningful (and shown)
    * once a track is selected. */
@@ -196,7 +200,9 @@ export const PlayerSettingsDrawer = ({
   subtitleTracks,
   selectedSubtitleId,
   subtitlesLoading,
+  subtitlesCueLoading = false,
   subtitlesError,
+  subtitlesWarning,
   onSelectSubtitle,
   subtitleOffsetSeconds,
   onChangeSubtitleOffset,
@@ -682,7 +688,19 @@ export const PlayerSettingsDrawer = ({
 
               {subtitlesLoading ? (
                 <Text className="py-2 text-muted-foreground">
-                  Loading more tracks…
+                  {subtitleTracks.length
+                    ? 'Loading more tracks…'
+                    : 'Searching for subtitles…'}
+                </Text>
+              ) : null}
+              {subtitlesCueLoading && selectedSubtitleId != null ? (
+                <Text className="py-2 text-muted-foreground">
+                  Downloading the selected subtitle…
+                </Text>
+              ) : null}
+              {subtitlesWarning && !subtitlesError ? (
+                <Text size="sm" className="py-2 text-muted-foreground">
+                  {subtitlesWarning}
                 </Text>
               ) : null}
               {subtitlesError ? (

@@ -8,11 +8,26 @@ import {
   parseSubtitleText,
   type SubtitleCue,
 } from '@/src/utils/subtitles';
+import {
+  mergeSubtitleSearchResults,
+  resolveSubtitleSelection,
+  sortSubtitleTracks,
+  subtitleMediaKey,
+} from '@/src/utils/subtitleSearch';
+import { normalizeAudioLanguageCode } from '@/src/utils/audioTracks';
 
 export type SubtitleTrack = WyzieSubtitle | LocalDownloadedSubtitle;
 
+export type SubtitleSearchStatus =
+  | 'idle'
+  | 'searching'
+  | 'ready'
+  | 'empty'
+  | 'error';
+
 interface UseSubtitlesArgs {
   tmdbId: number;
+  mediaType?: 'movie' | 'tv';
   season?: number;
   episode?: number;
   enabled?: boolean;
@@ -49,13 +64,38 @@ const MAX_TRACKS = 80;
  * every render, which is exactly what the memoized `tracks` below is trying to avoid.
  */
 const NO_EXTRA_TRACKS: WyzieSubtitle[] = [];
+const NO_TRACKS: WyzieSubtitle[] = [];
 
 const isLocalTrack = (
   track: SubtitleTrack,
 ): track is LocalDownloadedSubtitle => 'localUri' in track;
 
+interface RemoteListState {
+  key: string;
+  tracks: WyzieSubtitle[];
+  loading: boolean;
+  error: string | null;
+  warning: string | null;
+}
+
+interface SelectionState {
+  key: string;
+  id: string | null;
+}
+
+interface CueState {
+  key: string | null;
+  cues: SubtitleCue[];
+  loading: boolean;
+  error: string | null;
+}
+
+const errorMessage = (reason: unknown, fallback: string): string =>
+  reason instanceof Error && reason.message ? reason.message : fallback;
+
 export const useSubtitles = ({
   tmdbId,
+  mediaType,
   season,
   episode,
   enabled = true,
@@ -65,183 +105,303 @@ export const useSubtitles = ({
   format = 'srt',
   extraTracks = NO_EXTRA_TRACKS,
 }: UseSubtitlesArgs) => {
-  const [remoteTracks, setRemoteTracks] = useState<WyzieSubtitle[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [cues, setCues] = useState<SubtitleCue[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loadingCues, setLoadingCues] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Separate from `error`: that one means the list never arrived, this one means a track
-  // was picked and its file could not be read or parsed. A player with an empty caption
-  // area looks identical either way, which is why a failed download used to be invisible.
-  const [cueError, setCueError] = useState<string | null>(null);
-  // Once the user has interacted (including choosing "Off"), stop auto-selecting.
-  const didAutoSelectRef = useRef(false);
-
+  /**
+   * Media identity is TMDB id + media type + season + episode. Every state
+   * slice below is tagged with this key so results from a previous title or
+   * episode can never render against the current one, even for the render
+   * between a prop change and the next effect run.
+   */
+  const mediaKey = subtitleMediaKey(tmdbId, mediaType, season, episode);
   const useLocal = (localTracks?.length ?? 0) > 0;
-  // Identity matters more than the array here: the auto-select effect below is keyed on
-  // `tracks`, so rebuilding it on every parent render re-ran the effect every render.
-  const tracks = useMemo<SubtitleTrack[]>(() => {
-    if (useLocal) return localTracks as LocalDownloadedSubtitle[];
-    return [...extraTracks, ...remoteTracks];
-  }, [useLocal, localTracks, extraTracks, remoteTracks]);
 
+  const [remoteState, setRemoteState] = useState<RemoteListState>({
+    key: mediaKey,
+    tracks: [],
+    loading: false,
+    error: null,
+    warning: null,
+  });
+  const [selectionState, setSelectionState] = useState<SelectionState>({
+    key: mediaKey,
+    id: null,
+  });
+  const [cueState, setCueState] = useState<CueState>({
+    key: null,
+    cues: [],
+    loading: false,
+    error: null,
+  });
+  // Once the user has interacted (including choosing "Off") or auto-selection
+  // has happened for this media identity, stop auto-selecting. Keyed so a new
+  // episode/title gets a fresh auto-select chance.
+  const didAutoSelectRef = useRef<{ key: string; done: boolean }>({
+    key: mediaKey,
+    done: false,
+  });
+
+  const searchActive = Boolean(enabled && tmdbId && !useLocal);
+  const remoteMatches = remoteState.key === mediaKey;
+  const remoteTracks = remoteMatches ? remoteState.tracks : NO_TRACKS;
+  const loading = remoteMatches ? remoteState.loading : searchActive;
+  const error = remoteMatches ? remoteState.error : null;
+  const warning = remoteMatches ? remoteState.warning : null;
+
+  const extraKey = useMemo(
+    () => extraTracks.map((t) => t.id).join('|'),
+    [extraTracks],
+  );
+
+  const orderedTracks = useMemo<SubtitleTrack[]>(() => {
+    if (useLocal) return localTracks as LocalDownloadedSubtitle[];
+    const sorted = sortSubtitleTracks(remoteTracks, defaultLanguage);
+    return [...extraTracks, ...sorted];
+    // `extraKey` captures the ids; extraTracks metadata changes on source
+    // change are rare and the list identity is stable per resolution.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [useLocal, localTracks, extraKey, remoteTracks, defaultLanguage]);
+
+  const rawSelectedId =
+    selectionState.key === mediaKey ? selectionState.id : null;
+  // A selection from a superseded list must not stay highlighted or keep a
+  // stale sidecar/cue subscription alive.
+  const selectedId = resolveSubtitleSelection(
+    orderedTracks as Array<{ id: string }>,
+    rawSelectedId,
+  );
+
+  // Search for subtitles for the current media identity. `cancelled` drops
+  // results from a superseded identity; state is also keyed so a late result
+  // that slips through a render boundary cannot attach to the new media.
   useEffect(() => {
     if (!enabled || !tmdbId || useLocal) {
-      if (useLocal) {
-        setRemoteTracks([]);
-        setLoading(false);
-        setError(null);
-      }
+      setRemoteState({
+        key: mediaKey,
+        tracks: [],
+        loading: false,
+        error: null,
+        warning: null,
+      });
       return;
     }
     let cancelled = false;
-    setRemoteTracks([]);
-    setLoading(true);
-    setError(null);
-    // Fetch across ALL languages (no `language` filter). Dedup and sort so the
-    // default language sits at the top of the picker.
-    Promise.allSettled([
-      WyzieService.searchSubtitles({ tmdbId, season, episode, format }),
-      VdrkSubtitleService.searchSubtitles({ tmdbId, season, episode }),
-    ])
-      .then(([wyzie, vdrk]) => {
-        if (cancelled) return;
-        const wyzieTracks = wyzie.status === 'fulfilled' ? wyzie.value : [];
-        const vdrkTracks = vdrk.status === 'fulfilled' ? vdrk.value : [];
-        if (wyzie.status === 'rejected' && vdrkTracks.length === 0) {
-          setError(
-            wyzie.reason instanceof Error
-              ? wyzie.reason.message
-              : 'Subtitle search failed',
-          );
-          setRemoteTracks([]);
-          return;
-        }
-        const seen = new Set<string>();
-        const unique: WyzieSubtitle[] = [];
-        for (const r of [...vdrkTracks, ...wyzieTracks]) {
-          const key = `${r.language}-${r.display}-${r.isHearingImpaired ? 'cc' : 'n'}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          unique.push(r);
-          if (unique.length >= MAX_TRACKS) break;
-        }
-        const sorted = unique.sort((a, b) => {
-          if (defaultLanguage) {
-            const aDefault = a.language === defaultLanguage ? 0 : 1;
-            const bDefault = b.language === defaultLanguage ? 0 : 1;
-            if (aDefault !== bDefault) return aDefault - bDefault;
-          }
-          return a.display.localeCompare(b.display);
-        });
-        setRemoteTracks(sorted);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+    setRemoteState({
+      key: mediaKey,
+      tracks: [],
+      loading: true,
+      error: null,
+      warning: null,
+    });
+
+    void (async () => {
+      const [wyzieRes, vdrkRes] = await Promise.allSettled([
+        WyzieService.searchSubtitles({ tmdbId, season, episode, format }),
+        VdrkSubtitleService.searchSubtitlesDetailed({
+          tmdbId,
+          season,
+          episode,
+        }),
+      ]);
+      if (cancelled) return;
+
+      const wyzieTracks =
+        wyzieRes.status === 'fulfilled' ? wyzieRes.value : [];
+      const wyzieError =
+        wyzieRes.status === 'rejected'
+          ? errorMessage(wyzieRes.reason, 'search failed')
+          : null;
+      const vdrk =
+        vdrkRes.status === 'fulfilled'
+          ? vdrkRes.value
+          : {
+              tracks: [],
+              error: errorMessage(vdrkRes.reason, 'search failed'),
+            };
+      const merged = mergeSubtitleSearchResults(
+        {
+          wyzieTracks,
+          wyzieError,
+          vdrkTracks: vdrk.tracks,
+          vdrkError: vdrk.error,
+        },
+        MAX_TRACKS,
+      );
+      setRemoteState({
+        key: mediaKey,
+        tracks: merged.tracks,
+        loading: false,
+        error: merged.error,
+        warning: merged.warning,
       });
+    })();
+
     return () => {
       cancelled = true;
     };
-  }, [tmdbId, season, episode, enabled, defaultLanguage, useLocal, format]);
+  }, [mediaKey, tmdbId, season, episode, enabled, useLocal, format]);
 
-  // Auto-select the first track that matches the default language (once).
-  // For offline local tracks, auto-select the first (only) bundled track.
+  // Auto-select the first track that matches the default language (once per
+  // media identity). For offline local tracks, auto-select the first track.
   useEffect(() => {
-    if (didAutoSelectRef.current) return;
-    if (!tracks.length) return;
+    if (didAutoSelectRef.current.key !== mediaKey) {
+      didAutoSelectRef.current = { key: mediaKey, done: false };
+    }
+    if (!orderedTracks.length) return;
+    if (rawSelectedId != null && selectedId == null) {
+      // The selected id vanished from a refreshed list; clear it rather than
+      // leave a ghost selection active.
+      setSelectionState({ key: mediaKey, id: null });
+    }
     if (selectedId != null) return;
+    if (didAutoSelectRef.current.done) return;
     if (useLocal) {
-      didAutoSelectRef.current = true;
-      setSelectedId(tracks[0].id);
+      didAutoSelectRef.current = { key: mediaKey, done: true };
+      setSelectionState({ key: mediaKey, id: orderedTracks[0].id });
       return;
     }
     if (!defaultLanguage) return;
-    const match = tracks.find((t) => t.language === defaultLanguage);
+    const defaultCode = normalizeAudioLanguageCode(defaultLanguage);
+    if (!defaultCode) return;
+    const match = orderedTracks.find(
+      (t) => normalizeAudioLanguageCode(t.language) === defaultCode,
+    );
     if (match) {
-      didAutoSelectRef.current = true;
-      setSelectedId(match.id);
+      didAutoSelectRef.current = { key: mediaKey, done: true };
+      setSelectionState({ key: mediaKey, id: match.id });
     }
-  }, [tracks, defaultLanguage, selectedId, useLocal]);
+  }, [
+    mediaKey,
+    orderedTracks,
+    defaultLanguage,
+    selectedId,
+    rawSelectedId,
+    useLocal,
+  ]);
 
-  // String key so parent re-renders that rebuild the `tracks` array don't
-  // cancel an in-flight cue download when the selected URI is unchanged.
-  const selectedSourceKey = useMemo(() => {
-    if (!selectedId) return null;
-    const track = tracks.find((t) => t.id === selectedId);
-    if (!track) return null;
-    return isLocalTrack(track)
-      ? `local:${track.localUri}`
-      : `remote:${track.url}`;
-  }, [tracks, selectedId]);
+  const selectTrack = useCallback(
+    (id: string | null) => {
+      // Any manual selection (including explicit "Off") disables auto-select
+      // for this media identity only.
+      didAutoSelectRef.current = { key: mediaKey, done: true };
+      setSelectionState({ key: mediaKey, id });
+    },
+    [mediaKey],
+  );
+
+  const selectedTrack = useMemo(
+    () => orderedTracks.find((t) => t.id === selectedId) ?? null,
+    [orderedTracks, selectedId],
+  );
+
+  // Source key includes the media identity and the selected URI so a track
+  // switch, a list refresh that drops the selection, or an episode change all
+  // invalidate the previous cue file immediately.
+  const selectedSource = useMemo(() => {
+    if (!selectedTrack) return null;
+    if (isLocalTrack(selectedTrack)) {
+      return {
+        key: `${mediaKey}|local:${selectedTrack.localUri}`,
+        isLocal: true,
+        uri: selectedTrack.localUri,
+      };
+    }
+    return {
+      key: `${mediaKey}|remote:${selectedTrack.url}`,
+      isLocal: false,
+      uri: selectedTrack.url,
+    };
+  }, [mediaKey, selectedTrack]);
+
+  const selectedSourceKey = selectedSource?.key ?? null;
+  const selectedSourceIsLocal = selectedSource?.isLocal ?? false;
+  const selectedSourceUri = selectedSource?.uri ?? null;
 
   useEffect(() => {
-    if (!loadCues || !selectedSourceKey) {
-      setCues([]);
-      setCueError(null);
+    if (!loadCues || !selectedSourceKey || selectedSourceUri == null) {
+      setCueState({
+        key: null,
+        cues: [],
+        loading: false,
+        error: null,
+      });
       return;
     }
-    const isLocal = selectedSourceKey.startsWith('local:');
-    const uri = selectedSourceKey.slice(selectedSourceKey.indexOf(':') + 1);
-
-    // Drop the previous track's cues before fetching. Without this the old
-    // language stays on screen for the whole download, so switching from
-    // English to Hindi shows English captions over Hindi audio first — and if
-    // the new fetch fails, `catch` clears them only after that delay.
-    setCues([]);
-    setCueError(null);
-
     let cancelled = false;
-    setLoadingCues(true);
-
-    const load = async () => {
+    setCueState({
+      key: selectedSourceKey,
+      cues: [],
+      loading: true,
+      error: null,
+    });
+    void (async () => {
       try {
-        const text = isLocal
-          ? await new File(uri).text()
-          : await WyzieService.fetchSubtitleText(uri);
+        const text = selectedSourceIsLocal
+          ? await new File(selectedSourceUri).text()
+          : await WyzieService.fetchSubtitleText(selectedSourceUri);
         if (cancelled) return;
         const parsed = parseSubtitleText(text);
-        // A file that arrived but yielded no cues is a different failure from one
-        // that never arrived, and both look like "no subtitles" on screen.
-        setCueError(
-          parsed.length === 0 && text.trim().length > 0
-            ? 'That file downloaded but contains no readable cues.'
-            : null,
-        );
-        setCues(parsed);
+        // A file that arrived but yielded no cues is a different failure from
+        // one that never arrived, and both look like "no subtitles" on screen.
+        let cueError: string | null = null;
+        if (parsed.length === 0) {
+          cueError =
+            text.trim().length > 0
+              ? 'That file downloaded but contains no readable cues.'
+              : 'That subtitle file is empty.';
+        }
+        setCueState({
+          key: selectedSourceKey,
+          cues: parsed,
+          loading: false,
+          error: cueError,
+        });
       } catch (err) {
         if (cancelled) return;
-        setCues([]);
-        setCueError(err instanceof Error ? err.message : 'Subtitle download failed.');
-      } finally {
-        if (!cancelled) setLoadingCues(false);
+        setCueState({
+          key: selectedSourceKey,
+          cues: [],
+          loading: false,
+          error: errorMessage(err, 'Subtitle download failed.'),
+        });
       }
-    };
-    void load();
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [loadCues, selectedSourceKey]);
+  }, [
+    loadCues,
+    selectedSourceKey,
+    selectedSourceIsLocal,
+    selectedSourceUri,
+  ]);
 
-  const selectTrack = useCallback((id: string | null) => {
-    // Any manual selection (including explicit "Off") disables auto-select.
-    didAutoSelectRef.current = true;
-    setSelectedId(id);
-  }, []);
+  const cueKeyMatches =
+    selectedSourceKey != null && cueState.key === selectedSourceKey;
+  const cues = cueKeyMatches ? cueState.cues : [];
+  const loadingCues = cueKeyMatches ? cueState.loading : false;
+  const cueError = cueKeyMatches ? cueState.error : null;
+
+  const status: SubtitleSearchStatus = useLocal
+    ? orderedTracks.length > 0
+      ? 'ready'
+      : 'empty'
+    : !enabled || !tmdbId
+      ? 'idle'
+      : loading
+        ? 'searching'
+        : error
+          ? 'error'
+          : orderedTracks.length > 0
+            ? 'ready'
+            : 'empty';
 
   const cueAt = useCallback(
     (time: number) => findCueAt(cues, time),
     [cues],
   );
 
-  const selectedTrack = useMemo(
-    () => tracks.find((t) => t.id === selectedId) ?? null,
-    [tracks, selectedId],
-  );
-
   return {
-    tracks,
+    tracks: orderedTracks,
     selectedId,
     selectedTrack,
     selectTrack,
@@ -249,6 +409,8 @@ export const useSubtitles = ({
     loading,
     loadingCues,
     error,
+    warning,
     cueError,
+    status,
   };
 };

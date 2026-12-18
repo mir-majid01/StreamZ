@@ -18,6 +18,12 @@ interface SearchParams {
   episode?: number;
 }
 
+export interface VdrkSearchResult {
+  tracks: WyzieSubtitle[];
+  /** Human-readable failure; null when the request succeeded (even if empty). */
+  error: string | null;
+}
+
 const isHearingImpaired = (label: string): boolean =>
   /(?:^|[\s(])hi(?:\d+)?(?:\s|$)/i.test(label) && !/hindi/i.test(label);
 
@@ -41,12 +47,14 @@ const encodeSubtitleUrl = (raw: string): string => {
  * Movie: /v1/movie/{tmdbId}
  */
 class VdrkSubtitleServiceImpl {
-  async searchSubtitles({
+  async searchSubtitlesDetailed({
     tmdbId,
     season,
     episode,
-  }: SearchParams): Promise<WyzieSubtitle[]> {
-    if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
+  }: SearchParams): Promise<VdrkSearchResult> {
+    if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
+      return { tracks: [], error: null };
+    }
     const isTv = season != null && episode != null;
     const path = isTv
       ? `tv/${tmdbId}/${season}/${episode}`
@@ -58,12 +66,31 @@ class VdrkSubtitleServiceImpl {
         headers: { ...SUBTITLE_FETCH_HEADERS, Accept: 'application/json' },
         signal: controller.signal,
       });
-      if (!response.ok) return [];
-      const data = (await response.json()) as VdrkTrack[] | VdrkTrack;
-      const list = Array.isArray(data) ? data : data?.file ? [data] : [];
-      return list.flatMap((raw, index) => {
+      if (!response.ok) {
+        return {
+          tracks: [],
+          error: `request failed (${response.status})`,
+        };
+      }
+      let data: unknown;
+      try {
+        data = await response.json();
+      } catch {
+        return { tracks: [], error: 'returned an unreadable response' };
+      }
+      if (!Array.isArray(data)) {
+        if (data && typeof data === 'object' && 'file' in data) {
+          data = [data];
+        } else if (data == null) {
+          return { tracks: [], error: 'returned an empty response' };
+        } else {
+          return { tracks: [], error: 'returned an unexpected response' };
+        }
+      }
+      const rawList = data as VdrkTrack[];
+      const tracks = rawList.flatMap((raw, index) => {
         const file =
-          typeof raw.file === 'string' ? encodeSubtitleUrl(raw.file) : '';
+          typeof raw?.file === 'string' ? encodeSubtitleUrl(raw.file) : '';
         if (!/^https?:\/\//i.test(file)) return [];
         const label = String(raw.label || 'Unknown');
         const language = languageFromLabel(label);
@@ -80,11 +107,27 @@ class VdrkSubtitleServiceImpl {
           } satisfies WyzieSubtitle,
         ];
       });
-    } catch {
-      return [];
+      if (rawList.length > 0 && tracks.length === 0) {
+        return {
+          tracks: [],
+          error: 'returned subtitle tracks with no usable URL',
+        };
+      }
+      return { tracks, error: null };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return { tracks: [], error: 'timed out' };
+      }
+      return { tracks: [], error: 'could not be reached' };
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Backwards-compatible list-only form; failures surface as an empty list. */
+  async searchSubtitles(params: SearchParams): Promise<WyzieSubtitle[]> {
+    const { tracks } = await this.searchSubtitlesDetailed(params);
+    return tracks;
   }
 }
 

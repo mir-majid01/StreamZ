@@ -234,7 +234,13 @@ const probeStreamUrl = async (
     });
     if (res.ok) {
       const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
-      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+      const isErrorDocument =
+        contentType.includes('text/html') ||
+        contentType.includes('application/xhtml') ||
+        contentType.includes('application/json') ||
+        contentType.includes('text/xml') ||
+        contentType.includes('application/xml');
+      if (isErrorDocument) {
         void res.body?.cancel?.().catch(() => {});
         controller.abort();
         return 'dead';
@@ -262,38 +268,77 @@ const probeStreamUrl = async (
           }
           break;
         }
-        if (firstEntry) {
-          let childUrl: string | null = null;
-          try {
-            childUrl = new URL(firstEntry, res.url || url).toString();
-          } catch {
-            childUrl = null;
-          }
-          if (childUrl && /^https?:\/\//i.test(childUrl)) {
-            const childRes = await fetch(childUrl, {
-              headers: {
-                'User-Agent': USER_AGENT,
-                Accept: '*/*',
-                Range: 'bytes=0-1023',
-                ...headers,
-              },
-              signal: controller.signal,
-            });
-            void childRes.body?.cancel?.().catch(() => {});
-            controller.abort();
-            if (
-              !childRes.ok &&
-              childRes.status !== 403 &&
-              childRes.status !== 405 &&
-              childRes.status !== 416
-            ) {
-              return 'dead';
-            }
-            return 'ok';
-          }
+        if (!firstEntry) {
+          // A header-only/truncated manifest carries no URI to validate. It is
+          // not proof of a playable stream; let a caller that needs certainty
+          // treat it as uncertain instead of claiming 'ok'.
+          void res.body?.cancel?.().catch(() => {});
+          controller.abort();
+          return 'uncertain';
         }
+        let childUrl: string | null = null;
+        try {
+          childUrl = new URL(firstEntry, res.url || url).toString();
+        } catch {
+          childUrl = null;
+        }
+        if (!childUrl || !/^https?:\/\//i.test(childUrl)) {
+          void res.body?.cancel?.().catch(() => {});
+          controller.abort();
+          return 'uncertain';
+        }
+        const childRes = await fetch(childUrl, {
+          headers: {
+            'User-Agent': USER_AGENT,
+            Accept: '*/*',
+            Range: 'bytes=0-1023',
+            ...headers,
+          },
+          signal: controller.signal,
+        });
+        let childContentType = '';
+        try {
+          childContentType =
+            childRes.headers?.get?.('content-type')?.toLowerCase() ?? '';
+        } catch {
+          childContentType = '';
+        }
+        const childIsErrorDocument =
+          childContentType.includes('text/html') ||
+          childContentType.includes('application/xhtml') ||
+          childContentType.includes('application/json') ||
+          childContentType.includes('text/xml') ||
+          childContentType.includes('application/xml');
+        const childLooksLikePlaylist =
+          childContentType.includes('mpegurl') ||
+          /\.m3u8(\?|#|$)/i.test(childUrl);
+        if (childRes.ok && !childIsErrorDocument && childRes.status !== 204) {
+          let playlistBodyOk = true;
+          if (childLooksLikePlaylist && typeof childRes.text === 'function') {
+            try {
+              const childText = await childRes.text();
+              playlistBodyOk = childText.includes('#EXTM3U');
+            } catch {
+              playlistBodyOk = false;
+            }
+          } else {
+            void childRes.body?.cancel?.().catch(() => {});
+          }
+          controller.abort();
+          if (!playlistBodyOk) return 'dead';
+          return 'ok';
+        }
+        void childRes.body?.cancel?.().catch(() => {});
         controller.abort();
-        return 'ok';
+        // A 403/405/416 on the child is not proof of playback: a rejected or
+        // method-mismatched segment will fail ExoPlayer too. Keep 416 as
+        // uncertain (some CDNs dislike a preflight range) and the rest dead.
+        return childRes.status === 416 ? 'uncertain' : 'dead';
+      }
+      if (res.status === 204) {
+        void res.body?.cancel?.().catch(() => {});
+        controller.abort();
+        return 'dead';
       }
       // Headers received on non-HLS file — stop reading the body right away.
       void res.body?.cancel?.().catch(() => {});
