@@ -47,6 +47,15 @@ export interface HlsAudioRendition {
   uri?: string;
   isDefault: boolean;
   autoselect: boolean;
+  /**
+   * `CHANNELS` from `#EXT-X-MEDIA`, e.g. `"2"` (stereo) or `"6"` (5.1).
+   *
+   * This is the one piece of *audio quality* the manifest actually states.
+   * Two dubs of the same film are routinely not the same quality — one is a
+   * stereo copy, the other a 5.1 master — and the channel count is what the
+   * user needs to see to tell them apart.
+   */
+  channels?: string;
 }
 
 /**
@@ -320,6 +329,7 @@ export const parseMasterAudioRenditions = (
       }
     }
     const language = attr(attrs, 'LANGUAGE')?.trim() || undefined;
+    const channels = attr(attrs, 'CHANNELS')?.trim() || undefined;
     const name = attr(attrs, 'NAME')?.trim() || language || `Audio ${renditions.length + 1}`;
     const isDefault = (attr(attrs, 'DEFAULT') ?? '').toUpperCase() === 'YES';
     const autoselect = (attr(attrs, 'AUTOSELECT') ?? '').toUpperCase() === 'YES';
@@ -335,6 +345,7 @@ export const parseMasterAudioRenditions = (
       uri: absUri,
       isDefault,
       autoselect,
+      ...(channels ? { channels } : {}),
     });
   }
 

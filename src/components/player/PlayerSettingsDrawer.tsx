@@ -32,6 +32,10 @@ import {
   type AudioTrackOption,
 } from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
+import {
+  describeSubtitleSync,
+  formatSubtitleSync,
+} from '@/src/utils/subtitleSync';
 import type { StreamQualitySourceOption } from '@/src/utils/streamQuality';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
@@ -60,11 +64,27 @@ const OFFSET_STEP = 0.25;
 const OFFSET_MIN = -1000;
 const OFFSET_MAX = 1000;
 
-const formatOffset = (seconds: number): string => {
-  if (seconds === 0) return 'In sync';
-  const sign = seconds > 0 ? '+' : '';
-  return `${sign}${seconds}s`;
-};
+/**
+ * How the sync control is laid out.
+ *
+ * The drawer is 45% of the screen, so on a phone it is barely wider than the
+ * old single row of `[-0.25s] [value] [+0.25s]` needed — that row overflowed
+ * and the right-hand button was clipped. The controls are now two rows of
+ * three short buttons, which fit the narrowest drawer and still cover the
+ * two corrections people actually need: a whole second and a bad file.
+ */
+const OFFSET_BUTTONS: {
+  label: string;
+  direction: 1 | -1;
+  step: number;
+}[] = [
+  { label: '−5s', direction: -1, step: 5 },
+  { label: '−1s', direction: -1, step: 1 },
+  { label: '−0.25s', direction: -1, step: OFFSET_STEP },
+  { label: '+0.25s', direction: 1, step: OFFSET_STEP },
+  { label: '+1s', direction: 1, step: 1 },
+  { label: '+5s', direction: 1, step: 5 },
+];
 
 const formatBitrate = (bps: number): string => {
   if (!bps) return '';
@@ -217,10 +237,10 @@ export const PlayerSettingsDrawer = ({
     onClose();
   };
 
-  const bumpOffset = (dir: -1 | 1) => {
+  const bumpOffset = (dir: -1 | 1, step: number = OFFSET_STEP) => {
     if (!onChangeSubtitleOffset) return;
     const next =
-      Math.round((subtitleOffsetSeconds + dir * OFFSET_STEP) * 100) / 100;
+      Math.round((subtitleOffsetSeconds + dir * step) * 100) / 100;
     onChangeSubtitleOffset(Math.min(OFFSET_MAX, Math.max(OFFSET_MIN, next)));
   };
 
@@ -242,8 +262,11 @@ export const PlayerSettingsDrawer = ({
   const subtitleValue =
     selectedSubtitleId == null
       ? 'Off'
-      : subtitleTracks.find((t) => t.id === selectedSubtitleId)?.label ??
-        'On';
+      : `${subtitleTracks.find((t) => t.id === selectedSubtitleId)?.label ?? 'On'}${
+          subtitleOffsetSeconds !== 0
+            ? ` · ${formatSubtitleSync(subtitleOffsetSeconds)}`
+            : ''
+        }`;
   const activeSource = streamflixSources.find(
     (s) => s.id === activeStreamflixSourceId,
   );
@@ -439,6 +462,7 @@ export const PlayerSettingsDrawer = ({
                   <OptionRow
                     key={track.index}
                     label={formatAudioTrackLabel(track.label)}
+                    detail={track.quality}
                     active={track.index === selectedAudioIndex}
                     hasTVPreferredFocus={idx === 0 && audioTracks.length > 1}
                     onPress={() => {
@@ -654,33 +678,48 @@ export const PlayerSettingsDrawer = ({
                     )}
                   </HStack>
                   {onChangeSubtitleOffset ? (
-                    <HStack
-                      space="md"
-                      className="mt-2 items-center justify-center"
-                    >
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onPress={() => bumpOffset(-1)}
-                        isDisabled={subtitleOffsetSeconds <= OFFSET_MIN}
-                      >
-                        <ButtonText>-{OFFSET_STEP}s</ButtonText>
-                      </Button>
-                      <Text className="min-w-20 text-center text-foreground">
-                        {formatOffset(subtitleOffsetSeconds)}
+                    <>
+                      <Text size="2xs" className="mt-1 text-muted-foreground">
+                        Captions running late? Raise the offset. Running early?
+                        Lower it.
                       </Text>
-                      <Button
+                      <Text
                         size="sm"
-                        variant="outline"
-                        onPress={() => bumpOffset(1)}
-                        isDisabled={subtitleOffsetSeconds >= OFFSET_MAX}
+                        bold
+                        className="mt-2 text-center text-foreground"
                       >
-                        <ButtonText>+{OFFSET_STEP}s</ButtonText>
-                      </Button>
-                    </HStack>
+                        {describeSubtitleSync(subtitleOffsetSeconds)}
+                      </Text>
+                      <VStack space="xs" className="mt-2">
+                        {[0, 1].map((row) => (
+                          <HStack key={row} space="xs">
+                            {OFFSET_BUTTONS.slice(row * 3, row * 3 + 3).map(
+                              (btn) => (
+                                <Button
+                                  key={btn.label}
+                                  size="sm"
+                                  variant="outline"
+                                  className="flex-1"
+                                  onPress={() =>
+                                    bumpOffset(btn.direction, btn.step)
+                                  }
+                                  isDisabled={
+                                    btn.direction < 0
+                                      ? subtitleOffsetSeconds <= OFFSET_MIN
+                                      : subtitleOffsetSeconds >= OFFSET_MAX
+                                  }
+                                >
+                                  <ButtonText>{btn.label}</ButtonText>
+                                </Button>
+                              ),
+                            )}
+                          </HStack>
+                        ))}
+                      </VStack>
+                    </>
                   ) : (
                     <Text size="xs" className="mt-1 text-muted-foreground">
-                      Sync is unavailable for this stream.
+                      Sync is not available for this track.
                     </Text>
                   )}
                 </Box>
@@ -794,12 +833,22 @@ const SettingsMenuRow = ({
 const OptionRow = ({
   label,
   hint,
+  detail,
   active,
   hasTVPreferredFocus,
   onPress,
 }: {
   label: string;
   hint?: string;
+  /**
+   * A second line under the label.
+   *
+   * The drawer is 45% of the screen, so on a phone a long label and a long
+   * hint cannot share one line without either overflowing the drawer or
+   * truncating the name of the track. The audio list puts the quality
+   * readout here for exactly that reason.
+   */
+  detail?: string;
   active: boolean;
   hasTVPreferredFocus?: boolean;
   onPress: () => void;
@@ -812,17 +861,21 @@ const OptionRow = ({
   >
     <HStack className="items-center justify-between">
       <Text
-        className={
-          active ? 'font-semibold text-foreground' : 'text-muted-foreground'
-        }
+        numberOfLines={1}
+        className={`flex-1 ${active ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}
       >
         {label}
       </Text>
       {!!hint && (
-        <Text size="xs" className="text-muted-foreground">
+        <Text size="xs" className="ml-2 shrink-0 text-muted-foreground">
           {hint}
         </Text>
       )}
     </HStack>
+    {!!detail && (
+      <Text size="2xs" className="mt-0.5 text-muted-foreground">
+        {detail}
+      </Text>
+    )}
   </Focusable>
 );

@@ -296,19 +296,70 @@ export const cuesToWebVtt = (cues: SubtitleCue[]): string => {
   return `WEBVTT\n\n${body}\n`;
 };
 
+/**
+ * Running maximum of `end` over the cue list.
+ *
+ * A cue file can legally contain overlapping cues (a long descriptive cue
+ * under a two-line dialogue cue, or a badly-made file with duplicated
+ * timings). A plain "binary search and stop" lookup then walks past the cue
+ * that is actually on screen and reports *no* subtitle, which reads as
+ * "subtitles disappeared" rather than "the lookup was wrong".
+ *
+ * The prefix maximum lets the lookup answer "could any earlier cue still
+ * cover this moment?" in O(1), so the backward walk only visits the cues
+ * that can genuinely be active.
+ */
+const cueEndPrefixCache = new WeakMap<
+  SubtitleCue[],
+  { maxEnd: number[] }
+>();
+
+const cueEndPrefix = (cues: SubtitleCue[]): number[] => {
+  const cached = cueEndPrefixCache.get(cues);
+  if (cached) return cached.maxEnd;
+  const maxEnd: number[] = new Array(cues.length);
+  let running = -Infinity;
+  for (let i = 0; i < cues.length; i += 1) {
+    const end = cues[i].end;
+    if (end > running) running = end;
+    maxEnd[i] = running;
+  }
+  cueEndPrefixCache.set(cues, { maxEnd });
+  return maxEnd;
+};
+
 export const findCueAt = (
   cues: SubtitleCue[],
   time: number,
 ): SubtitleCue | null => {
-  // Linear scan is fine for typical subtitle sizes; binary search for large.
+  if (!cues.length) return null;
+
+  // Binary search for the last cue that starts at or before `time`.
   let lo = 0;
   let hi = cues.length - 1;
+  let candidate = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const cue = cues[mid];
-    if (time < cue.start) hi = mid - 1;
-    else if (time > cue.end) lo = mid + 1;
-    else return cue;
+    if (cues[mid].start <= time) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate < 0) return null;
+
+  const maxEnd = cueEndPrefix(cues);
+  // No cue at all can still be on screen.
+  if (maxEnd[candidate] < time) return null;
+
+  // Walk back over the cues that could still cover `time`. The prefix
+  // maximum tells us when to stop: once the best end before this cue is
+  // already behind `time`, nothing earlier can be active either.
+  for (let i = candidate; i >= 0; i -= 1) {
+    const cue = cues[i];
+    if (cue.start <= time && time <= cue.end) return cue;
+    if (i > 0 && maxEnd[i - 1] < time) break;
   }
   return null;
 };

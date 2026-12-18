@@ -91,7 +91,8 @@ import {
   detectSubtitleFormatFromUri,
   parseSubtitleText,
 } from '@/src/utils/subtitles';
-import { combineSubtitleErrors } from '@/src/utils/subtitleSearch';
+import { combineSubtitleErrors, subtitleMediaKey } from '@/src/utils/subtitleSearch';
+import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
   AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
   audioTracksNotice,
@@ -120,6 +121,7 @@ import {
 } from '@/src/utils/playerGestures';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
+import { useSubtitleSync } from '@/src/hooks/useSubtitleSync';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
 import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useWatchSession } from '@/src/hooks/useWatchSession';
@@ -1082,15 +1084,48 @@ export const PlayerCore = ({
     selectedVariantUri != null ||
     aspect !== 'contain';
 
-  // Session-only sync offset (seconds) for the currently selected track.
-  // Component mode applies it in cue lookup; native mode rewrites the local
-  // VTT sidecar timestamps (see effects below). Reset whenever the selected
-  // track changes, since a different track's natural sync is unrelated to
-  // whatever offset fixed the previous one.
+  /**
+   * Sync offset (seconds) for the currently selected track.
+   *
+   * Component mode applies it in the cue lookup; native mode rewrites the
+   * local VTT sidecar timestamps (see effects below). The correction belongs
+   * to one subtitle *file*, so it is stored per (title, track) and restored
+   * when the same track is picked again — a provider whose file runs 3s late
+   * does not become in-sync because the app was restarted, and the fix is
+   * never carried over to a different track that was never measured.
+   */
+  const subtitleSyncMediaKey = subtitleMediaKey(
+    item.id,
+    item.media_type === 'tv' ? 'tv' : 'movie',
+    season,
+    episode,
+  );
+  const {
+    offset: savedSubtitleOffset,
+    setOffset: persistSubtitleOffset,
+  } = useSubtitleSync(subtitleSyncMediaKey, wyzieSelectedId);
   const [subtitleOffsetSeconds, setSubtitleOffsetSeconds] = useState(0);
   useEffect(() => {
-    setSubtitleOffsetSeconds(0);
-  }, [wyzieSelectedId]);
+    setSubtitleOffsetSeconds(savedSubtitleOffset);
+  }, [savedSubtitleOffset]);
+
+  const handleChangeSubtitleOffset = useCallback(
+    (next: number) => {
+      const clamped = clampSubtitleSync(next);
+      setSubtitleOffsetSeconds(clamped);
+      persistSubtitleOffset(clamped);
+    },
+    [persistSubtitleOffset],
+  );
+
+  /**
+   * The correction can only be applied to a sidecar/Wyzie track: the app
+   * looks those cues up itself (or rewrites the sidecar file). A track that
+   * is embedded in the stream is rendered by the native player, whose timing
+   * the app cannot shift, so the sync control stays off for it.
+   */
+  const subtitleSyncAvailable =
+    selectedTextIndex == null && wyzieSelectedId != null;
 
   useEffect(() => {
     if (partyRole !== 'host') return;
@@ -2777,7 +2812,9 @@ export const PlayerCore = ({
         subtitlesWarning={wyzieWarning}
         onSelectSubtitle={handleSelectSubtitle}
         subtitleOffsetSeconds={subtitleOffsetSeconds}
-        onChangeSubtitleOffset={setSubtitleOffsetSeconds}
+        onChangeSubtitleOffset={
+          subtitleSyncAvailable ? handleChangeSubtitleOffset : undefined
+        }
       />
 
       {isTVShow && onSelectEpisode && (

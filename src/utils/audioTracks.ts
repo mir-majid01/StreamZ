@@ -5,6 +5,17 @@ export interface AudioTrackOption {
   /** The player's own index, what `selectedAudioTrack: {type:'index'}` expects. */
   index: number;
   label: string;
+  /**
+   * What the track actually sounds like, when the stream said so.
+   *
+   * Two dubs of the same film are routinely not the same quality — one is a
+   * 128 kbps stereo copy, the other a 640 kbps 5.1 master. Naming the track
+   * without saying so leaves the user guessing which one they are hearing.
+   *
+   * Every part of this string comes from the stream (the player's track
+   * report or the HLS manifest). Nothing here is inferred from the label.
+   */
+  quality?: string;
 }
 
 export interface AudioLanguageOption {
@@ -103,11 +114,109 @@ const CODE_TO_LABEL: Record<string, string> = Object.fromEntries(
 export const toAudioTrackOptions = (tracks: AudioTrack[]): AudioTrackOption[] =>
   tracks.map((track, position) => {
     const named = track.title?.trim() || track.language?.trim();
+    const quality = buildAudioQualityLabel({
+      bitrate: track.bitrate,
+      type: track.type,
+    });
     return {
       index: track.index ?? position,
       label: named || `Track ${position + 1}`,
+      ...(quality ? { quality } : {}),
     };
   });
+
+/**
+ * Codec names, keyed by the MIME type the player reports.
+ *
+ * `react-native-video` hands us the track's MIME type (`audio/mp4a-latm`,
+ * `audio/ac3`, …), which is the only codec evidence the native layer gives
+ * us on Android.
+ */
+const AUDIO_CODEC_BY_MIME: Record<string, string> = {
+  'audio/mp4a-latm': 'AAC',
+  'audio/mp4a': 'AAC',
+  'audio/aac': 'AAC',
+  'audio/3gpp': 'AAC',
+  'audio/ac3': 'AC-3',
+  'audio/vnd.dolby.dd': 'AC-3',
+  'audio/eac3': 'E-AC-3',
+  'audio/ec-3': 'E-AC-3',
+  'audio/vnd.dolby.dd+': 'E-AC-3',
+  'audio/opus': 'Opus',
+  'audio/flac': 'FLAC',
+  'audio/x-flac': 'FLAC',
+  'audio/vorbis': 'Vorbis',
+  'audio/mpeg': 'MP3',
+  'audio/mpeg3': 'MP3',
+  'audio/mp3': 'MP3',
+  'audio/vnd.dts': 'DTS',
+  'audio/dts': 'DTS',
+  'audio/amr-wb': 'AMR-WB',
+  'audio/3gpp2': 'AMR',
+};
+
+/** A readable codec name for a MIME type, or '' when it is not one we know. */
+export const formatAudioCodec = (mime?: string | null): string => {
+  const raw = (mime ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  // Some players append parameters (`audio/mp4a-latm; codecs="mp4a.40.2"`).
+  const clean = raw.split(';')[0].trim();
+  return AUDIO_CODEC_BY_MIME[clean] ?? '';
+};
+
+/** A readable bitrate, or '' when the stream never reported one. */
+export const formatAudioBitrate = (bps?: number | null): string => {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
+};
+
+/**
+ * A readable channel layout for an HLS `CHANNELS` value.
+ *
+ * The manifest states a channel count (`"2"`, `"6"`, `"6/JOC"`); the layout
+ * names are what the user recognises.
+ */
+export const formatAudioChannels = (channels?: string | null): string => {
+  const raw = (channels ?? '').trim();
+  if (!raw) return '';
+  // "6/JOC" is Apple's 5.1 variant — the leading count is what matters here.
+  const count = raw.split('/')[0].trim();
+  switch (count) {
+    case '1':
+      return 'Mono';
+    case '2':
+      return 'Stereo';
+    case '6':
+      return '5.1';
+    case '8':
+      return '7.1';
+    default:
+      break;
+  }
+  if (/^\d+$/.test(count)) return `${count} channels`;
+  return '';
+};
+
+/**
+ * Build the quality readout for one track from what the stream stated.
+ *
+ * Returns `undefined` — not a placeholder — when nothing was known, so the
+ * UI can stay silent instead of claiming a quality it cannot prove.
+ */
+export const buildAudioQualityLabel = (parts: {
+  bitrate?: number | null;
+  type?: string | null;
+  channels?: string | null;
+}): string | undefined => {
+  const pieces = [
+    formatAudioCodec(parts.type),
+    formatAudioBitrate(parts.bitrate),
+    formatAudioChannels(parts.channels),
+  ].filter(Boolean);
+  if (!pieces.length) return undefined;
+  return pieces.join(' · ');
+};
 
 /**
  * Which track the user is hearing.
@@ -235,7 +344,26 @@ export const enrichAudioTrackOptions = (
       renditions.length === tracks.length
         ? renditions[position]
         : undefined);
-    if (!matched) return option;
+
+    // The channel count only exists in the manifest, so the quality readout
+    // is rebuilt once the rendition is known.
+    const quality = buildAudioQualityLabel({
+      bitrate: track?.bitrate,
+      type: track?.type,
+      channels: matched?.channels,
+    });
+    const withQuality = (
+      label: string,
+      baseIndex: number,
+    ): AudioTrackOption => ({
+      index: baseIndex,
+      label,
+      ...(quality ? { quality } : {}),
+    });
+
+    if (!matched) {
+      return quality ? { ...option, quality } : option;
+    }
 
     const langLabel = matched.language
       ? getAudioLanguageLabel(matched.language)
@@ -248,14 +376,14 @@ export const enrichAudioTrackOptions = (
       formattedName.toLowerCase() !== langLabel.toLowerCase()
         ? `${langLabel} · ${formattedName}`
         : formattedName || langLabel;
-    if (!richLabel) return option;
+    if (!richLabel) return quality ? { ...option, quality } : option;
     if (
       isGenericAudioLabel(option.label) ||
       ISO2_TO_ISO1[option.label.trim().toLowerCase()] != null
     ) {
-      return { index: option.index, label: richLabel };
+      return withQuality(richLabel, option.index);
     }
-    return option;
+    return quality ? { ...option, quality } : option;
   });
 };
 
