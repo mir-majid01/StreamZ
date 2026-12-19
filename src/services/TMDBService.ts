@@ -351,6 +351,44 @@ class TMDBServiceImpl {
     });
   }
 
+  /**
+   * Japanese and Korean animated titles. Safe catalog excludes the TMDB hentai
+   * keyword and adult titles; the VIP-gated anime catalog asks for the hentai
+   * keyword explicitly. Both movie and TV are merged by `fetchCategoryPage`.
+   */
+  discoverAnimeMovies(page = 1, includeHentai = false) {
+    return this.request<TMDBResponse<Movie>>(
+      '/discover/movie',
+      this.animeDiscoverParams(page, includeHentai),
+    );
+  }
+
+  discoverAnimeTV(page = 1, includeHentai = false) {
+    return this.request<TMDBResponse<TVShow>>(
+      '/discover/tv',
+      this.animeDiscoverParams(page, includeHentai),
+    );
+  }
+
+  private animeDiscoverParams(
+    page: number,
+    includeHentai: boolean,
+  ): QueryParams {
+    const params: QueryParams = {
+      with_genres: 16,
+      with_original_language: 'ja|ko',
+      sort_by: 'popularity.desc',
+      page,
+      include_adult: includeHentai,
+    };
+    if (includeHentai) {
+      params.with_keywords = 198385;
+    } else {
+      params.without_keywords = 198385;
+    }
+    return params;
+  }
+
   discoverIndianOTTShows(page = 1) {
     return this.request<TMDBResponse<TVShow>>('/discover/tv', {
       with_origin_country: 'IN',

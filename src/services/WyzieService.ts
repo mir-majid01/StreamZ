@@ -4,6 +4,12 @@ import { decodeSubtitleBytes } from '@/src/utils/subtitles';
 export interface WyzieSubtitle {
   id: string;
   url: string;
+  /**
+   * Alternate URLs for the same visible row (same language/display/CC).
+   * Cue loading tries these in order if the primary file fails or parses to
+   * no cues, so one dead provider copy does not hide a working subtitle.
+   */
+  fallbackUrls?: string[];
   flagUrl?: string;
   format: string;
   encoding?: string;

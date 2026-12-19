@@ -91,7 +91,12 @@ import {
   detectSubtitleFormatFromUri,
   parseSubtitleText,
 } from '@/src/utils/subtitles';
-import { combineSubtitleErrors, subtitleMediaKey } from '@/src/utils/subtitleSearch';
+import {
+  combineSubtitleErrors,
+  loadFirstReadableSubtitle,
+  subtitleCandidateUrls,
+  subtitleMediaKey,
+} from '@/src/utils/subtitleSearch';
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
   AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
@@ -1204,24 +1209,24 @@ export const PlayerCore = ({
 
     void (async () => {
       try {
-        const raw = isLocal
-          ? await new File(sourceUri).text()
-          : await WyzieService.fetchSubtitleText(sourceUri);
-        if (cancelled) return;
-        const parsed = parseSubtitleText(raw);
-        if (parsed.length === 0) {
-          setNativeRawText(null);
-          setNativeVttUri(null);
-          setNativeVttTrackId(null);
-          setNativeSubtitleLoading(false);
-          setNativeSubtitleError(
-            raw.trim().length > 0
-              ? 'That subtitle file downloaded but contains no readable cues.'
-              : 'That subtitle file is empty.',
-          );
-          return;
-        }
-        setNativeRawText(raw);
+        const candidateUrls = isLocal
+          ? [sourceUri]
+          : selectedWyzieTrack
+            ? subtitleCandidateUrls(selectedWyzieTrack)
+            : [sourceUri];
+        // Same failover as component mode: a dead primary URL must not hide a
+        // working alternate copy of the same English/language row.
+        const loaded = await loadFirstReadableSubtitle(
+          candidateUrls.length > 0 ? candidateUrls : [sourceUri],
+          (url) =>
+            isLocal
+              ? new File(url).text()
+              : WyzieService.fetchSubtitleText(url),
+          parseSubtitleText,
+          () => cancelled,
+        );
+        if (cancelled || !loaded) return;
+        setNativeRawText(loaded.text);
         setNativeVttTrackId(trackId);
         setNativeSubtitleLoading(false);
       } catch (err) {
@@ -1243,6 +1248,7 @@ export const PlayerCore = ({
     selectedWyzieTrackId,
     selectedWyzieSourceUri,
     selectedWyzieIsLocal,
+    selectedWyzieTrack,
   ]);
 
   // Rewrite the local VTT whenever raw text or sync offset changes so ExoPlayer

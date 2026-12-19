@@ -17,7 +17,9 @@ export type CategoryQuery =
   | { kind: 'providerTv'; providerId: number; region: string }
   | { kind: 'providerMixed'; providerId: number; region: string }
   | { kind: 'indianOtt' }
-  | { kind: 'indianSerials' };
+  | { kind: 'indianSerials' }
+  | { kind: 'anime' }
+  | { kind: 'animeHentai' };
 
 export const tagMedia = <T extends Movie | TVShow>(
   items: T[],
@@ -125,6 +127,26 @@ export const fetchCategoryPage = async (
     case 'indianSerials': {
       const res = await TMDBService.discoverIndianSerialsAndReality(page);
       return tagMedia(res.results, 'tv');
+    }
+    case 'anime': {
+      const [movies, shows] = await Promise.all([
+        TMDBService.discoverAnimeMovies(page, false),
+        TMDBService.discoverAnimeTV(page, false),
+      ]);
+      return interleaveByPopularity(
+        tagMedia(movies.results, 'movie'),
+        tagMedia(shows.results, 'tv'),
+      );
+    }
+    case 'animeHentai': {
+      const [movies, shows] = await Promise.all([
+        TMDBService.discoverAnimeMovies(page, true),
+        TMDBService.discoverAnimeTV(page, true),
+      ]);
+      return interleaveByPopularity(
+        tagMedia(movies.results, 'movie'),
+        tagMedia(shows.results, 'tv'),
+      );
     }
     default:
       return [];

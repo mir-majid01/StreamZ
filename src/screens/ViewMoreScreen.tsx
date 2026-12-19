@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, Search as SearchIcon, X } from 'lucide-react-native';
+import { ArrowLeft, Lock, Search as SearchIcon, X } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
@@ -12,6 +12,12 @@ import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import { ContentCard } from '@/src/components/ContentCard';
 import { Focusable } from '@/src/components/Focusable';
+import { VipUnlockModal } from '@/src/components/VipUnlockModal';
+import {
+  clearCachedVipSession,
+  getVipRequireKeyEachTime,
+  validateVipAccess,
+} from '@/src/firebase/vip/api';
 import { fetchCategoryPage } from '@/src/services/categories';
 import { TMDBService } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
@@ -29,6 +35,8 @@ export const ViewMoreScreen = ({
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const deviceKind = useDeviceKind();
+  const isAnimeCatalog = query.kind === 'anime';
+  const isHentaiCatalog = query.kind === 'animeHentai';
 
   const [items, setItems] = useState<MediaItem[]>([]);
   const [filterQuery, setFilterQuery] = useState('');
@@ -38,7 +46,41 @@ export const ViewMoreScreen = ({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [reachedEnd, setReachedEnd] = useState(false);
+  const [accessGranted, setAccessGranted] = useState(!isHentaiCatalog);
+  const [vipModalOpen, setVipModalOpen] = useState(false);
+  const [vipModalNotice, setVipModalNotice] = useState<string | null>(null);
+  const checkingVipRef = useRef(false);
   const seenRef = useRef<Set<string>>(new Set());
+
+  // The 18+ anime catalog is an isolated VIP surface. Every entry point
+  // validates the VIP session again instead of trusting the caller, and the
+  // content is never fetched until that check succeeds.
+  useEffect(() => {
+    if (!isHentaiCatalog) {
+      setAccessGranted(true);
+      return;
+    }
+    let cancelled = false;
+    setAccessGranted(false);
+    setLoading(true);
+    (async () => {
+      try {
+        const verdict = await validateVipAccess();
+        if (cancelled) return;
+        if (verdict.active) {
+          setAccessGranted(true);
+          return;
+        }
+        await clearCachedVipSession();
+      } catch {
+        // Fall through to the same locked exit as an inactive verdict.
+      }
+      if (!cancelled) navigation.goBack();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isHentaiCatalog, navigation]);
 
   const keyOf = (i: MediaItem) => `${i.media_type ?? ''}-${i.id}`;
 
@@ -61,12 +103,19 @@ export const ViewMoreScreen = ({
   );
 
   useEffect(() => {
-    loadPage(1).finally(() => setLoading(false));
-  }, [loadPage]);
+    if (!accessGranted) return;
+    let cancelled = false;
+    loadPage(1).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessGranted, loadPage]);
 
   useEffect(() => {
     const q = debouncedFilter.trim();
-    if (!q) {
+    if (!q || isHentaiCatalog) {
       setRemoteMatches(null);
       return;
     }
@@ -81,7 +130,7 @@ export const ViewMoreScreen = ({
     return () => {
       cancelled = true;
     };
-  }, [debouncedFilter]);
+  }, [debouncedFilter, isHentaiCatalog]);
 
   const displayedItems = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -106,9 +155,46 @@ export const ViewMoreScreen = ({
   const cardWidth = (width - padding * 2 - gap * (columns - 1)) / columns;
 
   const openDetail = useCallback(
-    (item: MediaItem) => navigation.push('Detail', { item }),
-    [navigation],
+    (item: MediaItem) =>
+      navigation.push(
+        'Detail',
+        isHentaiCatalog ? { item, privateVault: true } : { item },
+      ),
+    [isHentaiCatalog, navigation],
   );
+
+  const openHentaiCatalog = useCallback(async () => {
+    if (checkingVipRef.current) return;
+    checkingVipRef.current = true;
+    try {
+      const [verdict, requireKeyEachTime] = await Promise.all([
+        validateVipAccess(),
+        getVipRequireKeyEachTime(),
+      ]);
+      if (verdict.active && !requireKeyEachTime) {
+        navigation.push('ViewMore', {
+          title: 'Hentai Anime (18+)',
+          query: { kind: 'animeHentai' },
+        });
+        return;
+      }
+      setVipModalNotice(
+        verdict.active && requireKeyEachTime
+          ? 'VIP lock is enabled. Enter your active VIP key to open the 18+ anime catalog.'
+          : verdict.status === 'expired'
+            ? 'Your previous VIP key expired. Enter a new VIP key to open the 18+ anime catalog.'
+            : verdict.status === 'revoked'
+              ? 'Your previous VIP key was revoked. Enter an active VIP key to open the 18+ anime catalog.'
+              : null,
+      );
+      setVipModalOpen(true);
+    } catch {
+      setVipModalNotice(null);
+      setVipModalOpen(true);
+    } finally {
+      checkingVipRef.current = false;
+    }
+  }, [navigation]);
 
   const renderGridItem = useCallback(
     ({ item }: { item: MediaItem }) => (
@@ -132,6 +218,37 @@ export const ViewMoreScreen = ({
           {title}
         </Heading>
       </HStack>
+
+      {isAnimeCatalog ? (
+        <HStack
+          className="items-center justify-between pb-3"
+          style={{ paddingHorizontal: padding }}
+        >
+          <Text size="xs" className="flex-1 pr-3 text-muted-foreground">
+            Japanese &amp; Korean anime · Movies &amp; TV
+          </Text>
+          <Focusable
+            onPress={() => void openHentaiCatalog()}
+            className="rounded-full border border-primary/40 bg-primary/15 px-3 py-1.5"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <HStack space="xs" className="items-center">
+              <Icon as={Lock} size="sm" className="text-primary" />
+              <Text size="xs" bold className="text-foreground">
+                Hentai 18+ · VIP
+              </Text>
+            </HStack>
+          </Focusable>
+        </HStack>
+      ) : null}
+
+      {isHentaiCatalog ? (
+        <Box className="pb-2" style={{ paddingHorizontal: padding }}>
+          <Text size="xs" className="text-muted-foreground">
+            VIP private catalog · never saved to history or My List
+          </Text>
+        </Box>
+      ) : null}
 
       <Box className="px-4 pb-3">
         <Input className="h-11 rounded-xl border border-border bg-card">
@@ -191,6 +308,19 @@ export const ViewMoreScreen = ({
           }
         />
       )}
+
+      <VipUnlockModal
+        visible={vipModalOpen}
+        initialMessage={vipModalNotice}
+        onClose={() => setVipModalOpen(false)}
+        onUnlocked={() => {
+          setVipModalOpen(false);
+          navigation.push('ViewMore', {
+            title: 'Hentai Anime (18+)',
+            query: { kind: 'animeHentai' },
+          });
+        }}
+      />
     </Box>
   );
 };

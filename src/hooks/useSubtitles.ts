@@ -9,12 +9,14 @@ import {
   type SubtitleCue,
 } from '@/src/utils/subtitles';
 import {
+  findDefaultSubtitleTrack,
+  loadFirstReadableSubtitle,
   mergeSubtitleSearchResults,
   resolveSubtitleSelection,
   sortSubtitleTracks,
+  subtitleCandidateUrls,
   subtitleMediaKey,
 } from '@/src/utils/subtitleSearch';
-import { normalizeAudioLanguageCode } from '@/src/utils/audioTracks';
 
 export type SubtitleTrack = WyzieSubtitle | LocalDownloadedSubtitle;
 
@@ -151,14 +153,33 @@ export const useSubtitles = ({
     [extraTracks],
   );
 
+  const sortedRemoteTracks = useMemo(
+    () => sortSubtitleTracks(remoteTracks, defaultLanguage),
+    [remoteTracks, defaultLanguage],
+  );
+
   const orderedTracks = useMemo<SubtitleTrack[]>(() => {
     if (useLocal) return localTracks as LocalDownloadedSubtitle[];
-    const sorted = sortSubtitleTracks(remoteTracks, defaultLanguage);
-    return [...extraTracks, ...sorted];
+    return [...extraTracks, ...sortedRemoteTracks];
     // `extraKey` captures the ids; extraTracks metadata changes on source
     // change are rare and the list identity is stable per resolution.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useLocal, localTracks, extraKey, remoteTracks, defaultLanguage]);
+  }, [useLocal, localTracks, extraKey, sortedRemoteTracks]);
+
+  // Auto-selection prefers provider tracks (which carry alternate URLs from
+  // both VDRK and Wyzie) and falls back to stream sidecars only when no
+  // provider row matches the default language.
+  const defaultTrack = useMemo(
+    () =>
+      useLocal
+        ? orderedTracks[0] ?? null
+        : findDefaultSubtitleTrack(
+            sortedRemoteTracks,
+            extraTracks,
+            defaultLanguage,
+          ),
+    [useLocal, orderedTracks, sortedRemoteTracks, extraTracks, defaultLanguage],
+  );
 
   const rawSelectedId =
     selectionState.key === mediaKey ? selectionState.id : null;
@@ -253,25 +274,13 @@ export const useSubtitles = ({
     }
     if (selectedId != null) return;
     if (didAutoSelectRef.current.done) return;
-    if (useLocal) {
-      didAutoSelectRef.current = { key: mediaKey, done: true };
-      setSelectionState({ key: mediaKey, id: orderedTracks[0].id });
-      return;
-    }
-    if (!defaultLanguage) return;
-    const defaultCode = normalizeAudioLanguageCode(defaultLanguage);
-    if (!defaultCode) return;
-    const match = orderedTracks.find(
-      (t) => normalizeAudioLanguageCode(t.language) === defaultCode,
-    );
-    if (match) {
-      didAutoSelectRef.current = { key: mediaKey, done: true };
-      setSelectionState({ key: mediaKey, id: match.id });
-    }
+    if (!defaultTrack) return;
+    didAutoSelectRef.current = { key: mediaKey, done: true };
+    setSelectionState({ key: mediaKey, id: defaultTrack.id });
   }, [
     mediaKey,
     orderedTracks,
-    defaultLanguage,
+    defaultTrack,
     selectedId,
     rawSelectedId,
     useLocal,
@@ -314,6 +323,13 @@ export const useSubtitles = ({
   const selectedSourceKey = selectedSource?.key ?? null;
   const selectedSourceIsLocal = selectedSource?.isLocal ?? false;
   const selectedSourceUri = selectedSource?.uri ?? null;
+  const selectedRemoteUrls = useMemo(
+    () =>
+      selectedTrack && !isLocalTrack(selectedTrack)
+        ? subtitleCandidateUrls(selectedTrack)
+        : [],
+    [selectedTrack],
+  );
 
   useEffect(() => {
     if (!loadCues || !selectedSourceKey || selectedSourceUri == null) {
@@ -334,25 +350,29 @@ export const useSubtitles = ({
     });
     void (async () => {
       try {
-        const text = selectedSourceIsLocal
-          ? await new File(selectedSourceUri).text()
-          : await WyzieService.fetchSubtitleText(selectedSourceUri);
-        if (cancelled) return;
-        const parsed = parseSubtitleText(text);
-        // A file that arrived but yielded no cues is a different failure from
-        // one that never arrived, and both look like "no subtitles" on screen.
-        let cueError: string | null = null;
-        if (parsed.length === 0) {
-          cueError =
-            text.trim().length > 0
-              ? 'That file downloaded but contains no readable cues.'
-              : 'That subtitle file is empty.';
-        }
+        const candidateUrls = selectedSourceIsLocal
+          ? [selectedSourceUri]
+          : selectedRemoteUrls.length > 0
+            ? selectedRemoteUrls
+            : [selectedSourceUri];
+        // A visible row may stand for several provider copies of the same
+        // language/label. Keep trying alternates when one URL fails or parses
+        // to zero cues, instead of reporting the whole row as unavailable.
+        const loaded = await loadFirstReadableSubtitle<SubtitleCue>(
+          candidateUrls,
+          (url) =>
+            selectedSourceIsLocal
+              ? new File(url).text()
+              : WyzieService.fetchSubtitleText(url),
+          parseSubtitleText,
+          () => cancelled,
+        );
+        if (cancelled || !loaded) return;
         setCueState({
           key: selectedSourceKey,
-          cues: parsed,
+          cues: loaded.cues,
           loading: false,
-          error: cueError,
+          error: null,
         });
       } catch (err) {
         if (cancelled) return;
@@ -373,6 +393,7 @@ export const useSubtitles = ({
     selectedSourceKey,
     selectedSourceIsLocal,
     selectedSourceUri,
+    selectedRemoteUrls,
   ]);
 
   const cueKeyMatches =

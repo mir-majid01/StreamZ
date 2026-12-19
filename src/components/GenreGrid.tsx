@@ -70,7 +70,11 @@ const ICON_BY_NAME: Record<string, LucideIcon> = {
   soap: Drama,
   talk: Newspaper,
   'tv movie': Clapperboard,
+  anime: Sparkles,
 };
+
+const ANIME_TILE_ID = -1;
+const ANIME_TILE: Genre = { id: ANIME_TILE_ID, name: 'Anime' };
 
 const iconFor = (name: string): LucideIcon =>
   ICON_BY_NAME[name.trim().toLowerCase()] ?? Clapperboard;
@@ -99,7 +103,10 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
     };
   }, []);
 
-  const genres = kind === 'movie' ? movieGenres : tvGenres;
+  const genres = useMemo(
+    () => [ANIME_TILE, ...(kind === 'movie' ? movieGenres : tvGenres)],
+    [kind, movieGenres, tvGenres],
+  );
   const columns = useMemo(() => {
     const cols: Genre[][] = [];
     for (let i = 0; i < genres.length; i += 2) {
@@ -124,13 +131,22 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
           <Focusable
             key={genre.id}
             onPress={() =>
-              onSelect(genre.name, {
-                kind: kind === 'movie' ? 'genreMovie' : 'genreTv',
-                genreId: genre.id,
-                region,
-              })
+              onSelect(
+                genre.name,
+                genre.id === ANIME_TILE_ID
+                  ? { kind: 'anime' }
+                  : {
+                      kind: kind === 'movie' ? 'genreMovie' : 'genreTv',
+                      genreId: genre.id,
+                      region,
+                    },
+              )
             }
-            className="rounded-xl border border-border bg-card px-3 py-3"
+            className={`rounded-xl border px-3 py-3 ${
+              genre.id === ANIME_TILE_ID
+                ? 'border-primary/40 bg-primary/15'
+                : 'border-border bg-card'
+            }`}
             focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
           >
             <HStack space="sm" className="items-center">

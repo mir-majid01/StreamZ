@@ -47,12 +47,61 @@ export const isRtlLanguage = (code: string): boolean => {
 export const getLanguageLabel = (code: string): string =>
   SUBTITLE_LANGUAGES.find((l) => l.code === code)?.label ?? 'None';
 
+/**
+ * Common provider label aliases that do not contain the language's English
+ * name. Without these, labels such as "Brazilian3" or "Persian2" (seen in
+ * VDRK's catalog) were mapped to bogus codes like `br` / `pe`.
+ */
+const SUBTITLE_LABEL_ALIASES: [RegExp, string][] = [
+  [/\b(?:brazilian|portugues(?:e)?)/i, 'pt'],
+  [/\b(?:castilian|espanol|español)/i, 'es'],
+  [/\b(?:mandarin|cantonese)/i, 'zh'],
+  [/\b(?:farsi|persian)/i, 'fa'],
+  [/\b(?:greek|ellinika)/i, 'el'],
+  [/\b(?:norwegian|norsk)/i, 'no'],
+  [/\b(?:swedish|svenska)/i, 'sv'],
+  [/\b(?:danish|dansk)/i, 'da'],
+  [/\b(?:dutch|nederlands)/i, 'nl'],
+  [/\b(?:polish|polski)/i, 'pl'],
+  [/\b(?:russian|russkiy)/i, 'ru'],
+  [/\b(?:turkish|turkce|türkçe)/i, 'tr'],
+  [/\b(?:vietnamese|tieng viet|tiếng việt)/i, 'vi'],
+  [/\b(?:sinhala|sinhalese)/i, 'si'],
+  [/\b(?:ukrainian|ukrayinska)/i, 'uk'],
+  [/\b(?:romanian|romana|română)/i, 'ro'],
+  [/\b(?:hungarian|magyar)/i, 'hu'],
+  [/\b(?:czech|cesky|čeština)/i, 'cs'],
+  [/\b(?:croatian|hrvatski)/i, 'hr'],
+  [/\b(?:serbian|srpski)/i, 'sr'],
+  [/\b(?:bulgarian|bulgarski)/i, 'bg'],
+  [/\b(?:finnish|suomi)/i, 'fi'],
+  [/\b(?:icelandic|islenska)/i, 'is'],
+  [/\b(?:estonian|eesti)/i, 'et'],
+  [/\b(?:latvian|latviesu)/i, 'lv'],
+  [/\b(?:lithuanian|lietuviu)/i, 'lt'],
+  [/\b(?:slovenian|slovene|slovenscina)/i, 'sl'],
+  [/\b(?:malay|bahasa melayu)/i, 'ms'],
+  [/\b(?:indonesian)/i, 'id'],
+  [/\b(?:thai|thai language)/i, 'th'],
+  [/\b(?:hebrew|ivrit)/i, 'he'],
+  [/\b(?:arabic|arabiya)/i, 'ar'],
+  [/\b(?:hindi|hindustani)/i, 'hi'],
+  [/\b(?:urdu)/i, 'ur'],
+  [/\b(?:bengali|bangla)/i, 'bn'],
+  [/\b(?:tamil)/i, 'ta'],
+  [/\b(?:telugu)/i, 'te'],
+  [/\b(?:albanian|shqip)/i, 'sq'],
+];
+
 /** Best-effort ISO 639-1 from a human subtitle label (e.g. "English Hi"). */
 export const languageFromLabel = (label: string): string => {
-  const lower = String(label || '').toLowerCase();
+  const lower = String(label || '').trim().toLowerCase();
+  if (!lower) return '';
   const known = SUBTITLE_LANGUAGES.find(
     (l) => l.code && lower.includes(l.label.toLowerCase()),
   );
   if (known) return known.code;
+  const alias = SUBTITLE_LABEL_ALIASES.find(([pattern]) => pattern.test(lower));
+  if (alias) return alias[1];
   return lower.slice(0, 2);
 };

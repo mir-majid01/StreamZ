@@ -191,6 +191,7 @@ export const buildHomeFeed = (
 export const buildBrowseChips = (
   region: string,
 ): { label: string; query: CategoryQuery }[] => [
+  { label: 'Anime', query: { kind: 'anime' } },
   { label: 'Top 10 Movies', query: { kind: 'popularMovies', region } },
   { label: 'Top 10 TV', query: { kind: 'popularTv', region } },
   { label: 'Indian OTT', query: { kind: 'indianOtt' } },
