@@ -21,6 +21,7 @@ import {
   getProviderDestinationKind,
 } from '@/src/config/streamingProviders';
 import {
+  EtwCatalogView,
   MusicProviderView,
   ProviderLogo,
   type ProviderBadgeInfo,
@@ -681,6 +682,11 @@ export const ProviderDetailScreen = ({
         <MusicProviderView
           provider={provider}
           region={queryRegion}
+          bottomInset={insets.bottom}
+        />
+      ) : provider.id === 'etv_win' && !tmdbProviderId ? (
+        <EtwCatalogView
+          providerName={provider.name}
           bottomInset={insets.bottom}
         />
       ) : (

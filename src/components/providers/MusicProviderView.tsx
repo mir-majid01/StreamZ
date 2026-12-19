@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -17,6 +17,7 @@ import {
   ListMusic,
   Mic2,
   Music2,
+  Play,
   Search,
   ShieldCheck,
   X,
@@ -30,11 +31,11 @@ import {
   type MusicEntity,
 } from '@/src/services/MusicCatalogService';
 import { isSafeHttpsUrl } from '@/src/services/providerDiscovery';
-import { MusicPlayerOverlay } from '@/src/components/providers/MusicPlayerOverlay';
 import {
-  resolveMusicPlayback,
-  type MusicPlayback,
-} from '@/src/utils/musicPlayback';
+  MusicPlayerOverlay,
+  type MusicPlayerSession,
+} from '@/src/components/providers/MusicPlayerOverlay';
+import { resolveMusicPlaybackForEntity } from '@/src/utils/musicPlayback';
 import {
   StreamZEmptyState,
   StreamZErrorState,
@@ -123,7 +124,7 @@ const MusicEntityTile = ({
 
   return (
     <Focusable
-      accessibilityLabel={`${entity.title}${entity.subtitle ? `, ${entity.subtitle}` : ''} — Opens externally`}
+      accessibilityLabel={`${entity.title}${entity.subtitle ? `, ${entity.subtitle}` : ''} — ${entity.kind === 'track' ? 'Plays in StreamZ' : 'Browse songs in StreamZ'}`}
       onPress={() => onPress(entity)}
       className="rounded-xl p-1"
       focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
@@ -234,7 +235,7 @@ const MusicEntityRow = ({
             </Text>
           ) : null}
         </View>
-        <ExternalLink size={15} color={TEXT_COLOR.tertiary} />
+        <Play size={15} color={TEXT_COLOR.tertiary} />
       </View>
     )}
   </Focusable>
@@ -332,12 +333,12 @@ interface MusicProviderViewProps {
  * YouTube Music, and Spotify, and honestly falls back if a provider isn't
  * configured.
  *
- * Playback is in-app where the catalog genuinely allows it: YouTube Music
- * tracks carry a real video id and play as a full track, while Apple Music and
- * Spotify expose only a 30-second `previewUrl` and play as a labelled preview
- * with an "Open full track" hand-off. Albums, playlists and artists are
- * collections rather than single playable items, so they still open the
- * service. See `src/utils/musicPlayback.ts` for the rule.
+ * Playback is in-app for every provider: YouTube Music tracks play their
+ * video directly, and Apple Music / Spotify tracks are matched to a full song
+ * on YouTube Music through the same worker catalog before falling back to the
+ * 30-second preview. Albums, playlists and artists open inside the overlay as
+ * a list of full songs. Nothing redirects to a browser automatically. See
+ * `src/utils/musicPlayback.ts` for the rule.
  */
 export const MusicProviderView = ({
   provider,
@@ -351,11 +352,9 @@ export const MusicProviderView = ({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<MusicCatalogResult | null>(null);
-  // The item currently playing in-app, or null when the overlay is closed.
-  const [playing, setPlaying] = useState<{
-    playback: MusicPlayback;
-    entity: MusicEntity;
-  } | null>(null);
+  // The in-app player session, or null when the overlay is closed.
+  const [session, setSession] = useState<MusicPlayerSession | null>(null);
+  const sessionRequestRef = useRef(0);
 
   const loadCatalog = useCallback(
     async (forceRefresh = false) => {
@@ -386,18 +385,92 @@ export const MusicProviderView = ({
   }, [loadCatalog]);
 
   const openEntity = useCallback(
-    (entity: MusicEntity) => {
-      const playback = resolveMusicPlayback(entity, provider.id);
-      // Tracks with something playable in-app open the overlay; collections and
-      // anything else keep handing off to the service.
-      if (playback.kind === 'youtube' || playback.kind === 'preview') {
-        setPlaying({ playback, entity });
-        return;
+    async (entity: MusicEntity) => {
+      const requestId = ++sessionRequestRef.current;
+      setSession({ entity, status: 'loading' });
+      try {
+        const resolved = await resolveMusicPlaybackForEntity(
+          entity,
+          provider.id,
+          region,
+          fetchMusicCatalog,
+        );
+        if (sessionRequestRef.current !== requestId) return;
+
+        if (entity.kind !== 'track') {
+          if (resolved.tracks.length > 0) {
+            setSession({
+              entity,
+              status: 'collection',
+              tracks: resolved.tracks,
+              message: resolved.searchFailed
+                ? `Could not reach YouTube Music — showing songs found for “${entity.title}”.`
+                : `Full songs for ${entity.title}`,
+            });
+          } else {
+            setSession({
+              entity,
+              status: 'error',
+              message: `No full songs were found for “${entity.title}” on YouTube Music.`,
+            });
+          }
+          return;
+        }
+
+        if (
+          resolved.playback.kind === 'youtube' ||
+          resolved.playback.kind === 'preview'
+        ) {
+          setSession({
+            entity,
+            status: 'playing',
+            playback: resolved.playback,
+            message:
+              resolved.playback.kind === 'preview'
+                ? resolved.searchFailed
+                  ? 'Could not reach YouTube Music for the full song, so this is a 30-second preview.'
+                  : 'No full-song match was found, so this is a 30-second preview.'
+                : undefined,
+          });
+          return;
+        }
+
+        setSession({
+          entity,
+          status: 'error',
+          message:
+            'This track could not be played inside StreamZ. Please try again.',
+        });
+      } catch (err) {
+        if (sessionRequestRef.current !== requestId) return;
+        setSession({
+          entity,
+          status: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'This title could not be played inside StreamZ.',
+        });
       }
-      if (!isSafeHttpsUrl(playback.url)) return;
-      void Linking.openURL(playback.url).catch(() => {});
     },
-    [provider.id],
+    [provider.id, region],
+  );
+
+  const closePlayer = useCallback(() => {
+    sessionRequestRef.current += 1;
+    setSession(null);
+  }, []);
+
+  const retrySession = useCallback(() => {
+    if (!session) return;
+    void openEntity(session.entity);
+  }, [openEntity, session]);
+
+  const selectTrack = useCallback(
+    (track: MusicEntity) => {
+      void openEntity(track);
+    },
+    [openEntity],
   );
 
   const openOfficial = useCallback(() => {
@@ -680,8 +753,9 @@ export const MusicProviderView = ({
               lineHeight: 16,
             }}
           >
-            External platform discovery for {provider.name} ({region}). Selecting an
-            item opens it directly on {provider.name}.
+            External platform discovery for {provider.name} ({region}). Songs play
+            inside StreamZ — Apple Music and Spotify tracks are matched to a full
+            song on YouTube Music, with the 30-second preview only as a fallback.
           </Text>
         </ScrollView>
       ) : (
@@ -717,11 +791,13 @@ export const MusicProviderView = ({
       )}
         </>
       )}
-      {playing && (
+      {session && (
         <MusicPlayerOverlay
-          playback={playing.playback}
-          entity={playing.entity}
-          onClose={() => setPlaying(null)}
+          session={session}
+          providerName={provider.name}
+          onClose={closePlayer}
+          onSelectTrack={selectTrack}
+          onRetry={retrySession}
         />
       )}
     </View>

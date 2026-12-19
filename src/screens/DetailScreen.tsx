@@ -1527,7 +1527,7 @@ export const DetailScreen = ({
           ListHeaderComponent={
             <>
               {detailTop}
-              <Box className="mt-4">
+              <Box className="mt-4 pb-4">
                 {loading && (
                   <Center className="py-10">
                     <Spinner size="large" color="#E50914" />

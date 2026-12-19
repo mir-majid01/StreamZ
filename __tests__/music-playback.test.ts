@@ -1,14 +1,17 @@
 /**
  * In-app music playback routing.
  *
- * The music catalog browses three licensed services, and only some items can
- * be played inside StreamZ. These tests pin the rule that decides which, so
- * the "this is a 30-second preview, not the full track" distinction cannot be
- * lost in UI code, and so a collection is never mistaken for a playable track.
+ * Every provider plays inside StreamZ: YouTube Music tracks carry a real
+ * video id, and Apple Music / Spotify tracks are matched to a full YouTube
+ * Music song before falling back to their 30-second preview. Collections are
+ * expanded into a list of full songs instead of being handed to a browser.
  */
 
 import {
+  buildMusicSearchQuery,
+  pickBestYouTubeMatch,
   resolveMusicPlayback,
+  resolveMusicPlaybackForEntity,
   youtubeVideoIdFromUrl,
 } from '@/src/utils/musicPlayback';
 import type { MusicEntity } from '@/src/services/MusicCatalogService';
@@ -23,6 +26,15 @@ const entity = (
   externalUrl: 'https://example.com/track',
   ...over,
 });
+
+const youtubeTrack = (id: string, title: string, subtitle = 'Artist'): MusicEntity =>
+  entity({
+    id,
+    kind: 'track',
+    title,
+    subtitle,
+    externalUrl: `https://music.youtube.com/watch?v=${id}`,
+  });
 
 describe('youtubeVideoIdFromUrl', () => {
   it('extracts the id from a YouTube watch URL', () => {
@@ -56,7 +68,26 @@ describe('resolveMusicPlayback', () => {
     });
   });
 
-  it('plays an Apple Music track as a labelled preview, not the full track', () => {
+  it('uses a resolved full-song video id for Apple Music and Spotify tracks', () => {
+    const apple = entity({
+      externalUrl: 'https://music.apple.com/track/1',
+      previewUrl: 'https://audio.example.com/preview.m4a',
+    });
+    expect(resolveMusicPlayback(apple, 'apple_music', { fullVideoId: 'full1' })).toEqual({
+      kind: 'youtube',
+      videoId: 'full1',
+    });
+
+    const spotify = entity({
+      externalUrl: 'https://open.spotify.com/track/1',
+    });
+    expect(resolveMusicPlayback(spotify, 'spotify', { fullVideoId: 'full2' })).toEqual({
+      kind: 'youtube',
+      videoId: 'full2',
+    });
+  });
+
+  it('falls back to a 30-second preview when no full match exists', () => {
     const e = entity({
       externalUrl: 'https://music.apple.com/track/1',
       previewUrl: 'https://audio.example.com/preview.m4a',
@@ -67,69 +98,202 @@ describe('resolveMusicPlayback', () => {
     });
   });
 
-  it('plays a Spotify track with a preview in-app', () => {
-    const e = entity({
-      externalUrl: 'https://open.spotify.com/track/1',
-      previewUrl: 'https://p.scdn.co/mp3-preview/x',
-    });
-    expect(resolveMusicPlayback(e, 'spotify')).toEqual({
-      kind: 'preview',
-      url: 'https://p.scdn.co/mp3-preview/x',
-    });
-  });
-
-  it('hands off a Spotify track that has no preview URL', () => {
-    // Spotify's previews are frequently absent; there is nothing to play, so
-    // opening the service is the honest answer.
+  it('returns unavailable (never external) when a track has nothing playable', () => {
     const e = entity({
       externalUrl: 'https://open.spotify.com/track/1',
       previewUrl: undefined,
     });
-    expect(resolveMusicPlayback(e, 'spotify')).toEqual({
-      kind: 'external',
-      url: 'https://open.spotify.com/track/1',
-    });
+    expect(resolveMusicPlayback(e, 'spotify')).toEqual({ kind: 'unavailable' });
   });
 
-  it('never treats a collection as a playable track', () => {
-    // An album/playlist/artist is not a single item; playing "the first track"
-    // would need a round-trip the catalog does not make.
+  it('returns unavailable for collections instead of playing them as tracks', () => {
     for (const kind of ['artist', 'album', 'playlist'] as const) {
       const e = entity({
         kind,
         externalUrl: 'https://music.youtube.com/watch?v=should-not-play',
         previewUrl: 'https://audio.example.com/preview.m4a',
       });
-      expect(resolveMusicPlayback(e, 'youtube_music')).toEqual({
-        kind: 'external',
-        url: 'https://music.youtube.com/watch?v=should-not-play',
-      });
-      expect(resolveMusicPlayback(e, 'apple_music')).toEqual({
-        kind: 'external',
-        url: 'https://music.youtube.com/watch?v=should-not-play',
-      });
+      expect(resolveMusicPlayback(e, 'youtube_music')).toEqual({ kind: 'unavailable' });
+      expect(resolveMusicPlayback(e, 'apple_music')).toEqual({ kind: 'unavailable' });
     }
   });
+});
 
-  it('hands off a YouTube Music track with no usable id', () => {
-    const e = entity({ id: '', externalUrl: 'https://music.youtube.com/' });
-    expect(resolveMusicPlayback(e, 'youtube_music')).toEqual({
-      kind: 'external',
-      url: 'https://music.youtube.com/',
+describe('buildMusicSearchQuery', () => {
+  it('combines title and artist for tracks', () => {
+    expect(
+      buildMusicSearchQuery(
+        entity({ title: 'Shape of You', subtitle: 'Ed Sheeran' }),
+      ),
+    ).toBe('Shape of You Ed Sheeran');
+  });
+
+  it('drops descriptor subtitles such as listener counts', () => {
+    expect(
+      buildMusicSearchQuery(
+        entity({ title: 'Shape of You', subtitle: '3.5B plays' }),
+      ),
+    ).toBe('Shape of You');
+  });
+
+  it('searches collections by their name', () => {
+    expect(
+      buildMusicSearchQuery(
+        entity({ kind: 'album', title: 'Divide', subtitle: 'Ed Sheeran' }),
+      ),
+    ).toBe('Divide Ed Sheeran');
+    expect(
+      buildMusicSearchQuery(entity({ kind: 'artist', title: 'Ed Sheeran', subtitle: '1B plays' })),
+    ).toBe('Ed Sheeran');
+  });
+});
+
+describe('pickBestYouTubeMatch', () => {
+  const candidates = [
+    youtubeTrack('wrong', 'Shape of You (Cover)', 'Random Singer'),
+    youtubeTrack('right', 'Shape of You', 'Ed Sheeran'),
+    youtubeTrack('other', 'Perfect', 'Ed Sheeran'),
+  ];
+
+  it('picks the full song whose title and artist match', () => {
+    expect(
+      pickBestYouTubeMatch('Shape of You', 'Ed Sheeran', candidates)?.id,
+    ).toBe('right');
+  });
+
+  it('ignores collections and unrelated songs', () => {
+    const mixed = [
+      entity({ id: 'album', kind: 'album', title: 'Shape of You', subtitle: 'Ed Sheeran' }),
+      youtubeTrack('random', 'Despacito', 'Luis Fonsi'),
+    ];
+    expect(pickBestYouTubeMatch('Shape of You', 'Ed Sheeran', mixed)).toBeNull();
+  });
+
+  it('accepts a strong title match when the artist is an editorial descriptor', () => {
+    const list = [youtubeTrack('right', 'Kesariya', 'Arijit Singh')];
+    expect(pickBestYouTubeMatch('Kesariya', 'Apple Music', list)?.id).toBe('right');
+  });
+});
+
+describe('resolveMusicPlaybackForEntity', () => {
+  const searchCatalog = jest.fn(async () => ({
+    configured: true,
+    tracks: [
+      youtubeTrack('yt1', 'Shape of You', 'Ed Sheeran'),
+      youtubeTrack('yt2', 'Perfect', 'Ed Sheeran'),
+    ],
+  }));
+
+  beforeEach(() => {
+    searchCatalog.mockClear();
+  });
+
+  it('plays YouTube Music tracks directly without a lookup', async () => {
+    const e = youtubeTrack('vid123', 'Shape of You', 'Ed Sheeran');
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'youtube_music',
+      'IN',
+      searchCatalog,
+    );
+    expect(result.playback).toEqual({ kind: 'youtube', videoId: 'vid123' });
+    expect(searchCatalog).not.toHaveBeenCalled();
+  });
+
+  it('resolves an Apple Music track to its full YouTube song', async () => {
+    const e = entity({
+      title: 'Shape of You',
+      subtitle: 'Ed Sheeran',
+      externalUrl: 'https://music.apple.com/track/1',
+      previewUrl: 'https://audio.example.com/preview.m4a',
+    });
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'apple_music',
+      'IN',
+      searchCatalog,
+    );
+    expect(searchCatalog).toHaveBeenCalledWith('youtube_music', {
+      region: 'IN',
+      query: 'Shape of You Ed Sheeran',
+    });
+    expect(result.playback).toEqual({ kind: 'youtube', videoId: 'yt1' });
+    expect(result.searchFailed).toBe(false);
+  });
+
+  it('resolves a Spotify track with no preview to its full YouTube song', async () => {
+    const e = entity({
+      title: 'Perfect',
+      subtitle: 'Ed Sheeran',
+      externalUrl: 'https://open.spotify.com/track/1',
+      previewUrl: undefined,
+    });
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'spotify',
+      'IN',
+      searchCatalog,
+    );
+    expect(result.playback).toEqual({ kind: 'youtube', videoId: 'yt2' });
+  });
+
+  it('falls back to the preview when no full-song match is found', async () => {
+    const e = entity({
+      title: 'Unknown Song',
+      subtitle: 'Unknown Artist',
+      externalUrl: 'https://open.spotify.com/track/1',
+      previewUrl: 'https://audio.example.com/preview.m4a',
+    });
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'spotify',
+      'IN',
+      searchCatalog,
+    );
+    expect(result.playback).toEqual({
+      kind: 'preview',
+      url: 'https://audio.example.com/preview.m4a',
     });
   });
 
-  it('prefers the in-app option only when the catalog actually offers it', () => {
-    // A YouTube Music track that somehow also carries a preview still plays as
-    // a full track, because that is the better experience the catalog allows.
+  it('reports the failed lookup and falls back to preview on network errors', async () => {
+    const failing = jest.fn(async () => {
+      throw new Error('offline');
+    });
     const e = entity({
-      id: 'vid789',
-      externalUrl: 'https://music.youtube.com/watch?v=vid789',
+      title: 'Shape of You',
+      subtitle: 'Ed Sheeran',
+      externalUrl: 'https://music.apple.com/track/1',
       previewUrl: 'https://audio.example.com/preview.m4a',
     });
-    expect(resolveMusicPlayback(e, 'youtube_music')).toEqual({
-      kind: 'youtube',
-      videoId: 'vid789',
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'apple_music',
+      'IN',
+      failing,
+    );
+    expect(result.searchFailed).toBe(true);
+    expect(result.playback).toEqual({
+      kind: 'preview',
+      url: 'https://audio.example.com/preview.m4a',
     });
+  });
+
+  it('expands an album into a list of full songs', async () => {
+    const e = entity({
+      kind: 'album',
+      id: 'album1',
+      title: 'Divide',
+      subtitle: 'Ed Sheeran',
+      externalUrl: 'https://open.spotify.com/album/1',
+    });
+    const result = await resolveMusicPlaybackForEntity(
+      e,
+      'spotify',
+      'IN',
+      searchCatalog,
+    );
+    expect(result.playback).toEqual({ kind: 'unavailable' });
+    expect(result.tracks.map((t) => t.id)).toEqual(['yt1', 'yt2']);
   });
 });

@@ -8,6 +8,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   AlertTriangle,
   Check,
@@ -57,6 +58,7 @@ export const DeleteAccountModal = ({
   email,
   onClose,
 }: DeleteAccountModalProps) => {
+  const insets = useSafeAreaInsets();
   const [step, setStep] = useState<'confirm' | 'sent'>('confirm');
   const [acknowledged, setAcknowledged] = useState(false);
   const [deleteDownloads, setDeleteDownloads] = useState(true);
@@ -177,14 +179,111 @@ export const DeleteAccountModal = ({
     }
   };
 
+  const actions =
+    step === 'confirm' ? (
+      <View style={styles.actions}>
+        <Focusable
+          disabled={!acknowledged || busy}
+          onPress={() => void handleSendEmail()}
+          className="rounded-xl"
+          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+        >
+          <View
+            style={[
+              styles.dangerBtn,
+              (!acknowledged || busy) && styles.btnDisabled,
+            ]}
+          >
+            {busy ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Trash2 size={17} color="#FFFFFF" />
+            )}
+            <Text style={styles.dangerBtnText}>
+              {busy ? 'Sending confirmation email…' : 'Send Confirmation Email'}
+            </Text>
+          </View>
+        </Focusable>
+
+        <Focusable
+          onPress={handleClose}
+          className="rounded-xl"
+          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+        >
+          <View style={styles.secondaryBtn}>
+            <Text style={styles.secondaryBtnText}>Keep My Account</Text>
+          </View>
+        </Focusable>
+      </View>
+    ) : (
+      <View style={styles.actions}>
+        <Focusable
+          disabled={checking}
+          onPress={() => void handleCheckConfirmed()}
+          className="rounded-xl"
+          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+        >
+          <View style={[styles.dangerBtn, checking && styles.btnDisabled]}>
+            {checking ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <CheckCircle2 size={17} color="#FFFFFF" />
+            )}
+            <Text style={styles.dangerBtnText}>
+              {checking ? 'Checking status…' : 'I Confirmed via Email — Finish'}
+            </Text>
+          </View>
+        </Focusable>
+
+        <Focusable
+          disabled={busy || resendCooldown > 0}
+          onPress={() => void handleSendEmail()}
+          className="rounded-xl"
+        >
+          <View
+            style={[
+              styles.secondaryBtn,
+              (busy || resendCooldown > 0) && styles.btnDisabled,
+            ]}
+          >
+            <RefreshCw size={15} color={TEXT_COLOR.primary} />
+            <Text style={styles.secondaryBtnText}>
+              {resendCooldown > 0
+                ? `Resend email in ${resendCooldown}s`
+                : 'Resend Confirmation Email'}
+            </Text>
+          </View>
+        </Focusable>
+
+        <Focusable
+          disabled={busy || checking}
+          onPress={() => void handleCancelRequest()}
+          className="rounded-xl"
+        >
+          <View style={styles.ghostBtn}>
+            <Text style={styles.ghostBtnText}>Cancel Deletion Request</Text>
+          </View>
+        </Focusable>
+      </View>
+    );
+
   return (
     <Modal
       visible={visible}
       transparent
       animationType="fade"
+      statusBarTranslucent
       onRequestClose={handleClose}
     >
-      <View style={styles.backdrop}>
+      <View
+        style={[
+          styles.backdrop,
+          {
+            paddingTop: Math.max(24, insets.top + 12),
+            paddingBottom: Math.max(24, insets.bottom + 12),
+          },
+        ]}
+      >
         <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
         <View style={styles.card}>
           <View style={styles.header}>
@@ -220,6 +319,7 @@ export const DeleteAccountModal = ({
 
           <ScrollView
             style={styles.bodyScroll}
+            contentContainerStyle={styles.bodyContent}
             showsVerticalScrollIndicator={false}
           >
             {step === 'confirm' ? (
@@ -318,43 +418,6 @@ export const DeleteAccountModal = ({
                     <Text style={styles.errorText}>{error}</Text>
                   </View>
                 ) : null}
-
-                <View style={styles.actions}>
-                  <Focusable
-                    disabled={!acknowledged || busy}
-                    onPress={() => void handleSendEmail()}
-                    className="rounded-xl"
-                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-                  >
-                    <View
-                      style={[
-                        styles.dangerBtn,
-                        (!acknowledged || busy) && styles.btnDisabled,
-                      ]}
-                    >
-                      {busy ? (
-                        <ActivityIndicator size="small" color="#FFFFFF" />
-                      ) : (
-                        <Trash2 size={17} color="#FFFFFF" />
-                      )}
-                      <Text style={styles.dangerBtnText}>
-                        {busy
-                          ? 'Sending confirmation email…'
-                          : 'Send Confirmation Email'}
-                      </Text>
-                    </View>
-                  </Focusable>
-
-                  <Focusable
-                    onPress={handleClose}
-                    className="rounded-xl"
-                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-                  >
-                    <View style={styles.secondaryBtn}>
-                      <Text style={styles.secondaryBtnText}>Keep My Account</Text>
-                    </View>
-                  </Focusable>
-                </View>
               </View>
             ) : (
               <View style={styles.stack}>
@@ -396,63 +459,10 @@ export const DeleteAccountModal = ({
                     <Text style={styles.errorText}>{error}</Text>
                   </View>
                 ) : null}
-
-                <View style={styles.actions}>
-                  <Focusable
-                    disabled={checking}
-                    onPress={() => void handleCheckConfirmed()}
-                    className="rounded-xl"
-                    focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-                  >
-                    <View style={[styles.dangerBtn, checking && styles.btnDisabled]}>
-                      {checking ? (
-                        <ActivityIndicator size="small" color="#FFFFFF" />
-                      ) : (
-                        <CheckCircle2 size={17} color="#FFFFFF" />
-                      )}
-                      <Text style={styles.dangerBtnText}>
-                        {checking
-                          ? 'Checking status…'
-                          : 'I Confirmed via Email — Finish'}
-                      </Text>
-                    </View>
-                  </Focusable>
-
-                  <Focusable
-                    disabled={busy || resendCooldown > 0}
-                    onPress={() => void handleSendEmail()}
-                    className="rounded-xl"
-                  >
-                    <View
-                      style={[
-                        styles.secondaryBtn,
-                        (busy || resendCooldown > 0) && styles.btnDisabled,
-                      ]}
-                    >
-                      <RefreshCw size={15} color={TEXT_COLOR.primary} />
-                      <Text style={styles.secondaryBtnText}>
-                        {resendCooldown > 0
-                          ? `Resend email in ${resendCooldown}s`
-                          : 'Resend Confirmation Email'}
-                      </Text>
-                    </View>
-                  </Focusable>
-
-                  <Focusable
-                    disabled={busy || checking}
-                    onPress={() => void handleCancelRequest()}
-                    className="rounded-xl"
-                  >
-                    <View style={styles.ghostBtn}>
-                      <Text style={styles.ghostBtnText}>
-                        Cancel Deletion Request
-                      </Text>
-                    </View>
-                  </Focusable>
-                </View>
               </View>
             )}
           </ScrollView>
+          <View style={styles.footer}>{actions}</View>
         </View>
       </View>
     </Modal>
@@ -471,7 +481,8 @@ const styles = StyleSheet.create({
   card: {
     width: '100%',
     maxWidth: 420,
-    maxHeight: '88%',
+    maxHeight: '100%',
+    flexShrink: 1,
     backgroundColor: SURFACE.low,
     borderRadius: 22,
     borderWidth: 1,
@@ -482,6 +493,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexShrink: 0,
     paddingHorizontal: SPACE.lg,
     paddingVertical: SPACE.md,
     borderBottomWidth: 1,
@@ -513,7 +525,19 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   bodyScroll: {
+    flexShrink: 1,
+  },
+  bodyContent: {
     padding: SPACE.lg,
+  },
+  footer: {
+    flexShrink: 0,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.sm,
+    paddingBottom: SPACE.lg,
+    borderTopWidth: 1,
+    borderTopColor: BORDER_COLOR.subtle,
+    backgroundColor: SURFACE.low,
   },
   stack: {
     gap: 14,
@@ -672,8 +696,6 @@ const styles = StyleSheet.create({
   },
   actions: {
     gap: 10,
-    marginTop: 4,
-    paddingBottom: 6,
   },
   dangerBtn: {
     flexDirection: 'row',
