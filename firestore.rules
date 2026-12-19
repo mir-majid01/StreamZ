@@ -87,6 +87,8 @@ rules_version = '2';
 //     - enabled: bool (required)
 //     - playlistUrl: string | null (optional, '' or https://..., <= 2048 chars)
 //     - title: string | null (optional, <= 200 chars)
+//     - telegramChannels: list<string> | null (optional, <= 20 public channel usernames)
+//     - teraboxLinks: list<string> | null (optional, <= 20 https share links <= 500 chars)
 //     - updatedAt: int | timestamp | null (optional)
 //     - updatedBy: string | null (optional, <= 254 chars)
 //   devices/{deviceId}:
@@ -524,9 +526,72 @@ service cloud.firestore {
         && (!('lastValidatedAt' in data) || data.lastValidatedAt == null || data.lastValidatedAt is int);
     }
 
+    function isValidVipTelegramChannel(value) {
+      return value is string && value.size() >= 4 && value.size() <= 33;
+    }
+
+    function isValidVipTelegramChannelList(list) {
+      return list is list
+        && list.size() <= 20
+        && (list.size() < 1 || isValidVipTelegramChannel(list[0]))
+        && (list.size() < 2 || isValidVipTelegramChannel(list[1]))
+        && (list.size() < 3 || isValidVipTelegramChannel(list[2]))
+        && (list.size() < 4 || isValidVipTelegramChannel(list[3]))
+        && (list.size() < 5 || isValidVipTelegramChannel(list[4]))
+        && (list.size() < 6 || isValidVipTelegramChannel(list[5]))
+        && (list.size() < 7 || isValidVipTelegramChannel(list[6]))
+        && (list.size() < 8 || isValidVipTelegramChannel(list[7]))
+        && (list.size() < 9 || isValidVipTelegramChannel(list[8]))
+        && (list.size() < 10 || isValidVipTelegramChannel(list[9]))
+        && (list.size() < 11 || isValidVipTelegramChannel(list[10]))
+        && (list.size() < 12 || isValidVipTelegramChannel(list[11]))
+        && (list.size() < 13 || isValidVipTelegramChannel(list[12]))
+        && (list.size() < 14 || isValidVipTelegramChannel(list[13]))
+        && (list.size() < 15 || isValidVipTelegramChannel(list[14]))
+        && (list.size() < 16 || isValidVipTelegramChannel(list[15]))
+        && (list.size() < 17 || isValidVipTelegramChannel(list[16]))
+        && (list.size() < 18 || isValidVipTelegramChannel(list[17]))
+        && (list.size() < 19 || isValidVipTelegramChannel(list[18]))
+        && (list.size() < 20 || isValidVipTelegramChannel(list[19]));
+    }
+
+    function isValidVipTeraboxLink(value) {
+      return value is string
+        && value.size() <= 500
+        && value.matches('^[Hh][Tt][Tt][Pp][Ss]://[^ ]+$');
+    }
+
+    function isValidVipTeraboxLinkList(list) {
+      return list is list
+        && list.size() <= 20
+        && (list.size() < 1 || isValidVipTeraboxLink(list[0]))
+        && (list.size() < 2 || isValidVipTeraboxLink(list[1]))
+        && (list.size() < 3 || isValidVipTeraboxLink(list[2]))
+        && (list.size() < 4 || isValidVipTeraboxLink(list[3]))
+        && (list.size() < 5 || isValidVipTeraboxLink(list[4]))
+        && (list.size() < 6 || isValidVipTeraboxLink(list[5]))
+        && (list.size() < 7 || isValidVipTeraboxLink(list[6]))
+        && (list.size() < 8 || isValidVipTeraboxLink(list[7]))
+        && (list.size() < 9 || isValidVipTeraboxLink(list[8]))
+        && (list.size() < 10 || isValidVipTeraboxLink(list[9]))
+        && (list.size() < 11 || isValidVipTeraboxLink(list[10]))
+        && (list.size() < 12 || isValidVipTeraboxLink(list[11]))
+        && (list.size() < 13 || isValidVipTeraboxLink(list[12]))
+        && (list.size() < 14 || isValidVipTeraboxLink(list[13]))
+        && (list.size() < 15 || isValidVipTeraboxLink(list[14]))
+        && (list.size() < 16 || isValidVipTeraboxLink(list[15]))
+        && (list.size() < 17 || isValidVipTeraboxLink(list[16]))
+        && (list.size() < 18 || isValidVipTeraboxLink(list[17]))
+        && (list.size() < 19 || isValidVipTeraboxLink(list[18]))
+        && (list.size() < 20 || isValidVipTeraboxLink(list[19]));
+    }
+
     // Domain validator for vipConfig/{docId} (applied on both create and update).
     function isValidVipConfig(data) {
-      return data.keys().hasOnly(['enabled', 'playlistUrl', 'title', 'updatedAt', 'updatedBy'])
+      return data.keys().hasOnly([
+          'enabled', 'playlistUrl', 'title', 'telegramChannels', 'teraboxLinks',
+          'updatedAt', 'updatedBy'
+        ])
         && 'enabled' in data
         && data.enabled is bool
         && (!('playlistUrl' in data) || data.playlistUrl == null || (
@@ -536,6 +601,12 @@ service cloud.firestore {
         ))
         && (!('title' in data) || data.title == null || (
           data.title is string && data.title.size() <= 200
+        ))
+        && (!('telegramChannels' in data) || data.telegramChannels == null || (
+          isValidVipTelegramChannelList(data.telegramChannels)
+        ))
+        && (!('teraboxLinks' in data) || data.teraboxLinks == null || (
+          isValidVipTeraboxLinkList(data.teraboxLinks)
         ))
         && (!('updatedAt' in data) || data.updatedAt == null || (
           data.updatedAt is int || data.updatedAt is timestamp

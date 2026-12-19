@@ -20,11 +20,16 @@ import {
   ArrowLeft,
   Check,
   Download,
+  Cloud,
   Grid,
+  Link2,
   Lock,
   Play,
+  Plus,
   Radio,
+  RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   Star,
   Trash2,
@@ -53,23 +58,59 @@ import {
 import {
   deleteVipDownload,
   downloadVipVideo,
+  listVipDownloads,
   subscribeVipDownloads,
   type VipDownloadEntry,
 } from '@/src/services/VipDownloadService';
 import {
+  listVipFavorites,
   subscribeVipFavorites,
   toggleVipFavorite,
   type VipFavoriteEntry,
 } from '@/src/services/VipFavoritesService';
+import {
+  addStoredTelegramChannel,
+  addStoredTeraboxLink,
+  loadTelegramFeed,
+  loadTeraboxFeed,
+  loadVipExtraSources,
+  removeStoredTelegramChannel,
+  removeStoredTeraboxLink,
+  type VipExtraItem,
+} from '@/src/services/VipExtraSourcesService';
 import type { RootStackScreenProps } from '@/src/navigation/types';
-import type { MediaItem } from '@/src/types';
 
-type VaultTab = 'videos' | 'favorites' | 'streams' | 'downloads';
+type VaultTab =
+  | 'videos'
+  | 'favorites'
+  | 'streams'
+  | 'telegram'
+  | 'terabox'
+  | 'downloads';
 
 const formatBytes = (bytes: number): string => {
   if (bytes <= 0) return '0 MB';
   const mb = bytes / (1024 * 1024);
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+};
+
+const formatViews = (views: number): string => {
+  if (!Number.isFinite(views) || views <= 0) return '0';
+  if (views >= 1_000_000_000) return `${(views / 1_000_000_000).toFixed(1)}B`;
+  if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1)}M`;
+  if (views >= 1_000) return `${(views / 1_000).toFixed(1)}K`;
+  return String(Math.round(views));
+};
+
+const shortTeraboxLink = (link: string): string => {
+  try {
+    const parsed = new URL(link);
+    const code = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+    const host = parsed.hostname.replace(/^www\./, '');
+    return code ? `${host}/s/${code.slice(0, 9)}${code.length > 9 ? '…' : ''}` : host;
+  } catch {
+    return link.slice(0, 32);
+  }
 };
 
 const isRequestCanceledError = (err: unknown): boolean => {
@@ -82,15 +123,6 @@ const isRequestCanceledError = (err: unknown): boolean => {
     e.message ?? '',
   );
 };
-
-const syntheticMediaItem = (id: string, title: string, overview: string): MediaItem => ({
-  id: Math.abs(id.split('').reduce((acc, c) => (acc * 31 + c.charCodeAt(0)) | 0, 991)),
-  title,
-  overview,
-  poster_path: null,
-  backdrop_path: null,
-  media_type: 'movie',
-});
 
 export const AdultVaultScreen = ({
   navigation,
@@ -128,6 +160,26 @@ export const AdultVaultScreen = ({
   const [streams, setStreams] = useState<VipStreamEntry[]>([]);
   const [streamsTitle, setStreamsTitle] = useState('VIP Streams');
   const [streamsConfigured, setStreamsConfigured] = useState(false);
+  const [streamsRefreshing, setStreamsRefreshing] = useState(false);
+
+  const [telegramChannels, setTelegramChannels] = useState<string[]>([]);
+  const [telegramStored, setTelegramStored] = useState<string[]>([]);
+  const [telegramItems, setTelegramItems] = useState<VipExtraItem[]>([]);
+  const [telegramErrors, setTelegramErrors] = useState<string[]>([]);
+  const [telegramInput, setTelegramInput] = useState('');
+  const [telegramLoading, setTelegramLoading] = useState(false);
+  const [telegramAdding, setTelegramAdding] = useState(false);
+
+  const [teraboxLinks, setTeraboxLinks] = useState<string[]>([]);
+  const [teraboxStored, setTeraboxStored] = useState<string[]>([]);
+  const [teraboxItems, setTeraboxItems] = useState<VipExtraItem[]>([]);
+  const [teraboxErrors, setTeraboxErrors] = useState<string[]>([]);
+  const [teraboxInput, setTeraboxInput] = useState('');
+  const [teraboxLoading, setTeraboxLoading] = useState(false);
+  const [teraboxAdding, setTeraboxAdding] = useState(false);
+
+  const [refreshingLocalTab, setRefreshingLocalTab] = useState<VaultTab | null>(null);
+  const [refreshCycle, setRefreshCycle] = useState(0);
 
   const [downloads, setDownloads] = useState<VipDownloadEntry[]>([]);
   const [favorites, setFavorites] = useState<VipFavoriteEntry[]>([]);
@@ -144,6 +196,8 @@ export const AdultVaultScreen = ({
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const telegramLoadedRef = useRef(false);
+  const teraboxLoadedRef = useRef(false);
 
   useEffect(() => {
     isFocusedRef.current = isFocused;
@@ -224,6 +278,75 @@ export const AdultVaultScreen = ({
     [],
   );
 
+  const loadCustomStreams = useCallback(async (withSpinner = false) => {
+    if (withSpinner) setStreamsRefreshing(true);
+    try {
+      const feed = await loadVipCustomFeed();
+      if (!mountedRef.current) return;
+      setStreams(feed.items);
+      setStreamsTitle(feed.title);
+      setStreamsConfigured(feed.configured);
+    } catch {
+      if (!mountedRef.current) return;
+      setStreams([]);
+      setStreamsConfigured(false);
+    } finally {
+      if (mountedRef.current && withSpinner) setStreamsRefreshing(false);
+    }
+  }, []);
+
+  const loadTelegramSection = useCallback(async () => {
+    setTelegramLoading(true);
+    try {
+      const sources = await loadVipExtraSources();
+      if (!mountedRef.current) return;
+      setTelegramChannels(sources.telegramChannels);
+      setTelegramStored(sources.telegramStored);
+      if (sources.telegramChannels.length === 0) {
+        setTelegramItems([]);
+        setTelegramErrors([]);
+        return;
+      }
+      const feed = await loadTelegramFeed(sources.telegramChannels);
+      if (!mountedRef.current) return;
+      setTelegramItems(feed.items);
+      setTelegramErrors(feed.errors);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setTelegramItems([]);
+      setTelegramErrors([
+        e instanceof Error ? e.message : 'Unable to load Telegram channels.',
+      ]);
+    } finally {
+      if (mountedRef.current) setTelegramLoading(false);
+    }
+  }, []);
+
+  const loadTeraboxSection = useCallback(async () => {
+    setTeraboxLoading(true);
+    try {
+      const sources = await loadVipExtraSources();
+      if (!mountedRef.current) return;
+      setTeraboxLinks(sources.teraboxLinks);
+      setTeraboxStored(sources.teraboxStored);
+      if (sources.teraboxLinks.length === 0) {
+        setTeraboxItems([]);
+        setTeraboxErrors([]);
+        return;
+      }
+      const feed = await loadTeraboxFeed(sources.teraboxLinks);
+      if (!mountedRef.current) return;
+      setTeraboxItems(feed.items);
+      setTeraboxErrors(feed.errors);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setTeraboxItems([]);
+      setTeraboxErrors([e instanceof Error ? e.message : 'Unable to load Terabox links.']);
+    } finally {
+      if (mountedRef.current) setTeraboxLoading(false);
+    }
+  }, []);
+
   const verifyAndInit = useCallback(async () => {
     setVerifying(true);
     setError(null);
@@ -253,19 +376,8 @@ export const AdultVaultScreen = ({
       }
     }
 
-    void loadVipCustomFeed()
-      .then((feed) => {
-        if (!mountedRef.current) return;
-        setStreams(feed.items);
-        setStreamsTitle(feed.title);
-        setStreamsConfigured(feed.configured);
-      })
-      .catch(() => {
-        if (!mountedRef.current) return;
-        setStreams([]);
-        setStreamsConfigured(false);
-      });
-  }, [navigation]);
+    void loadCustomStreams();
+  }, [navigation, loadCustomStreams]);
 
   useEffect(() => {
     void verifyAndInit();
@@ -288,38 +400,192 @@ export const AdultVaultScreen = ({
     return () => clearTimeout(timer);
   }, [verifying, tab, query, selectedCategory, sortOrder, loadVideosPage]);
 
+  useEffect(() => {
+    if (verifying || tab !== 'telegram' || telegramLoadedRef.current) return;
+    telegramLoadedRef.current = true;
+    void loadTelegramSection();
+  }, [verifying, tab, loadTelegramSection]);
+
+  useEffect(() => {
+    if (verifying || tab !== 'terabox' || teraboxLoadedRef.current) return;
+    teraboxLoadedRef.current = true;
+    void loadTeraboxSection();
+  }, [verifying, tab, loadTeraboxSection]);
+
   const handleToggleRequireKey = async (next: boolean) => {
     setRequireKeyState(next);
     await setVipRequireKeyEachTime(next);
   };
 
-  const handlePlayVideo = async (video: AdultVideoItem) => {
-    if (resolvingId) return;
-    setActionNotice(null);
-    setResolvingId(video.id);
-    try {
-      const resolved = await resolveAdultVideoStreams(video.id);
-      if (!mountedRef.current || !isFocusedRef.current || appStateRef.current !== 'active') {
-        return;
-      }
-      navigation.navigate('Player', {
-        item: syntheticMediaItem(video.id, video.title, video.tags.join(' · ')),
-        title: video.title,
-        videoUrl: resolved.bestPlaybackUrl,
-        customHeaders: resolved.headers,
-        directPlayback: true,
-        privateVault: true,
+  // Every VIP item opens its portrait detail screen before playback. Playback is
+  // only started from that screen so the user always gets metadata, description,
+  // download options and related actions first.
+  const openVideoDetail = useCallback(
+    (video: AdultVideoItem) => {
+      setActionNotice(null);
+      navigation.navigate('VipDetail', { source: 'catalog', video });
+    },
+    [navigation],
+  );
+
+  const openStreamDetail = useCallback(
+    (entry: VipStreamEntry) => {
+      setActionNotice(null);
+      navigation.navigate('VipDetail', {
+        source: 'stream',
+        stream: entry,
+        sectionTitle: streamsTitle,
       });
-    } catch (e) {
-      if (isRequestCanceledError(e)) return;
-      const msg = e instanceof Error ? e.message.replace(/^fetch failed:\s*/i, '') : 'Unable to load stream.';
-      showInlineNotice(`Playback unavailable: ${msg}`);
-    } finally {
-      if (mountedRef.current) {
-        setResolvingId(null);
-      }
+    },
+    [navigation, streamsTitle],
+  );
+
+  const openDownloadDetail = useCallback(
+    (entry: VipDownloadEntry) => {
+      setActionNotice(null);
+      navigation.navigate('VipDetail', { source: 'download', download: entry });
+    },
+    [navigation],
+  );
+
+  const openExtraDetail = useCallback(
+    (item: VipExtraItem) => {
+      setActionNotice(null);
+      navigation.navigate('VipDetail', { source: 'extra', item });
+    },
+    [navigation],
+  );
+
+  const handleRefreshActiveSection = useCallback(async () => {
+    if (tab === 'videos') {
+      if (refreshing || loadingVideos) return;
+      const maxFreshPage = Math.min(Math.max(1, totalPages), 5);
+      const nextPage = maxFreshPage > 1 ? (refreshCycle % maxFreshPage) + 1 : 1;
+      setRefreshCycle((count) => count + 1);
+      await loadVideosPage(nextPage, false, query, selectedCategory.query, sortOrder, true);
+      if (nextPage !== 1) showInlineNotice(`Showing fresh picks from page ${nextPage}.`);
+      return;
     }
-  };
+    if (tab === 'streams') {
+      if (streamsRefreshing) return;
+      await loadCustomStreams(true);
+      showInlineNotice('VIP streams refreshed.');
+      return;
+    }
+    if (tab === 'telegram') {
+      if (telegramLoading) return;
+      await loadTelegramSection();
+      showInlineNotice('Telegram channels refreshed.');
+      return;
+    }
+    if (tab === 'terabox') {
+      if (teraboxLoading) return;
+      await loadTeraboxSection();
+      showInlineNotice('Terabox links refreshed.');
+      return;
+    }
+    if (refreshingLocalTab) return;
+    setRefreshingLocalTab(tab);
+    try {
+      if (tab === 'favorites') setFavorites(await listVipFavorites());
+      else if (tab === 'downloads') setDownloads(await listVipDownloads());
+      showInlineNotice(tab === 'favorites' ? 'Favorites refreshed.' : 'Downloads refreshed.');
+    } catch {
+      showInlineNotice('Refresh failed.');
+    } finally {
+      if (mountedRef.current) setRefreshingLocalTab(null);
+    }
+  }, [
+    tab,
+    refreshing,
+    loadingVideos,
+    totalPages,
+    refreshCycle,
+    query,
+    selectedCategory,
+    sortOrder,
+    loadVideosPage,
+    streamsRefreshing,
+    loadCustomStreams,
+    telegramLoading,
+    loadTelegramSection,
+    teraboxLoading,
+    loadTeraboxSection,
+    refreshingLocalTab,
+    showInlineNotice,
+  ]);
+
+  const handleAddTelegramChannel = useCallback(async () => {
+    const raw = telegramInput.trim();
+    if (!raw || telegramAdding || telegramLoading) return;
+    setTelegramAdding(true);
+    try {
+      const nextStored = await addStoredTelegramChannel(raw);
+      if (!mountedRef.current) return;
+      setTelegramStored(nextStored);
+      setTelegramInput('');
+      await loadTelegramSection();
+      showInlineNotice('Telegram channel added.');
+    } catch (e) {
+      showInlineNotice(e instanceof Error ? e.message : 'Could not add channel.');
+    } finally {
+      if (mountedRef.current) setTelegramAdding(false);
+    }
+  }, [telegramInput, telegramAdding, telegramLoading, loadTelegramSection, showInlineNotice]);
+
+  const handleRemoveTelegramChannel = useCallback(
+    async (channel: string) => {
+      if (telegramAdding || telegramLoading) return;
+      setTelegramAdding(true);
+      try {
+        await removeStoredTelegramChannel(channel);
+        if (!mountedRef.current) return;
+        await loadTelegramSection();
+        showInlineNotice(`Removed @${channel}.`);
+      } catch {
+        showInlineNotice('Could not remove channel.');
+      } finally {
+        if (mountedRef.current) setTelegramAdding(false);
+      }
+    },
+    [telegramAdding, telegramLoading, loadTelegramSection, showInlineNotice],
+  );
+
+  const handleAddTeraboxLink = useCallback(async () => {
+    const raw = teraboxInput.trim();
+    if (!raw || teraboxAdding || teraboxLoading) return;
+    setTeraboxAdding(true);
+    try {
+      const nextStored = await addStoredTeraboxLink(raw);
+      if (!mountedRef.current) return;
+      setTeraboxStored(nextStored);
+      setTeraboxInput('');
+      await loadTeraboxSection();
+      showInlineNotice('Terabox link added.');
+    } catch (e) {
+      showInlineNotice(e instanceof Error ? e.message : 'Could not add Terabox link.');
+    } finally {
+      if (mountedRef.current) setTeraboxAdding(false);
+    }
+  }, [teraboxInput, teraboxAdding, teraboxLoading, loadTeraboxSection, showInlineNotice]);
+
+  const handleRemoveTeraboxLink = useCallback(
+    async (url: string) => {
+      if (teraboxAdding || teraboxLoading) return;
+      setTeraboxAdding(true);
+      try {
+        await removeStoredTeraboxLink(url);
+        if (!mountedRef.current) return;
+        await loadTeraboxSection();
+        showInlineNotice('Terabox link removed.');
+      } catch {
+        showInlineNotice('Could not remove Terabox link.');
+      } finally {
+        if (mountedRef.current) setTeraboxAdding(false);
+      }
+    },
+    [teraboxAdding, teraboxLoading, loadTeraboxSection, showInlineNotice],
+  );
 
   const handleRequestDownload = async (video: AdultVideoItem) => {
     if (resolvingId) return;
@@ -379,49 +645,6 @@ export const AdultVaultScreen = ({
     }
   };
 
-  const openOfflineDownload = (entry: VipDownloadEntry) => {
-    if (entry.status !== 'completed') return;
-    navigation.navigate('Player', {
-      item: syntheticMediaItem(entry.id, entry.title, `Offline ${entry.qualityLabel}`),
-      title: entry.title,
-      videoUrl: entry.localUri,
-      directPlayback: true,
-      privateVault: true,
-    });
-  };
-
-  const openCustomStream = (entry: VipStreamEntry) => {
-    if (entry.isLive) {
-      navigation.navigate('LivePlayer', {
-        channel: {
-          id: entry.id,
-          name: entry.title,
-          streamUrl: entry.streamUrl,
-          logoUrl: entry.posterUrl,
-          categories: entry.category ? [entry.category] : [streamsTitle],
-          eventTitles: [],
-          headers: entry.headers,
-        },
-        stream: {
-          url: entry.streamUrl,
-          headers: entry.headers ?? {},
-          embedUrl: entry.streamUrl,
-        },
-        privateVault: true,
-      });
-      return;
-    }
-
-    navigation.navigate('Player', {
-      item: syntheticMediaItem(entry.id, entry.title, entry.category ?? streamsTitle),
-      title: entry.title,
-      videoUrl: entry.streamUrl,
-      customHeaders: entry.headers,
-      directPlayback: true,
-      privateVault: true,
-    });
-  };
-
   const displayedStreams = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return streams;
@@ -448,6 +671,28 @@ export const AdultVaultScreen = ({
     return favorites.filter((f) => f.title.toLowerCase().includes(q));
   }, [favorites, query]);
 
+  const displayedTelegram = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return telegramItems;
+    return telegramItems.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        (item.description?.toLowerCase().includes(q) ?? false) ||
+        (item.channel?.toLowerCase().includes(q) ?? false),
+    );
+  }, [telegramItems, query]);
+
+  const displayedTerabox = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return teraboxItems;
+    return teraboxItems.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        (item.description?.toLowerCase().includes(q) ?? false) ||
+        (item.surl?.toLowerCase().includes(q) ?? false),
+    );
+  }, [teraboxItems, query]);
+
   const renderVideoCard = useCallback(
     ({ item }: { item: AdultVideoItem }) => {
       const isBusy = resolvingId === item.id;
@@ -455,7 +700,7 @@ export const AdultVaultScreen = ({
       const isFav = favoriteIds.has(item.id);
       return (
         <View style={[styles.videoCard, { width: cardWidth }]}>
-          <Pressable onPress={() => void handlePlayVideo(item)}>
+          <Pressable onPress={() => openVideoDetail(item)}>
             <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
               <Image
                 source={{ uri: item.thumbUrl }}
@@ -491,7 +736,7 @@ export const AdultVaultScreen = ({
           </Pressable>
 
           <View style={styles.cardBody}>
-            <Pressable onPress={() => void handlePlayVideo(item)}>
+            <Pressable onPress={() => openVideoDetail(item)}>
               <Text size="xs" bold numberOfLines={2} className="text-white">
                 {item.title}
               </Text>
@@ -539,7 +784,7 @@ export const AdultVaultScreen = ({
         </View>
       );
     },
-    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight],
+    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight, openVideoDetail],
   );
 
   const feedHeader = useMemo(
@@ -616,6 +861,32 @@ export const AdultVaultScreen = ({
     ),
     [sortOrder, selectedCategory, query],
   );
+
+  const sectionTitle =
+    tab === 'videos'
+      ? query.trim()
+        ? `Results for “${query.trim()}”`
+        : selectedCategory.label
+      : tab === 'favorites'
+        ? 'VIP Favorites'
+        : tab === 'streams'
+          ? streamsTitle
+          : tab === 'telegram'
+            ? 'Telegram Channels'
+            : tab === 'terabox'
+              ? 'Terabox Shares'
+              : 'VIP Downloads';
+
+  const activeRefreshing =
+    tab === 'videos'
+      ? refreshing
+      : tab === 'streams'
+        ? streamsRefreshing
+        : tab === 'telegram'
+          ? telegramLoading
+          : tab === 'terabox'
+            ? teraboxLoading
+            : refreshingLocalTab === tab;
 
   if (verifying) {
     return (
@@ -721,6 +992,8 @@ export const AdultVaultScreen = ({
             ['videos', 'Explore'],
             ['favorites', `Favorites (${favorites.length})`],
             ['streams', streamsTitle],
+            ['telegram', `Telegram (${telegramItems.length})`],
+            ['terabox', `Terabox (${teraboxItems.length})`],
             ['downloads', `Downloads (${downloads.length})`],
           ] as [VaultTab, string][]
         ).map(([key, label]) => {
@@ -738,6 +1011,24 @@ export const AdultVaultScreen = ({
           );
         })}
       </ScrollView>
+
+      <View style={styles.sectionBar}>
+        <Text size="xs" bold numberOfLines={1} className="text-white" style={{ flex: 1 }}>
+          {sectionTitle}
+        </Text>
+        <Pressable
+          onPress={() => void handleRefreshActiveSection()}
+          disabled={activeRefreshing}
+          style={[styles.refreshBtn, activeRefreshing && { opacity: 0.7 }]}
+          accessibilityRole="button"
+          accessibilityLabel={`Refresh ${sectionTitle}`}
+        >
+          <RefreshCw size={13} color="#FFFFFF" />
+          <Text size="2xs" bold className="text-white">
+            {activeRefreshing ? 'Refreshing…' : 'Refresh'}
+          </Text>
+        </Pressable>
+      </View>
 
       {actionNotice ? (
         <View style={styles.noticeBanner}>
@@ -866,7 +1157,7 @@ export const AdultVaultScreen = ({
             </View>
           }
           renderItem={({ item }) => (
-            <Pressable onPress={() => openCustomStream(item)} style={styles.streamRow}>
+            <Pressable onPress={() => openStreamDetail(item)} style={styles.streamRow}>
               {item.posterUrl ? (
                 <Image source={{ uri: item.posterUrl }} style={styles.streamThumb} />
               ) : (
@@ -880,6 +1171,270 @@ export const AdultVaultScreen = ({
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF' }}>
                   {item.category ?? (item.isLive ? 'Live Stream' : 'VIP Video')}
+                </Text>
+              </VStack>
+              <Play size={18} color="#E50914" />
+            </Pressable>
+          )}
+        />
+      ) : tab === 'telegram' ? (
+        <FlatList
+          data={displayedTelegram}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
+          ListHeaderComponent={
+            <View style={styles.sourcePanel}>
+              <HStack space="xs" className="items-center">
+                <Send size={14} color="#34D399" />
+                <Text size="xs" bold className="text-white">
+                  Telegram Channels
+                </Text>
+              </HStack>
+              <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
+                Add public Telegram channels like @channelname. Their video posts play privately inside the app.
+              </Text>
+              <HStack space="sm" className="items-center" style={{ marginTop: 10 }}>
+                <TextInput
+                  value={telegramInput}
+                  onChangeText={setTelegramInput}
+                  placeholder="@channel or t.me/channel"
+                  placeholderTextColor="#6B7280"
+                  style={styles.sourceInput}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="done"
+                  onSubmitEditing={() => void handleAddTelegramChannel()}
+                />
+                <Pressable
+                  onPress={() => void handleAddTelegramChannel()}
+                  disabled={!telegramInput.trim() || telegramAdding || telegramLoading}
+                  style={[
+                    styles.sourceAddBtn,
+                    (!telegramInput.trim() || telegramAdding || telegramLoading) && { opacity: 0.55 },
+                  ]}
+                >
+                  {telegramAdding ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Plus size={14} color="#FFFFFF" />
+                  )}
+                  <Text size="2xs" bold className="text-white">
+                    Add
+                  </Text>
+                </Pressable>
+              </HStack>
+              {telegramChannels.length > 0 ? (
+                <View style={styles.channelChipsWrap}>
+                  {telegramChannels.map((channel) => {
+                    const removable = telegramStored.some(
+                      (stored) => stored.toLowerCase() === channel.toLowerCase(),
+                    );
+                    return (
+                      <View key={channel} style={styles.channelChip}>
+                        <Send size={11} color="#34D399" />
+                        <Text size="2xs" style={{ color: '#E5E7EB' }}>
+                          @{channel}
+                        </Text>
+                        {removable ? (
+                          <Pressable
+                            onPress={() => void handleRemoveTelegramChannel(channel)}
+                            hitSlop={8}
+                            disabled={telegramAdding || telegramLoading}
+                          >
+                            <X size={12} color="#9CA3AF" />
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+              {telegramErrors.length > 0 ? (
+                <View style={{ marginTop: 8, gap: 3 }}>
+                  {telegramErrors.slice(0, 3).map((err, idx) => (
+                    <Text key={`${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5' }}>
+                      {err}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          }
+          ListEmptyComponent={
+            telegramLoading ? (
+              <View style={styles.centered}>
+                <ActivityIndicator color="#E50914" size="large" />
+                <Text size="xs" style={{ color: '#9CA3AF', marginTop: 10 }}>
+                  Loading Telegram videos…
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.emptyBox}>
+                <Send size={28} color="#6B7280" />
+                <Text size="sm" bold className="text-white mt-3">
+                  {telegramChannels.length === 0
+                    ? 'No Telegram channels yet'
+                    : 'No Telegram videos yet'}
+                </Text>
+                <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
+                  {telegramChannels.length === 0
+                    ? 'Add a public channel above to load its video posts. Admin-configured channels appear automatically.'
+                    : 'Use Refresh to pull fresh posts, or try another public channel.'}
+                </Text>
+              </View>
+            )
+          }
+          renderItem={({ item }) => (
+            <Pressable onPress={() => openExtraDetail(item)} style={styles.streamRow}>
+              {item.thumbUrl ? (
+                <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
+              ) : (
+                <View style={[styles.streamThumb, styles.centered]}>
+                  <Send size={18} color="#34D399" />
+                </View>
+              )}
+              <VStack style={{ flex: 1 }}>
+                <Text size="sm" bold numberOfLines={2} className="text-white">
+                  {item.title}
+                </Text>
+                <Text size="xs" numberOfLines={1} style={{ color: '#9CA3AF' }}>
+                  {[
+                    item.channel ? `@${item.channel}` : null,
+                    item.durationLabel,
+                    item.views ? `${formatViews(item.views)} views` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || 'Telegram video'}
+                </Text>
+              </VStack>
+              <Play size={18} color="#E50914" />
+            </Pressable>
+          )}
+        />
+      ) : tab === 'terabox' ? (
+        <FlatList
+          data={displayedTerabox}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
+          ListHeaderComponent={
+            <View style={styles.sourcePanel}>
+              <HStack space="xs" className="items-center">
+                <Cloud size={14} color="#38BDF8" />
+                <Text size="xs" bold className="text-white">
+                  Terabox Shares
+                </Text>
+              </HStack>
+              <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
+                Paste a public Terabox share link. The app resolves the videos and plays them privately without ad pages.
+              </Text>
+              <HStack space="sm" className="items-center" style={{ marginTop: 10 }}>
+                <TextInput
+                  value={teraboxInput}
+                  onChangeText={setTeraboxInput}
+                  placeholder="https://terabox.com/s/..."
+                  placeholderTextColor="#6B7280"
+                  style={styles.sourceInput}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="done"
+                  onSubmitEditing={() => void handleAddTeraboxLink()}
+                />
+                <Pressable
+                  onPress={() => void handleAddTeraboxLink()}
+                  disabled={!teraboxInput.trim() || teraboxAdding || teraboxLoading}
+                  style={[
+                    styles.sourceAddBtn,
+                    (!teraboxInput.trim() || teraboxAdding || teraboxLoading) && { opacity: 0.55 },
+                  ]}
+                >
+                  {teraboxAdding ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Plus size={14} color="#FFFFFF" />
+                  )}
+                  <Text size="2xs" bold className="text-white">
+                    Add
+                  </Text>
+                </Pressable>
+              </HStack>
+              {teraboxLinks.length > 0 ? (
+                <View style={styles.channelChipsWrap}>
+                  {teraboxLinks.map((link) => {
+                    const removable = teraboxStored.includes(link);
+                    return (
+                      <View key={link} style={styles.channelChip}>
+                        <Link2 size={11} color="#38BDF8" />
+                        <Text size="2xs" numberOfLines={1} style={{ color: '#E5E7EB', maxWidth: 190 }}>
+                          {shortTeraboxLink(link)}
+                        </Text>
+                        {removable ? (
+                          <Pressable
+                            onPress={() => void handleRemoveTeraboxLink(link)}
+                            hitSlop={8}
+                            disabled={teraboxAdding || teraboxLoading}
+                          >
+                            <X size={12} color="#9CA3AF" />
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+              {teraboxErrors.length > 0 ? (
+                <View style={{ marginTop: 8, gap: 3 }}>
+                  {teraboxErrors.slice(0, 3).map((err, idx) => (
+                    <Text key={`${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5' }}>
+                      {err}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          }
+          ListEmptyComponent={
+            teraboxLoading ? (
+              <View style={styles.centered}>
+                <ActivityIndicator color="#E50914" size="large" />
+                <Text size="xs" style={{ color: '#9CA3AF', marginTop: 10 }}>
+                  Resolving Terabox videos…
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.emptyBox}>
+                <Cloud size={28} color="#6B7280" />
+                <Text size="sm" bold className="text-white mt-3">
+                  {teraboxLinks.length === 0 ? 'No Terabox links yet' : 'No Terabox videos found'}
+                </Text>
+                <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
+                  {teraboxLinks.length === 0
+                    ? 'Paste a public Terabox share link above to list its video files here.'
+                    : 'Use Refresh to try the links again, or add another share link.'}
+                </Text>
+              </View>
+            )
+          }
+          renderItem={({ item }) => (
+            <Pressable onPress={() => openExtraDetail(item)} style={styles.streamRow}>
+              {item.thumbUrl ? (
+                <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
+              ) : (
+                <View style={[styles.streamThumb, styles.centered]}>
+                  <Cloud size={18} color="#38BDF8" />
+                </View>
+              )}
+              <VStack style={{ flex: 1 }}>
+                <Text size="sm" bold numberOfLines={2} className="text-white">
+                  {item.title}
+                </Text>
+                <Text size="xs" numberOfLines={1} style={{ color: '#9CA3AF' }}>
+                  {[
+                    'Terabox',
+                    item.sizeBytes ? formatBytes(item.sizeBytes) : null,
+                    item.surl ? shortTeraboxLink(`https://www.terabox.com/s/1${item.surl}`) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </Text>
               </VStack>
               <Play size={18} color="#E50914" />
@@ -903,7 +1458,7 @@ export const AdultVaultScreen = ({
             </View>
           }
           renderItem={({ item }) => (
-            <Pressable onPress={() => openOfflineDownload(item)} style={styles.streamRow}>
+            <Pressable onPress={() => openDownloadDetail(item)} style={styles.streamRow}>
               {item.thumbUrl ? (
                 <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
               ) : (
@@ -1387,6 +1942,74 @@ const styles = StyleSheet.create({
     marginTop: 14,
     alignItems: 'center',
     paddingVertical: 8,
+  },
+  sectionBar: {
+    marginHorizontal: 16,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: '#13131A',
+    borderWidth: 1,
+    borderColor: '#23232D',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  refreshBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: '#E50914',
+  },
+  sourcePanel: {
+    marginTop: 4,
+    marginBottom: 12,
+    padding: 12,
+    borderRadius: 14,
+    backgroundColor: '#13131A',
+    borderWidth: 1,
+    borderColor: '#23232D',
+  },
+  sourceInput: {
+    flex: 1,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#1B1B24',
+    borderWidth: 1,
+    borderColor: '#2E2E3C',
+    paddingHorizontal: 10,
+    color: '#FFFFFF',
+    fontSize: 12,
+  },
+  sourceAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    height: 38,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: '#E50914',
+  },
+  channelChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 10,
+  },
+  channelChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: '#1C1C26',
+    borderWidth: 1,
+    borderColor: '#2D2D3A',
   },
   noticeBanner: {
     marginHorizontal: 16,

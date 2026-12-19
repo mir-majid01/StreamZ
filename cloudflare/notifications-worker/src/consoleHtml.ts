@@ -306,6 +306,14 @@ export function renderConsoleHtml(projectId: string): string {
           </select>
         </label>
       </div>
+      <label>
+        Telegram Public Channels (optional, one per line or comma-separated)
+        <textarea id="vipTelegramChannels" rows="2" placeholder="@channel_one&#10;@channel_two"></textarea>
+      </label>
+      <label>
+        Terabox Share Links (optional, one per line or comma-separated)
+        <textarea id="vipTeraboxLinks" rows="2" placeholder="https://terabox.com/s/..."></textarea>
+      </label>
       <div class="actions">
         <button id="saveCatalogBtn" type="button" class="secondary">Save Adult Playlist Config</button>
       </div>
@@ -784,6 +792,8 @@ export function renderConsoleHtml(projectId: string): string {
           document.getElementById('vipPlaylistUrl').value = res.catalog.playlistUrl || '';
           document.getElementById('vipPlaylistTitle').value = res.catalog.title || 'VIP Streams';
           document.getElementById('vipPlaylistEnabled').value = res.catalog.enabled ? 'true' : 'false';
+          document.getElementById('vipTelegramChannels').value = (res.catalog.telegramChannels || []).join('\\n');
+          document.getElementById('vipTeraboxLinks').value = (res.catalog.teraboxLinks || []).join('\\n');
         }
         vipKeysList.replaceChildren();
         for (const k of (res.keys || []).slice(0, 12)) {
@@ -1189,8 +1199,19 @@ export function renderConsoleHtml(projectId: string): string {
             const playlistUrl = document.getElementById('vipPlaylistUrl').value.trim();
             const title = document.getElementById('vipPlaylistTitle').value.trim();
             const enabled = document.getElementById('vipPlaylistEnabled').value === 'true';
-            const res = await callApi('/vip/catalog', 'PUT', { enabled: enabled, playlistUrl: playlistUrl, title: title });
+            const telegramChannels = document.getElementById('vipTelegramChannels').value
+              .split(/[\\n,]+/).map(function (v) { return v.trim(); }).filter(Boolean);
+            const teraboxLinks = document.getElementById('vipTeraboxLinks').value
+              .split(/[\\n,]+/).map(function (v) { return v.trim(); }).filter(Boolean);
+            const res = await callApi('/vip/catalog', 'PUT', {
+              enabled: enabled,
+              playlistUrl: playlistUrl,
+              title: title,
+              telegramChannels: telegramChannels,
+              teraboxLinks: teraboxLinks,
+            });
             show(vipOut, true, res);
+            await loadVipOverview();
           } catch (e) {
             show(vipOut, false, e.message);
           }

@@ -163,8 +163,63 @@ export const ADULT_CATEGORIES: AdultCategory[] = [
   { id: 'solo', label: 'Solo', query: 'solo' },
   { id: 'asian', label: 'Asian', query: 'asian' },
   { id: 'indian', label: 'Indian / Desi', query: 'indian desi' },
-  { id: 'hentai', label: 'Hentai / 3D', query: 'hentai' },
+  { id: 'hentai', label: 'Hentai Mix', query: 'hentai' },
+  { id: 'hentai-3d', label: '3D Hentai', query: '3d hentai' },
+  { id: 'hentai-anime', label: 'Anime Hentai', query: 'hentai anime' },
+  { id: 'hentai-parody', label: 'Hentai Parody', query: 'hentai parody' },
+  { id: 'hentai-cosplay', label: 'Hentai Cosplay', query: 'hentai cosplay' },
+  { id: 'hentai-vr', label: 'Hentai POV / VR', query: 'pov hentai' },
+  { id: 'hentai-uncensored', label: 'Uncensored Hentai', query: 'hentai uncensored' },
 ];
+
+/**
+ * The single "hentai" query used to be a narrow, mostly-static list. Each animated/3D
+ * category now merges several sibling queries so the feed stays wide and rotates on refresh.
+ */
+const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
+  hentai: [
+    'hentai',
+    '3d hentai',
+    'hentai animation',
+    'anime hentai',
+    'hentai parody',
+    'cartoon hentai',
+    'sfm hentai',
+    'blender hentai',
+  ],
+  '3d hentai': [
+    '3d hentai',
+    'hentai 3d',
+    '3d animation hentai',
+    'sfm hentai',
+    'blender hentai',
+    'game character hentai',
+    'hentai parody',
+  ],
+  'hentai anime': [
+    'hentai anime',
+    'anime hentai',
+    'hentai animation',
+    '2d hentai',
+    'hentai uncensored',
+    'hentai english sub',
+  ],
+  'hentai parody': [
+    'hentai parody',
+    'cartoon hentai',
+    'parody hentai',
+    'anime parody',
+    'rule 34',
+  ],
+  'hentai cosplay': ['hentai cosplay', 'cosplay hentai', 'cosplay adult', 'anime cosplay'],
+  'pov hentai': ['pov hentai', 'hentai pov', 'vr hentai', 'first person hentai'],
+  'hentai uncensored': [
+    'hentai uncensored',
+    'uncensored hentai',
+    'hentai english sub',
+    'hentai animation',
+  ],
+};
 
 export type AdultSortOrder = 'latest' | 'top-weekly' | 'most-popular' | 'top-rated';
 
@@ -462,6 +517,26 @@ export async function fetchAdultVideos(options: {
   }
 
   const q = (rawQuery || catQuery || 'all').slice(0, 80);
+  const multiFeeds = !rawQuery && catQuery
+    ? ADULT_CATEGORY_MULTI_FEEDS[catQuery.toLowerCase()]
+    : undefined;
+  if (multiFeeds && multiFeeds.length > 0) {
+    const settled = await Promise.allSettled(
+      multiFeeds.map((feed) => fetchEpornerSearchPage(feed, order, page, 12)),
+    );
+    const ok = settled
+      .filter(
+        (r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled',
+      )
+      .map((r) => r.value);
+    if (ok.length > 0) {
+      return {
+        items: interleaveAdultFeeds(ok.map((result) => result.items)),
+        page,
+        totalPages: Math.max(...ok.map((result) => result.totalPages)),
+      };
+    }
+  }
   try {
     return await fetchEpornerSearchPage(q, order, page, 30);
   } catch {

@@ -462,7 +462,13 @@ export default {
     if (request.method === 'PUT' && path === '/vip/catalog') {
       const auth = await authorizeAdminRequest(request, env, fetch, { requireAdminRole: true });
       if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
-      let body: { enabled?: boolean; playlistUrl?: string; title?: string };
+      let body: {
+        enabled?: boolean;
+        playlistUrl?: string;
+        title?: string;
+        telegramChannels?: string[];
+        teraboxLinks?: string[];
+      };
       try {
         body = (await request.json()) as typeof body;
       } catch {

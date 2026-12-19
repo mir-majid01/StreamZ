@@ -6,6 +6,8 @@ jest.mock('@/src/firebase/vip/api', () => ({
     enabled: false,
     playlistUrl: '',
     title: 'VIP Streams',
+    telegramChannels: [],
+    teraboxLinks: [],
   })),
 }));
 

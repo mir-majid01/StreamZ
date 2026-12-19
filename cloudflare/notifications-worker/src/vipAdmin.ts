@@ -26,8 +26,94 @@ export interface VipCatalogConfig {
   enabled: boolean;
   playlistUrl: string;
   title: string;
+  telegramChannels: string[];
+  teraboxLinks: string[];
   updatedAt: number | null;
   updatedBy: string | null;
+}
+
+const TERABOX_SHARE_DOMAINS = [
+  'terabox.com',
+  '1024terabox.com',
+  'terabox.app',
+  '1024tera.com',
+  'teraboxshare.com',
+  'teraboxlink.com',
+  'terasharelink.com',
+  'terasharefile.com',
+  'terafileshare.com',
+  '4funbox.com',
+];
+
+function readStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const value = entry.trim();
+    if (value && !out.includes(value)) out.push(value);
+  }
+  return out.slice(0, 50);
+}
+
+function normalizeTelegramChannels(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('telegramChannels must be an array of public channel usernames');
+  }
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new Error('telegramChannels entries must be strings');
+    }
+    const channel = entry
+      .trim()
+      .replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '')
+      .replace(/^s\//i, '')
+      .split(/[/?#]/)[0]
+      .replace(/^@/, '')
+      .trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(channel)) {
+      throw new Error(`Invalid Telegram channel: ${entry}`);
+    }
+    if (out.some((existing) => existing.toLowerCase() === channel.toLowerCase())) continue;
+    if (out.length >= 20) throw new Error('At most 20 Telegram channels are allowed');
+    out.push(channel);
+  }
+  return out;
+}
+
+function normalizeTeraboxLinks(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('teraboxLinks must be an array of public share links');
+  }
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new Error('teraboxLinks entries must be strings');
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.replace(/^http:\/\//i, 'https://');
+    if (normalized.length > 500) throw new Error('Terabox links must be <= 500 characters');
+    let parsed: URL;
+    try {
+      parsed = new URL(normalized);
+    } catch {
+      throw new Error(`Invalid Terabox link: ${entry}`);
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      parsed.protocol !== 'https:' ||
+      !TERABOX_SHARE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))
+    ) {
+      throw new Error(`Unsupported Terabox link host: ${host}`);
+    }
+    if (!out.includes(normalized)) out.push(normalized);
+    if (out.length > 20) throw new Error('At most 20 Terabox links are allowed');
+  }
+  return out;
 }
 
 export function generateCanonicalVipBody(): string {
@@ -207,6 +293,8 @@ export async function getVipCatalogConfig(
     enabled: Boolean(doc?.enabled),
     playlistUrl: typeof doc?.playlistUrl === 'string' ? doc.playlistUrl : '',
     title: typeof doc?.title === 'string' && doc.title.trim() ? doc.title.trim() : 'VIP Streams',
+    telegramChannels: readStringList(doc?.telegramChannels),
+    teraboxLinks: readStringList(doc?.teraboxLinks),
     updatedAt: typeof doc?.updatedAt === 'number' ? doc.updatedAt : null,
     updatedBy: typeof doc?.updatedBy === 'string' ? doc.updatedBy : null,
   };
@@ -214,7 +302,14 @@ export async function getVipCatalogConfig(
 
 export async function updateVipCatalogConfig(
   env: Env,
-  params: { enabled?: boolean; playlistUrl?: string; title?: string; actor?: string | null },
+  params: {
+    enabled?: boolean;
+    playlistUrl?: string;
+    title?: string;
+    telegramChannels?: string[];
+    teraboxLinks?: string[];
+    actor?: string | null;
+  },
   fetchFn: typeof fetch = fetch,
 ): Promise<VipCatalogConfig> {
   const url = typeof params.playlistUrl === 'string' ? params.playlistUrl.trim() : '';
@@ -234,6 +329,8 @@ export async function updateVipCatalogConfig(
       ? params.title.trim().slice(0, 60)
       : 'VIP Streams';
   const enabled = Boolean(params.enabled);
+  const telegramChannels = normalizeTelegramChannels(params.telegramChannels);
+  const teraboxLinks = normalizeTeraboxLinks(params.teraboxLinks);
   const updatedAt = Date.now();
   const updatedBy = params.actor?.trim() || 'worker-admin';
 
@@ -242,9 +339,25 @@ export async function updateVipCatalogConfig(
     env.FIREBASE_PROJECT_ID,
     accessToken,
     'vipConfig/catalog',
-    { enabled, playlistUrl: url, title, updatedAt, updatedBy },
+    {
+      enabled,
+      playlistUrl: url,
+      title,
+      updatedAt,
+      updatedBy,
+      ...(telegramChannels !== undefined ? { telegramChannels } : {}),
+      ...(teraboxLinks !== undefined ? { teraboxLinks } : {}),
+    },
     fetchFn,
   );
 
-  return { enabled, playlistUrl: url, title, updatedAt, updatedBy };
+  return {
+    enabled,
+    playlistUrl: url,
+    title,
+    telegramChannels: telegramChannels ?? [],
+    teraboxLinks: teraboxLinks ?? [],
+    updatedAt,
+    updatedBy,
+  };
 }

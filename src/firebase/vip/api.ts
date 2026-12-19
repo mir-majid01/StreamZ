@@ -57,6 +57,8 @@ export interface VipCatalogConfig {
   enabled: boolean;
   playlistUrl: string;
   title: string;
+  telegramChannels: string[];
+  teraboxLinks: string[];
 }
 
 interface CachedVipRecord {
@@ -292,14 +294,37 @@ export async function validateVipAccess(): Promise<VipAccessVerdict> {
   }
 }
 
+const readableList = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const value = entry.trim();
+    if (value && !out.includes(value)) out.push(value);
+  }
+  return out.slice(0, 50);
+};
+
 export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
   if (!ensureFirebase()) {
-    return { enabled: false, playlistUrl: '', title: 'VIP Streams' };
+    return {
+      enabled: false,
+      playlistUrl: '',
+      title: 'VIP Streams',
+      telegramChannels: [],
+      teraboxLinks: [],
+    };
   }
   const db = getFirestore();
   const snap = await getDoc(doc(db, 'vipConfig', 'catalog'));
   if (!snap.exists()) {
-    return { enabled: false, playlistUrl: '', title: 'VIP Streams' };
+    return {
+      enabled: false,
+      playlistUrl: '',
+      title: 'VIP Streams',
+      telegramChannels: [],
+      teraboxLinks: [],
+    };
   }
   const data = asRecord(snap.data());
   const url = typeof data.playlistUrl === 'string' ? data.playlistUrl.trim() : '';
@@ -307,5 +332,7 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
     enabled: Boolean(data.enabled) && /^https:\/\//i.test(url),
     playlistUrl: url,
     title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'VIP Streams',
+    telegramChannels: readableList(data.telegramChannels),
+    teraboxLinks: readableList(data.teraboxLinks),
   };
 }

@@ -1820,6 +1820,71 @@ describe('VIP 18+ keys, user binding and catalog config', () => {
         setDoc(doc(staff('admin'), 'vipConfig', 'catalog'), catalogDoc({ extra: true })),
       );
 
+      // Extra VIP sources: validated string lists are accepted for admins.
+      await assertSucceeds(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({
+            telegramChannels: ['DemoChannel', 'Another_Channel'],
+            teraboxLinks: ['https://www.terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ'],
+          }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ telegramChannels: ['ab'] }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ telegramChannels: 'DemoChannel' }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ teraboxLinks: ['http://www.terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ'] }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({
+            teraboxLinks: [
+              'https://www.terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ',
+              'https://www.terabox.com/s/1AAAAAAAAAAAAAAAAAAAAAAA',
+              'https://www.terabox.com/s/1BBBBBBBBBBBBBBBBBBBBBBB',
+              'https://www.terabox.com/s/1CCCCCCCCCCCCCCCCCCCCCCC',
+              'https://www.terabox.com/s/1DDDDDDDDDDDDDDDDDDDDDDD',
+              'https://www.terabox.com/s/1EEEEEEEEEEEEEEEEEEEEEEE',
+              'https://www.terabox.com/s/1FFFFFFFFFFFFFFFFFFFFFFF',
+              'https://www.terabox.com/s/1GGGGGGGGGGGGGGGGGGGGGGG',
+              'https://www.terabox.com/s/1HHHHHHHHHHHHHHHHHHHHHHH',
+              'https://www.terabox.com/s/1IIIIIIIIIIIIIIIIIIIIIII',
+              'https://www.terabox.com/s/1JJJJJJJJJJJJJJJJJJJJJJJ',
+              'https://www.terabox.com/s/1KKKKKKKKKKKKKKKKKKKKKKK',
+              'https://www.terabox.com/s/1LLLLLLLLLLLLLLLLLLLLLLL',
+              'https://www.terabox.com/s/1MMMMMMMMMMMMMMMMMMMMMMM',
+              'https://www.terabox.com/s/1NNNNNNNNNNNNNNNNNNNNNNN',
+              'https://www.terabox.com/s/1OOOOOOOOOOOOOOOOOOOOOOO',
+              'https://www.terabox.com/s/1PPPPPPPPPPPPPPPPPPPPPPP',
+              'https://www.terabox.com/s/1QQQQQQQQQQQQQQQQQQQQQQQ',
+              'https://www.terabox.com/s/1RRRRRRRRRRRRRRRRRRRRRRR',
+              'https://www.terabox.com/s/1SSSSSSSSSSSSSSSSSSSSSSS',
+              'https://www.terabox.com/s/1TTTTTTTTTTTTTTTTTTTTTTT',
+            ],
+          }),
+        ),
+      );
+      await assertFails(
+        setDoc(
+          doc(staff('admin'), 'vipConfig', 'catalog'),
+          catalogDoc({ teraboxLinks: ['https://www.terabox.com/s/' + 'a'.repeat(480)] }),
+        ),
+      );
+
       await assertSucceeds(deleteDoc(doc(staff('admin'), 'vipConfig', 'catalog')));
     });
   });

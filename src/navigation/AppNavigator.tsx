@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, useWindowDimensions } from 'react-native';
 import {
   NavigationContainer,
@@ -18,6 +18,7 @@ import { AiAssistantScreen } from '@/src/screens/AiAssistantScreen';
 import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
 import { DetailScreen } from '@/src/screens/DetailScreen';
 import { AdultVaultScreen } from '@/src/screens/AdultVaultScreen';
+import { VipDetailScreen } from '@/src/screens/VipDetailScreen';
 import { PlayerScreen } from '@/src/screens/PlayerScreen';
 import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
@@ -52,6 +53,8 @@ import { usePrefersReducedMotion } from '@/src/components/streamz';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { gateResetFor } from '@/src/firebase/subscriptions/gate';
 import { handoffAnimation, type HandoffAnimation } from '@/src/utils/startupSequence';
+import { setSecureScreenEnabled } from '@/src/utils/apkIntegrity';
+import { isPrivateVipRoute } from '@/src/utils/vipPrivacy';
 import type { RootStackParamList } from './types';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -140,22 +143,52 @@ export const AppNavigator = () => {
     }),
     [appOrientation],
   );
+  // FLAG_SECURE is held for the whole VIP surface — the Vault, the portrait detail
+  // screen and VIP playback — so Android's recent-apps thumbnail, screenshots and
+  // screen recordings never contain private catalog artwork or video. It is only
+  // cleared once the app is active again on a non-private route; leaving it set while
+  // backgrounded is what keeps the recents card black after the stack resets home.
+  const appActiveRef = useRef(AppState.currentState === 'active');
+  const secureRef = useRef(false);
+  const applySecure = (enabled: boolean) => {
+    if (secureRef.current === enabled) return;
+    secureRef.current = enabled;
+    void setSecureScreenEnabled(enabled).then((ok) => {
+      if (!ok) secureRef.current = false;
+    });
+  };
   const syncRoute = () => {
     if (!navigationRef.isReady()) return;
-    const next = navigationRef.getCurrentRoute()?.name;
+    const current = navigationRef.getCurrentRoute();
+    const next = current?.name;
     setRouteName((prev) => (prev === next ? prev : next));
+    // Never clear FLAG_SECURE while backgrounded, even after the stack resets to Main.
+    if (appActiveRef.current) {
+      applySecure(isPrivateVipRoute(current));
+    } else if (isPrivateVipRoute(current)) {
+      applySecure(true);
+    }
   };
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' || !navigationRef.isReady()) return;
-      const active = navigationRef.getCurrentRoute();
-      const params = active?.params as { privateVault?: boolean } | undefined;
-      if (active?.name === 'AdultVault' || params?.privateVault === true) {
-        navigationRef.reset({ index: 0, routes: [{ name: 'Main' }] });
+      const active = nextState === 'active';
+      appActiveRef.current = active;
+      if (!navigationRef.isReady()) return;
+      const current = navigationRef.getCurrentRoute();
+      if (!active) {
+        if (isPrivateVipRoute(current)) {
+          applySecure(true);
+          navigationRef.reset({ index: 0, routes: [{ name: 'Main' }] });
+        }
+        return;
       }
+      applySecure(isPrivateVipRoute(navigationRef.getCurrentRoute()));
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      applySecure(false);
+    };
   }, []);
 
   return (
@@ -221,6 +254,11 @@ export const AppNavigator = () => {
         <Stack.Screen name="WatchHistory" component={HistoryScreen} />
         <Stack.Screen name="MyList" component={MyListScreen} />
         <Stack.Screen name="AdultVault" component={AdultVaultScreen} />
+        <Stack.Screen
+          name="VipDetail"
+          component={VipDetailScreen}
+          options={{ orientation: 'portrait' }}
+        />
         <Stack.Screen name="JoinParty" component={JoinPartyScreen} />
         <Stack.Screen
           name="Player"

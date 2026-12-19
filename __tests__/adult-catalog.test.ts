@@ -25,6 +25,84 @@ describe('AdultCatalogService', () => {
     expect(ADULT_CATEGORIES.length).toBeGreaterThanOrEqual(20);
     const ids = new Set(ADULT_CATEGORIES.map((c) => c.id));
     expect(ids.size).toBe(ADULT_CATEGORIES.length);
+    const labels = ADULT_CATEGORIES.map((c) => c.label);
+    expect(labels).toEqual(
+      expect.arrayContaining([
+        'Hentai Mix',
+        '3D Hentai',
+        'Anime Hentai',
+        'Hentai Parody',
+        'Hentai Cosplay',
+        'Hentai POV / VR',
+        'Uncensored Hentai',
+      ]),
+    );
+  });
+
+  it('merges sibling hentai/3D feeds round-robin and dedupes repeated videos', async () => {
+    const requested: string[] = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const query = url.searchParams.get('query') ?? '';
+      requested.push(query);
+      return {
+        ok: true,
+        json: async () => ({
+          total_pages: 4,
+          videos: [
+            {
+              id: `${query}-one`,
+              title: `${query} one`,
+              keywords: 'hentai, 3d',
+              views: 100,
+              rate: '4.40',
+              length_sec: 300,
+              length_min: '5:00',
+              embed: 'https://www.eporner.com/embed/x/',
+              default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+            },
+            {
+              // Repeated across feeds to prove dedupe after interleaving.
+              id: 'shared-item',
+              title: 'Shared',
+              keywords: 'hentai',
+              views: 200,
+              rate: '4.80',
+              length_sec: 400,
+              length_min: '6:40',
+              embed: 'https://www.eporner.com/embed/y/',
+              default_thumb: { src: 'https://cdn.example.com/t2.jpg' },
+            },
+          ],
+        }),
+      } as unknown as Response;
+    });
+
+    const res = await fetchAdultVideos({
+      categoryQuery: '3d hentai',
+      order: 'top-weekly',
+      page: 1,
+    });
+
+    expect(requested).toEqual(
+      expect.arrayContaining([
+        '3d hentai',
+        'hentai 3d',
+        '3d animation hentai',
+        'sfm hentai',
+        'blender hentai',
+        'game character hentai',
+        'hentai parody',
+      ]),
+    );
+    expect(requested.length).toBeGreaterThanOrEqual(6);
+    // First round is one item from each distinct feed, in request order.
+    expect(res.items.slice(0, requested.length).map((item) => item.id)).toEqual(
+      requested.map((q) => `${q}-one`),
+    );
+    // Shared item appears once, after the first round.
+    expect(res.items.filter((item) => item.id === 'shared-item')).toHaveLength(1);
+    expect(res.totalPages).toBe(4);
   });
 
   it('converts 32-char Eporner hex hashes to base36 in 8-char chunks', () => {

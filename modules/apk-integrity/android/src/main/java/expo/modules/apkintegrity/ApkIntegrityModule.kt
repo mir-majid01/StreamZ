@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Base64
+import android.view.WindowManager
 import com.google.android.play.core.integrity.IntegrityManagerFactory
 import com.google.android.play.core.integrity.IntegrityServiceException
 import com.google.android.play.core.integrity.IntegrityTokenRequest
@@ -106,6 +107,23 @@ class ApkIntegrityModule : Module() {
           setClassName(context.packageName, "${context.packageName}.DownloadKeepAliveService")
         }
         context.stopService(intent)
+      }.getOrDefault(false)
+    }
+
+    // Blocks Android's recent-apps thumbnail, screenshots and screen recording while a private
+    // VIP surface or VIP playback screen is mounted. Without FLAG_SECURE the app switcher keeps
+    // a live snapshot of whatever was on screen after the user leaves the VIP Vault.
+    AsyncFunction("setSecureScreen") { enabled: Boolean ->
+      val activity = appContext.currentActivity ?: return@AsyncFunction false
+      runCatching {
+        activity.runOnUiThread {
+          if (enabled) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+          } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+          }
+        }
+        true
       }.getOrDefault(false)
     }
 

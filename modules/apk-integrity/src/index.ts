@@ -63,6 +63,7 @@ interface NativeApkIntegrity {
     indeterminate: boolean,
   ) => Promise<boolean>;
   stopBackgroundDownload?: () => Promise<boolean>;
+  setSecureScreen?: (enabled: boolean) => Promise<boolean>;
 }
 
 // Resolved lazily: the native side only exists on Android, and touching it at module scope would
@@ -168,6 +169,21 @@ export const stopNativeDownloadKeepAlive = async (): Promise<boolean> => {
   if (!native?.stopBackgroundDownload) return false;
   try {
     return await native.stopBackgroundDownload();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Turns Android's FLAG_SECURE on/off for the current activity. VIP screens call this so the
+ * recent-apps card, screenshots and screen recordings stay completely black instead of showing
+ * adult catalog thumbnails or playback. Returns false when the native module is unavailable.
+ */
+export const setSecureScreenEnabled = async (enabled: boolean): Promise<boolean> => {
+  const native = getNative();
+  if (!native?.setSecureScreen) return false;
+  try {
+    return await native.setSecureScreen(enabled);
   } catch {
     return false;
   }

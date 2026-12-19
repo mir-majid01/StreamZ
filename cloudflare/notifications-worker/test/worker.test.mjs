@@ -441,6 +441,55 @@ test('VIP key generator mints unambiguous VIP keys and hashes deterministically'
     mockFetch,
   );
   assert.equal(savedCatalog.enabled, true);
+
+  const extras = await updateVipCatalogConfig(
+    baseEnv,
+    {
+      enabled: true,
+      playlistUrl: '',
+      title: 'VIP Extras',
+      telegramChannels: ['@Demo_One', 'https://t.me/demo_two', 'demo_one'],
+      teraboxLinks: [
+        'http://1024terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv',
+        'https://www.terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv',
+      ],
+    },
+    mockFetch,
+  );
+  assert.deepEqual(extras.telegramChannels, ['Demo_One', 'demo_two']);
+  assert.deepEqual(extras.teraboxLinks, [
+    'https://1024terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv',
+    'https://www.terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv',
+  ]);
+  const lastPatch = patches[patches.length - 1];
+  assert.deepEqual(lastPatch.body.fields.telegramChannels, {
+    arrayValue: { values: [{ stringValue: 'Demo_One' }, { stringValue: 'demo_two' }] },
+  });
+  assert.deepEqual(lastPatch.body.fields.teraboxLinks, {
+    arrayValue: {
+      values: [
+        { stringValue: 'https://1024terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv' },
+        { stringValue: 'https://www.terabox.com/s/1AbCdEfGhIjKlMnOpQrStUv' },
+      ],
+    },
+  });
+
+  await assert.rejects(
+    updateVipCatalogConfig(baseEnv, { telegramChannels: ['not a channel!'] }, mockFetch),
+    /Invalid Telegram channel/,
+  );
+  await assert.rejects(
+    updateVipCatalogConfig(baseEnv, { telegramChannels: 'Demo_One' }, mockFetch),
+    /must be an array/,
+  );
+  await assert.rejects(
+    updateVipCatalogConfig(baseEnv, { teraboxLinks: ['https://example.com/s/1abc'] }, mockFetch),
+    /Unsupported Terabox link host/,
+  );
+  await assert.rejects(
+    updateVipCatalogConfig(baseEnv, { teraboxLinks: [123] }, mockFetch),
+    /entries must be strings/,
+  );
 });
 
 test('AI service preserves MiniMax M3.1 Flash, strips system roles, validates images, and configures thinking', () => {
