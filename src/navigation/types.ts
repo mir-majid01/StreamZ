@@ -44,7 +44,7 @@ export type RootStackParamList = {
     chapters: MangaChapter[];
     chapterIndex: number;
   };
-  Detail: { item: MediaItem; privateVault?: boolean };
+  Detail: { item: MediaItem; privateVault?: boolean; isAnime?: boolean };
   AdultVault: undefined;
   VipDetail: VipDetailParams;
   ViewMore: { title: string; query: CategoryQuery };
@@ -82,6 +82,9 @@ export type RootStackParamList = {
     localSourceId?: string;
     /** When true, playback stays isolated from Watch History, Continue Watching, and resume. */
     privateVault?: boolean;
+    /** When true, this item came from the anime or VIP hentai catalog and
+     * audio-language mismatch should not trigger automatic source switching. */
+    isAnime?: boolean;
   };
 };
 

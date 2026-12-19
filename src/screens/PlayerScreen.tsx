@@ -163,6 +163,7 @@ export const PlayerScreen = ({
     resumeFrom,
     localSourceId,
     privateVault = false,
+    isAnime = false,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
 
@@ -1854,6 +1855,74 @@ export const PlayerScreen = ({
     }
   }, [activeStreamflixSourceId]);
 
+  // For anime and VIP hentai, a claimed audio-language mismatch must never
+  // auto-switch sources. Preserve the active player session and surface a
+  // clear notice instead. Genuine playback-error and truncated-stream
+  // recovery are handled by separate paths (handlePlaybackFailed,
+  // handleTruncatedStream).
+  const handleAudioLanguageMismatch = useCallback(
+    (claimedLanguage: string, resumeFrom: number) => {
+      if (playingDownloaded || directPlayback) return;
+      if (isAnime) {
+        recordPlaybackFailover('audio_mismatch_anime_ignored');
+        toast.show({
+          placement: 'top',
+          duration: 3600,
+          render: ({ id }) => (
+            <Toast nativeID={id} action="warning" variant="solid">
+              <ToastTitle>{`${claimedLanguage} audio not available`}</ToastTitle>
+              <ToastDescription>
+                {`The current stream does not provide ${claimedLanguage} audio. Playback continues with the selected source.`}
+              </ToastDescription>
+            </Toast>
+          ),
+        });
+        return;
+      }
+      recordPlaybackFailover('audio_mismatch');
+      const badId = activeStreamflixSourceId;
+      if (badId) {
+        markTriedStreamflix(badId);
+      }
+      const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
+      const norm = claimedLanguage.trim().toLowerCase();
+      const alt = pool.find(
+        (s) =>
+          s.id !== badId &&
+          !triedStreamflixIdsRef.current.has(s.id) &&
+          s.language?.trim().toLowerCase() === norm,
+      );
+      if (alt) {
+        handleSelectStreamflixSource(alt.id, resumeFrom, { failover: true });
+        return;
+      }
+      toast.show({
+        placement: 'top',
+        duration: 3600,
+        render: ({ id }) => (
+          <Toast nativeID={id} action="warning" variant="solid">
+            <ToastTitle>{`${claimedLanguage} audio unavailable on this title`}</ToastTitle>
+            <ToastDescription>
+              {`The current source does not provide ${claimedLanguage} audio. Try another source or dub.`}
+            </ToastDescription>
+          </Toast>
+        ),
+      });
+    },
+    [
+      isAnime,
+      playingDownloaded,
+      directPlayback,
+      activeStreamflixSourceId,
+      streamflixSources,
+      handleSelectStreamflixSource,
+      triedStreamflixIdsRef,
+      markTriedStreamflix,
+      recordPlaybackFailover,
+      toast,
+    ],
+  );
+
   /**
    * What can honestly be claimed about the current attempt. `playing` requires a
    * player event, never just a URL, and `failed` is checked first so a source
@@ -2328,38 +2397,7 @@ export const PlayerScreen = ({
         extractorSubtitles={extractorSubtitles}
         onPlaybackFailed={playingDownloaded || directPlayback ? undefined : handlePlaybackFailed}
         onPlaybackConfirmed={handlePlaybackConfirmed}
-        onAudioLanguageMismatch={(claimedLanguage, resumeFrom) => {
-          if (playingDownloaded || directPlayback) return;
-          recordPlaybackFailover('audio_mismatch');
-          const badId = activeStreamflixSourceId;
-          if (badId) {
-            markTriedStreamflix(badId);
-          }
-          const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
-          const norm = claimedLanguage.trim().toLowerCase();
-          const alt = pool.find(
-            (s) =>
-              s.id !== badId &&
-              !triedStreamflixIdsRef.current.has(s.id) &&
-              s.language?.trim().toLowerCase() === norm,
-          );
-          if (alt) {
-            handleSelectStreamflixSource(alt.id, resumeFrom, { failover: true });
-            return;
-          }
-          toast.show({
-            placement: 'top',
-            duration: 3600,
-            render: ({ id }) => (
-              <Toast nativeID={id} action="warning" variant="solid">
-                <ToastTitle>{`${claimedLanguage} audio unavailable on this title`}</ToastTitle>
-                <ToastDescription>
-                  {`The current source does not provide ${claimedLanguage} audio. Try another source or dub.`}
-                </ToastDescription>
-              </Toast>
-            ),
-          });
-        }}
+        onAudioLanguageMismatch={handleAudioLanguageMismatch}
         privateVault={privateVault}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}

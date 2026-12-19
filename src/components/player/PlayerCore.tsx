@@ -496,6 +496,11 @@ export const PlayerCore = ({
   selectedAudioIndexRef.current = selectedAudioIndex;
   const audioTracksRef = useRef<AudioTrack[]>([]);
   const hlsAudioRenditionsRef = useRef<HlsAudioRendition[]>([]);
+  // Language codes actually detected in the loaded media's native audio tracks,
+  // distinct from the source metadata's claimed language. Used to report
+  // availability accurately: a provider may claim "Hindi" while the stream
+  // only contains Japanese.
+  const detectedLanguagesRef = useRef<Set<string>>(new Set());
   const hlsRenditionsSettledRef = useRef(false);
   const manualAudioPickRef = useRef(false);
   const defaultAudioIndexRef = useRef<number | null>(null);
@@ -593,6 +598,13 @@ export const PlayerCore = ({
 
   const evaluateAudioMismatch = useCallback(() => {
     if (audioMismatchFiredRef.current) return;
+    const claimed = claimedSourceLanguageRef.current?.trim();
+    if (!claimed) return;
+    const claimedNorm = normalizeAudioLanguageCode(claimed);
+    if (!claimedNorm) return;
+    // If the claimed language is actually detected in the loaded media's
+    // native audio tracks, it is genuinely available — no mismatch.
+    if (detectedLanguagesRef.current.has(claimedNorm)) return;
     // Wait for the master manifest: native callbacks can arrive before the
     // HLS audio renditions are known, and firing early caused false failovers.
     const mismatch = evaluateAudioLanguageMismatch({
@@ -612,6 +624,15 @@ export const PlayerCore = ({
       audioTracksRef.current = tracks;
       setAudioTracks(tracks);
       setAudioTracksReported(true);
+      // Rebuild the set of languages actually present in this stream.
+      const detected = new Set<string>();
+      for (const track of tracks) {
+        const code =
+          normalizeAudioLanguageCode(track.language) ||
+          normalizeAudioLanguageCode(track.title);
+        if (code) detected.add(code);
+      }
+      detectedLanguagesRef.current = detected;
 
       // Default index is a fallback for the "Default" pick; it must stay valid
       // when the native track list changes, not stay frozen at first report.

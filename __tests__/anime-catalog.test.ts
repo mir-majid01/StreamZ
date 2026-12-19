@@ -168,11 +168,21 @@ describe('anime catalog wiring and VIP isolation', () => {
       resolve(ROOT, 'src/screens/ViewMoreScreen.tsx'),
       'utf8',
     );
-    expect(source).toContain("query.kind === 'animeHentai'");
+    // VIP access check still guards the hentai catalog route
     expect(source).toContain('validateVipAccess()');
     expect(source).toContain('if (!accessGranted) return;');
-    expect(source).toContain('privateVault: true');
-    expect(source).toContain("kind: 'animeHentai'");
+    // privateVault is set dynamically from isHentaiCatalog
+    expect(source).toContain('privateVault: isHentaiCatalog');
     expect(source).toContain('<VipUnlockModal');
+  });
+
+  it('exposes Hentai 18+ entry in the VIP Vault with VIP authorization', () => {
+    const source = readFileSync(
+      resolve(ROOT, 'src/screens/AdultVaultScreen.tsx'),
+      'utf8',
+    );
+    expect(source).toContain("kind: 'animeHentai'");
+    expect(source).toContain('validateVipAccess()');
+    expect(source).toContain('Hentai 18+');
   });
 });

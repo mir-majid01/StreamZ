@@ -138,6 +138,7 @@ export const DetailScreen = ({
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
   const privateVault = route.params.privateVault === true;
+  const isAnime = route.params.isAnime === true;
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const deviceKind = useDeviceKind();
@@ -348,6 +349,7 @@ export const DetailScreen = ({
             ? `S${opts.season} E${opts.episode}`
             : undefined,
         privateVault,
+        isAnime,
       });
     },
     [item, navigation, privateVault],

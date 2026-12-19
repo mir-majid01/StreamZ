@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, Lock, Search as SearchIcon, X } from 'lucide-react-native';
+import { ArrowLeft, Search as SearchIcon, X } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { HStack } from '@/components/ui/hstack';
@@ -49,7 +49,6 @@ export const ViewMoreScreen = ({
   const [accessGranted, setAccessGranted] = useState(!isHentaiCatalog);
   const [vipModalOpen, setVipModalOpen] = useState(false);
   const [vipModalNotice, setVipModalNotice] = useState<string | null>(null);
-  const checkingVipRef = useRef(false);
   const seenRef = useRef<Set<string>>(new Set());
 
   // The 18+ anime catalog is an isolated VIP surface. Every entry point
@@ -156,45 +155,13 @@ export const ViewMoreScreen = ({
 
   const openDetail = useCallback(
     (item: MediaItem) =>
-      navigation.push(
-        'Detail',
-        isHentaiCatalog ? { item, privateVault: true } : { item },
-      ),
-    [isHentaiCatalog, navigation],
+      navigation.push('Detail', {
+        item,
+        privateVault: isHentaiCatalog,
+        isAnime: isAnimeCatalog || isHentaiCatalog,
+      }),
+    [isAnimeCatalog, isHentaiCatalog, navigation],
   );
-
-  const openHentaiCatalog = useCallback(async () => {
-    if (checkingVipRef.current) return;
-    checkingVipRef.current = true;
-    try {
-      const [verdict, requireKeyEachTime] = await Promise.all([
-        validateVipAccess(),
-        getVipRequireKeyEachTime(),
-      ]);
-      if (verdict.active && !requireKeyEachTime) {
-        navigation.push('ViewMore', {
-          title: 'Hentai Anime (18+)',
-          query: { kind: 'animeHentai' },
-        });
-        return;
-      }
-      setVipModalNotice(
-        verdict.active && requireKeyEachTime
-          ? 'VIP lock is enabled. Enter your active VIP key to open the 18+ anime catalog.'
-          : verdict.status === 'expired'
-            ? 'Your previous VIP key expired. Enter a new VIP key to open the 18+ anime catalog.'
-            : verdict.status === 'revoked'
-              ? 'Your previous VIP key was revoked. Enter an active VIP key to open the 18+ anime catalog.'
-              : null,
-      );
-      setVipModalOpen(true);
-    } catch {
-      setVipModalNotice(null);
-      setVipModalOpen(true);
-    } finally {
-      checkingVipRef.current = false;
-    }
-  }, [navigation]);
 
   const renderGridItem = useCallback(
     ({ item }: { item: MediaItem }) => (
@@ -227,18 +194,6 @@ export const ViewMoreScreen = ({
           <Text size="xs" className="flex-1 pr-3 text-muted-foreground">
             Japanese &amp; Korean anime · Movies &amp; TV
           </Text>
-          <Focusable
-            onPress={() => void openHentaiCatalog()}
-            className="rounded-full border border-primary/40 bg-primary/15 px-3 py-1.5"
-            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
-          >
-            <HStack space="xs" className="items-center">
-              <Icon as={Lock} size="sm" className="text-primary" />
-              <Text size="xs" bold className="text-foreground">
-                Hentai 18+ · VIP
-              </Text>
-            </HStack>
-          </Focusable>
         </HStack>
       ) : null}
 

@@ -83,7 +83,8 @@ type VaultTab =
   | 'streams'
   | 'telegram'
   | 'terabox'
-  | 'downloads';
+  | 'downloads'
+  | 'hentai';
 
 const formatBytes = (bytes: number): string => {
   if (bytes <= 0) return '0 MB';
@@ -486,6 +487,18 @@ export const AdultVaultScreen = ({
     },
     [navigation],
   );
+
+  const openHentaiCatalog = useCallback(async () => {
+    const [verdict] = await Promise.all([validateVipAccess()]);
+    if (!verdict.active) {
+      setActionNotice('VIP key required to open the Hentai 18+ catalog.');
+      return;
+    }
+    navigation.push('ViewMore', {
+      title: 'Hentai Anime (18+)',
+      query: { kind: 'animeHentai' },
+    });
+  }, [navigation, setActionNotice]);
 
   const handleRefreshActiveSection = useCallback(async () => {
     if (tab === 'videos') {
@@ -977,13 +990,18 @@ export const AdultVaultScreen = ({
             ['telegram', `Telegram (${telegramItems.length})`],
             ['terabox', `Terabox (${teraboxItems.length})`],
             ['downloads', `Downloads (${downloads.length})`],
+            ['hentai', 'Hentai 18+'],
           ] as [VaultTab, string][]
         ).map(([key, label]) => {
           const active = tab === key;
           return (
             <Pressable
               key={key}
-              onPress={() => setTab(key)}
+              onPress={
+                key === 'hentai'
+                  ? () => void openHentaiCatalog()
+                  : () => setTab(key)
+              }
               style={[styles.tabPill, active && styles.tabPillActive]}
             >
               <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
