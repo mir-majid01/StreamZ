@@ -19,21 +19,29 @@ jest.mock('@/src/firebase/vip/api', () => ({
 
 import { evaluateAudioLanguageMismatch } from '@/src/utils/audioTracks';
 import { normalizeAudioLanguageCode } from '@/src/utils/audioTracks';
+import type { HlsAudioRendition } from '@/src/utils/hlsVariants';
+
+const emptyRenditions: HlsAudioRendition[] = [];
+
+const makeRendition = (language?: string, name?: string): HlsAudioRendition => ({
+  groupId: 'audio',
+  name: name ?? language ?? 'unknown',
+  language,
+  isDefault: false,
+  autoselect: false,
+});
 
 describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
-  const baseTracks: Array<{ language?: string | null; title?: string | null }> = [];
-
   it('returns null when claimed language IS detected in native tracks', () => {
     const tracks = [
       { language: 'ja', title: 'Japanese' },
       { language: 'hi', title: 'Hindi' },
       { language: 'en', title: 'English' },
     ];
-    const hlsRenditions: Array<{ language?: string; name?: string }> = [];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: 'Hindi',
       tracks: tracks as any,
-      hlsRenditions,
+      hlsRenditions: emptyRenditions,
       hlsSettled: true,
     });
     expect(result).toBeNull();
@@ -44,11 +52,10 @@ describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
       { language: 'ja', title: 'Japanese' },
       { language: 'en', title: 'English' },
     ];
-    const hlsRenditions: Array<{ language?: string; name?: string }> = [];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: 'Hindi',
       tracks: tracks as any,
-      hlsRenditions,
+      hlsRenditions: emptyRenditions,
       hlsSettled: true,
     });
     expect(result).toBe('Hindi');
@@ -56,11 +63,10 @@ describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
 
   it('normalizes language codes: hi, hin, Hindi all map to the same code', () => {
     const tracks = [{ language: 'hin', title: 'Hindi' }];
-    const hlsRenditions: Array<{ language?: string; name?: string }> = [];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: 'Hindi',
       tracks: tracks as any,
-      hlsRenditions,
+      hlsRenditions: emptyRenditions,
       hlsSettled: true,
     });
     expect(result).toBeNull();
@@ -68,10 +74,7 @@ describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
 
   it('returns null when claimed language is found in HLS renditions', () => {
     const tracks: Array<{ language?: string | null; title?: string | null }> = [];
-    const hlsRenditions = [
-      { language: 'hi', name: 'Hindi' },
-      { language: 'ja', name: 'Japanese' },
-    ];
+    const hlsRenditions = [makeRendition('hi', 'Hindi'), makeRendition('ja', 'Japanese')];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: 'hi',
       tracks: tracks as any,
@@ -83,11 +86,10 @@ describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
 
   it('returns null when claimed language is empty/falsy', () => {
     const tracks = [{ language: 'ja', title: 'Japanese' }];
-    const hlsRenditions: Array<{ language?: string; name?: string }> = [];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: '',
       tracks: tracks as any,
-      hlsRenditions,
+      hlsRenditions: emptyRenditions,
       hlsSettled: true,
     });
     expect(result).toBeNull();
@@ -95,11 +97,10 @@ describe('evaluateAudioLanguageMismatch - detected vs claimed language', () => {
 
   it('does not fire mismatch when HLS renditions are not yet settled', () => {
     const tracks = [{ language: 'ja', title: 'Japanese' }];
-    const hlsRenditions: Array<{ language?: string; name?: string }> = [];
     const result = evaluateAudioLanguageMismatch({
       claimedLanguage: 'Hindi',
       tracks: tracks as any,
-      hlsRenditions,
+      hlsRenditions: emptyRenditions,
       hlsSettled: false,
     });
     expect(result).toBeNull();
