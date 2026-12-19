@@ -271,11 +271,17 @@ export default {
       try {
         const accessToken = await getGoogleAccessToken(env);
         const subs: Array<Promise<void>> = [
-          subscribeTokenToTopic({ accessToken, topic, token: body.token }),
+          subscribeTokenToTopic({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken,
+            topic,
+            token: body.token,
+          }),
         ];
         if (topic === 'streamz-users' && /^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
           subs.push(
             subscribeTokenToTopic({
+              projectId: env.FIREBASE_PROJECT_ID,
               accessToken,
               topic: `user-${caller.uid}`,
               token: body.token,
@@ -310,6 +316,7 @@ export default {
         if (/^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
           tasks.push(
             unsubscribeTokenFromTopic({
+              projectId: env.FIREBASE_PROJECT_ID,
               accessToken,
               topic: `user-${caller.uid}`,
               token: body.token,

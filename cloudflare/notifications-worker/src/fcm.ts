@@ -87,54 +87,54 @@ export async function sendFcmTopicNotification(
 }
 
 export async function subscribeTokenToTopic(params: {
+  projectId: string;
   accessToken: string;
   topic: NotificationTopic;
   token: string;
   fetchFn?: typeof fetch;
 }): Promise<void> {
   const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn('https://iid.googleapis.com/iid/v1:batchAdd', {
+  // FCM v1 topic subscription management. The legacy IID `iid/v1:batchAdd`
+  // endpoint is unavailable on current Firebase projects (and iid.googleapis.com
+  // is not enabled on streamz-c98b9), which silently broke device registration.
+  const endpoint =
+    `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(params.projectId)}` +
+    `/registrations/${encodeURIComponent(params.token)}` +
+    `/topicSubscriptions?topicName=${encodeURIComponent(params.topic)}`;
+  const res = await fetchFn(endpoint, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
-      access_token_auth: 'true',
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      to: `/topics/${params.topic}`,
-      registration_tokens: [params.token],
-    }),
+    body: JSON.stringify({}),
   });
+  // Re-registering an already subscribed token is a no-op.
+  if (res.status === 409) return;
   if (!res.ok) {
-    throw new Error(`IID topic batchAdd failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
-  }
-  const body = (await res.json()) as { results?: Array<{ error?: string }> };
-  const firstErr = body.results?.[0]?.error;
-  if (firstErr) {
-    throw new Error(`IID topic subscription refused token: ${firstErr}`);
+    throw new Error(`FCM topic subscribe failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }
 }
 
 export async function unsubscribeTokenFromTopic(params: {
+  projectId: string;
   accessToken: string;
   topic: NotificationTopic;
   token: string;
   fetchFn?: typeof fetch;
 }): Promise<void> {
   const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn('https://iid.googleapis.com/iid/v1:batchRemove', {
-    method: 'POST',
+  const endpoint =
+    `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(params.projectId)}` +
+    `/registrations/${encodeURIComponent(params.token)}` +
+    `/topicSubscriptions/${encodeURIComponent(params.topic)}?allowMissing=true`;
+  const res = await fetchFn(endpoint, {
+    method: 'DELETE',
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
-      access_token_auth: 'true',
-      'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      to: `/topics/${params.topic}`,
-      registration_tokens: [params.token],
-    }),
   });
   if (!res.ok) {
-    throw new Error(`IID topic batchRemove failed (${res.status})`);
+    throw new Error(`FCM topic unsubscribe failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }
 }

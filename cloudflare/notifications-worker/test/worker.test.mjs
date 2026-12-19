@@ -4,7 +4,12 @@ import crypto from 'node:crypto';
 import vm from 'node:vm';
 import worker from '../dist/index.js';
 import { renderConsoleHtml } from '../dist/consoleHtml.js';
-import { buildFcmTopicPayload, defaultChannelForTopic } from '../dist/fcm.js';
+import {
+  buildFcmTopicPayload,
+  defaultChannelForTopic,
+  subscribeTokenToTopic,
+  unsubscribeTokenFromTopic,
+} from '../dist/fcm.js';
 import { compareSemver, runScheduledChecks, utcDayBounds } from '../dist/checks.js';
 import { timingSafeEqualSecret, verifyFirebaseIdToken } from '../dist/googleAuth.js';
 import { decodeValue, encodeValue } from '../dist/firestoreRest.js';
@@ -139,6 +144,65 @@ test('FCM payload builds channel_id and stringified data per audience', () => {
     body: '4 left',
   });
   assert.equal(adminPayload.message.android.notification.channel_id, 'admin_alerts');
+});
+
+test('Topic subscriptions use FCM v1 API and treat already-subscribed as success', async () => {
+  const calls = [];
+  const mockFetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method, headers: init.headers, body: init.body });
+    return new Response(JSON.stringify({}), { status: calls.length === 1 ? 409 : 200 });
+  };
+
+  await subscribeTokenToTopic({
+    projectId: 'streamz-c98b9',
+    accessToken: 'sa-token',
+    topic: 'streamz-users',
+    token: 'fcm:token/with+chars',
+    fetchFn: mockFetch,
+  });
+  await subscribeTokenToTopic({
+    projectId: 'streamz-c98b9',
+    accessToken: 'sa-token',
+    topic: 'user-user123',
+    token: 'fcm-token-2',
+    fetchFn: mockFetch,
+  });
+  await unsubscribeTokenFromTopic({
+    projectId: 'streamz-c98b9',
+    accessToken: 'sa-token',
+    topic: 'user-user123',
+    token: 'fcm-token-2',
+    fetchFn: mockFetch,
+  });
+
+  assert.deepEqual(calls[0], {
+    url:
+      'https://fcm.googleapis.com/v1/projects/streamz-c98b9/registrations/' +
+      'fcm%3Atoken%2Fwith%2Bchars/topicSubscriptions?topicName=streamz-users',
+    method: 'POST',
+    headers: { Authorization: 'Bearer sa-token', 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.match(calls[1].url, /registrations\/fcm-token-2\/topicSubscriptions\?topicName=user-user123$/);
+  assert.equal(calls[2].method, 'DELETE');
+  assert.equal(
+    calls[2].url,
+    'https://fcm.googleapis.com/v1/projects/streamz-c98b9/registrations/' +
+      'fcm-token-2/topicSubscriptions/user-user123?allowMissing=true',
+  );
+  assert.equal(calls[2].headers.Authorization, 'Bearer sa-token');
+
+  await assert.rejects(
+    () =>
+      subscribeTokenToTopic({
+        projectId: 'streamz-c98b9',
+        accessToken: 'sa-token',
+        topic: 'streamz-users',
+        token: 'fcm-token-2',
+        fetchFn: async () => new Response('denied', { status: 403 }),
+      }),
+    /FCM topic subscribe failed \(403\)/,
+  );
 });
 
 test('compareSemver & utcDayBounds behave deterministically', () => {
