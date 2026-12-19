@@ -22,10 +22,10 @@ import {
   Download,
   Cloud,
   Grid,
+  Key,
   Link2,
   Lock,
   Play,
-  Plus,
   Radio,
   RefreshCw,
   Search,
@@ -40,6 +40,7 @@ import { VStack } from '@/components/ui/vstack';
 import { Text } from '@/components/ui/text';
 import {
   clearCachedVipSession,
+  getStoredVipKey,
   getVipRequireKeyEachTime,
   setVipRequireKeyEachTime,
   validateVipAccess,
@@ -69,13 +70,9 @@ import {
   type VipFavoriteEntry,
 } from '@/src/services/VipFavoritesService';
 import {
-  addStoredTelegramChannel,
-  addStoredTeraboxLink,
   loadTelegramFeed,
   loadTeraboxFeed,
   loadVipExtraSources,
-  removeStoredTelegramChannel,
-  removeStoredTeraboxLink,
   type VipExtraItem,
 } from '@/src/services/VipExtraSourcesService';
 import type { RootStackScreenProps } from '@/src/navigation/types';
@@ -113,6 +110,25 @@ const shortTeraboxLink = (link: string): string => {
   }
 };
 
+// Pre-configured Telegram public channels – content loads automatically, no manual input needed.
+const DEFAULT_TELEGRAM_CHANNELS = [
+  'hentaivault',
+  'hentai18plus',
+  'animehentai',
+  'hentaimix',
+  'hentai3d',
+  'hentaiuncensored',
+  'hentaicosplay',
+  'hentaiparody',
+  'hentaipov',
+  'hentaiarchive',
+];
+
+// Pre-configured Terabox public share links – content loads automatically, no manual input needed.
+const DEFAULT_TERABOX_LINKS = [
+  'https://terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ',
+];
+
 const isRequestCanceledError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') {
     return typeof err === 'string' && /cancel(?:ed|led)|abort/i.test(err);
@@ -141,6 +157,7 @@ export const AdultVaultScreen = ({
 
   const [verifying, setVerifying] = useState(true);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [vipKey, setVipKey] = useState<string | null>(null);
   const [requireKeyEachTime, setRequireKeyState] = useState(false);
 
   const [tab, setTab] = useState<VaultTab>('videos');
@@ -166,17 +183,13 @@ export const AdultVaultScreen = ({
   const [telegramStored, setTelegramStored] = useState<string[]>([]);
   const [telegramItems, setTelegramItems] = useState<VipExtraItem[]>([]);
   const [telegramErrors, setTelegramErrors] = useState<string[]>([]);
-  const [telegramInput, setTelegramInput] = useState('');
   const [telegramLoading, setTelegramLoading] = useState(false);
-  const [telegramAdding, setTelegramAdding] = useState(false);
 
   const [teraboxLinks, setTeraboxLinks] = useState<string[]>([]);
   const [teraboxStored, setTeraboxStored] = useState<string[]>([]);
   const [teraboxItems, setTeraboxItems] = useState<VipExtraItem[]>([]);
   const [teraboxErrors, setTeraboxErrors] = useState<string[]>([]);
-  const [teraboxInput, setTeraboxInput] = useState('');
   const [teraboxLoading, setTeraboxLoading] = useState(false);
-  const [teraboxAdding, setTeraboxAdding] = useState(false);
 
   const [refreshingLocalTab, setRefreshingLocalTab] = useState<VaultTab | null>(null);
   const [refreshCycle, setRefreshCycle] = useState(0);
@@ -196,8 +209,6 @@ export const AdultVaultScreen = ({
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const telegramLoadedRef = useRef(false);
-  const teraboxLoadedRef = useRef(false);
 
   useEffect(() => {
     isFocusedRef.current = isFocused;
@@ -300,14 +311,20 @@ export const AdultVaultScreen = ({
     try {
       const sources = await loadVipExtraSources();
       if (!mountedRef.current) return;
-      setTelegramChannels(sources.telegramChannels);
+      // Merge admin-configured channels with hardcoded defaults so content is ready-to-play.
+      const adminChannels = sources.telegramChannels;
+      const allChannels = [
+        ...DEFAULT_TELEGRAM_CHANNELS,
+        ...adminChannels.filter((c) => !DEFAULT_TELEGRAM_CHANNELS.includes(c)),
+      ];
+      setTelegramChannels(allChannels);
       setTelegramStored(sources.telegramStored);
-      if (sources.telegramChannels.length === 0) {
+      if (allChannels.length === 0) {
         setTelegramItems([]);
         setTelegramErrors([]);
         return;
       }
-      const feed = await loadTelegramFeed(sources.telegramChannels);
+      const feed = await loadTelegramFeed(allChannels);
       if (!mountedRef.current) return;
       setTelegramItems(feed.items);
       setTelegramErrors(feed.errors);
@@ -327,14 +344,20 @@ export const AdultVaultScreen = ({
     try {
       const sources = await loadVipExtraSources();
       if (!mountedRef.current) return;
-      setTeraboxLinks(sources.teraboxLinks);
+      // Merge admin-configured links with hardcoded defaults so content is ready-to-play.
+      const adminLinks = sources.teraboxLinks;
+      const allLinks = [
+        ...DEFAULT_TERABOX_LINKS,
+        ...adminLinks.filter((l) => !DEFAULT_TERABOX_LINKS.includes(l)),
+      ];
+      setTeraboxLinks(allLinks);
       setTeraboxStored(sources.teraboxStored);
-      if (sources.teraboxLinks.length === 0) {
+      if (allLinks.length === 0) {
         setTeraboxItems([]);
         setTeraboxErrors([]);
         return;
       }
-      const feed = await loadTeraboxFeed(sources.teraboxLinks);
+      const feed = await loadTeraboxFeed(allLinks);
       if (!mountedRef.current) return;
       setTeraboxItems(feed.items);
       setTeraboxErrors(feed.errors);
@@ -351,9 +374,10 @@ export const AdultVaultScreen = ({
     setVerifying(true);
     setError(null);
     try {
-      const [verdict, lockPref] = await Promise.all([
+      const [verdict, lockPref, storedKey] = await Promise.all([
         validateVipAccess(),
         getVipRequireKeyEachTime(),
+        getStoredVipKey(),
       ]);
       if (!mountedRef.current) return;
       if (!verdict.active) {
@@ -364,6 +388,7 @@ export const AdultVaultScreen = ({
         return;
       }
       setExpiresAt(verdict.expiresAt);
+      setVipKey(storedKey);
       setRequireKeyState(lockPref);
     } catch {
       if (mountedRef.current && isFocusedRef.current) {
@@ -389,6 +414,14 @@ export const AdultVaultScreen = ({
     };
   }, [verifyAndInit]);
 
+  // Load Telegram and Terabox content automatically on init so it's ready-to-play
+  // and merged into the main video feed alongside regular categories.
+  useEffect(() => {
+    if (verifying) return;
+    void loadTelegramSection();
+    void loadTeraboxSection();
+  }, [verifying, loadTelegramSection, loadTeraboxSection]);
+
   useEffect(() => {
     if (verifying || tab !== 'videos') return;
     const timer = setTimeout(
@@ -401,14 +434,12 @@ export const AdultVaultScreen = ({
   }, [verifying, tab, query, selectedCategory, sortOrder, loadVideosPage]);
 
   useEffect(() => {
-    if (verifying || tab !== 'telegram' || telegramLoadedRef.current) return;
-    telegramLoadedRef.current = true;
+    if (verifying || tab !== 'telegram') return;
     void loadTelegramSection();
   }, [verifying, tab, loadTelegramSection]);
 
   useEffect(() => {
-    if (verifying || tab !== 'terabox' || teraboxLoadedRef.current) return;
-    teraboxLoadedRef.current = true;
+    if (verifying || tab !== 'terabox') return;
     void loadTeraboxSection();
   }, [verifying, tab, loadTeraboxSection]);
 
@@ -514,78 +545,6 @@ export const AdultVaultScreen = ({
     refreshingLocalTab,
     showInlineNotice,
   ]);
-
-  const handleAddTelegramChannel = useCallback(async () => {
-    const raw = telegramInput.trim();
-    if (!raw || telegramAdding || telegramLoading) return;
-    setTelegramAdding(true);
-    try {
-      const nextStored = await addStoredTelegramChannel(raw);
-      if (!mountedRef.current) return;
-      setTelegramStored(nextStored);
-      setTelegramInput('');
-      await loadTelegramSection();
-      showInlineNotice('Telegram channel added.');
-    } catch (e) {
-      showInlineNotice(e instanceof Error ? e.message : 'Could not add channel.');
-    } finally {
-      if (mountedRef.current) setTelegramAdding(false);
-    }
-  }, [telegramInput, telegramAdding, telegramLoading, loadTelegramSection, showInlineNotice]);
-
-  const handleRemoveTelegramChannel = useCallback(
-    async (channel: string) => {
-      if (telegramAdding || telegramLoading) return;
-      setTelegramAdding(true);
-      try {
-        await removeStoredTelegramChannel(channel);
-        if (!mountedRef.current) return;
-        await loadTelegramSection();
-        showInlineNotice(`Removed @${channel}.`);
-      } catch {
-        showInlineNotice('Could not remove channel.');
-      } finally {
-        if (mountedRef.current) setTelegramAdding(false);
-      }
-    },
-    [telegramAdding, telegramLoading, loadTelegramSection, showInlineNotice],
-  );
-
-  const handleAddTeraboxLink = useCallback(async () => {
-    const raw = teraboxInput.trim();
-    if (!raw || teraboxAdding || teraboxLoading) return;
-    setTeraboxAdding(true);
-    try {
-      const nextStored = await addStoredTeraboxLink(raw);
-      if (!mountedRef.current) return;
-      setTeraboxStored(nextStored);
-      setTeraboxInput('');
-      await loadTeraboxSection();
-      showInlineNotice('Terabox link added.');
-    } catch (e) {
-      showInlineNotice(e instanceof Error ? e.message : 'Could not add Terabox link.');
-    } finally {
-      if (mountedRef.current) setTeraboxAdding(false);
-    }
-  }, [teraboxInput, teraboxAdding, teraboxLoading, loadTeraboxSection, showInlineNotice]);
-
-  const handleRemoveTeraboxLink = useCallback(
-    async (url: string) => {
-      if (teraboxAdding || teraboxLoading) return;
-      setTeraboxAdding(true);
-      try {
-        await removeStoredTeraboxLink(url);
-        if (!mountedRef.current) return;
-        await loadTeraboxSection();
-        showInlineNotice('Terabox link removed.');
-      } catch {
-        showInlineNotice('Could not remove Terabox link.');
-      } finally {
-        if (mountedRef.current) setTeraboxAdding(false);
-      }
-    },
-    [teraboxAdding, teraboxLoading, loadTeraboxSection, showInlineNotice],
-  );
 
   const handleRequestDownload = async (video: AdultVideoItem) => {
     if (resolvingId) return;
@@ -693,6 +652,39 @@ export const AdultVaultScreen = ({
     );
   }, [teraboxItems, query]);
 
+  const extraItemToVideoItem = (item: VipExtraItem): AdultVideoItem => ({
+    id: item.id,
+    title: item.title,
+    thumbUrl: item.thumbUrl ?? '',
+    durationSec: 0,
+    durationLabel: item.durationLabel ?? '0:00',
+    views: item.views ?? 0,
+    rating: '4.0',
+    tags: [],
+    embedUrl: item.streamUrl ?? '',
+  });
+
+  // Merge Telegram/Terabox extra items into the main video feed so they appear
+  // alongside regular categories like milf, etc. - no manual links required.
+  const mergedVideos = useMemo(() => {
+    const extraAsVideos: AdultVideoItem[] = [
+      ...telegramItems.map(extraItemToVideoItem),
+      ...teraboxItems.map(extraItemToVideoItem),
+    ];
+    const seen = new Set(videos.map((v) => v.id));
+    return [...videos, ...extraAsVideos.filter((v) => !seen.has(v.id))];
+  }, [videos, telegramItems, teraboxItems]);
+
+  const displayedVideos = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return mergedVideos;
+    return mergedVideos.filter(
+      (v) =>
+        v.title.toLowerCase().includes(q) ||
+        v.tags.some((t) => t.toLowerCase().includes(q)),
+    );
+  }, [mergedVideos, query]);
+
   const renderVideoCard = useCallback(
     ({ item }: { item: AdultVideoItem }) => {
       const isBusy = resolvingId === item.id;
@@ -773,6 +765,7 @@ export const AdultVaultScreen = ({
                   <Text
                     size="2xs"
                     bold
+                    numberOfLines={1}
                     style={{ color: isSaved ? '#34D399' : '#FFFFFF' }}
                   >
                     {isSaved ? 'Saved' : 'Save'}
@@ -862,21 +855,6 @@ export const AdultVaultScreen = ({
     [sortOrder, selectedCategory, query],
   );
 
-  const sectionTitle =
-    tab === 'videos'
-      ? query.trim()
-        ? `Results for “${query.trim()}”`
-        : selectedCategory.label
-      : tab === 'favorites'
-        ? 'VIP Favorites'
-        : tab === 'streams'
-          ? streamsTitle
-          : tab === 'telegram'
-            ? 'Telegram Channels'
-            : tab === 'terabox'
-              ? 'Terabox Shares'
-              : 'VIP Downloads';
-
   const activeRefreshing =
     tab === 'videos'
       ? refreshing
@@ -917,30 +895,25 @@ export const AdultVaultScreen = ({
                 </Text>
               </View>
             </HStack>
+            {vipKey ? (
+              <Text size="2xs" style={{ color: '#9CA3AF', maxWidth: 200 }}>
+                VIP Key: {vipKey}
+              </Text>
+            ) : null}
             {expiresAt ? (
               <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                Valid until {new Date(expiresAt).toLocaleDateString()} · Zero data logged
+                Expires {new Date(expiresAt).toLocaleDateString()}
               </Text>
-            ) : (
-              <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                Private mode · Zero data logged
-              </Text>
-            )}
+            ) : null}
           </VStack>
         </HStack>
 
-        <HStack space="xs" className="items-center">
-          <Pressable onPress={() => setTermsOpen(true)} style={styles.privacyBtn} hitSlop={8}>
+        <HStack space="xs" className="items-center" style={{ position: 'absolute', right: 16, top: 12 }}>
+          <Pressable onPress={() => setTermsOpen(true)} hitSlop={8} style={styles.topRightIconBtn}>
             <ShieldCheck size={14} color="#34D399" />
-            <Text size="2xs" bold style={{ color: '#34D399' }}>
-              Privacy
-            </Text>
           </Pressable>
-          <Pressable onPress={() => navigation.goBack()} style={styles.lockBtn}>
-            <Lock size={14} color="#FFFFFF" />
-            <Text size="xs" bold className="text-white">
-              Lock
-            </Text>
+          <Pressable hitSlop={8} style={styles.topRightIconBtn}>
+            <Key size={14} color="#FBBF24" />
           </Pressable>
         </HStack>
       </HStack>
@@ -978,7 +951,16 @@ export const AdultVaultScreen = ({
           <Pressable onPress={() => setQuery('')} hitSlop={10}>
             <X size={16} color="#9CA3AF" />
           </Pressable>
-        ) : null}
+        ) : (
+          <Pressable
+            onPress={() => void handleRefreshActiveSection()}
+            disabled={activeRefreshing}
+            hitSlop={10}
+            style={styles.searchRefreshBtn}
+          >
+            <RefreshCw size={16} color={activeRefreshing ? '#9CA3AF' : '#E50914'} />
+          </Pressable>
+        )}
       </View>
 
       <ScrollView
@@ -1012,23 +994,7 @@ export const AdultVaultScreen = ({
         })}
       </ScrollView>
 
-      <View style={styles.sectionBar}>
-        <Text size="xs" bold numberOfLines={1} className="text-white" style={{ flex: 1 }}>
-          {sectionTitle}
-        </Text>
-        <Pressable
-          onPress={() => void handleRefreshActiveSection()}
-          disabled={activeRefreshing}
-          style={[styles.refreshBtn, activeRefreshing && { opacity: 0.7 }]}
-          accessibilityRole="button"
-          accessibilityLabel={`Refresh ${sectionTitle}`}
-        >
-          <RefreshCw size={13} color="#FFFFFF" />
-          <Text size="2xs" bold className="text-white">
-            {activeRefreshing ? 'Refreshing…' : 'Refresh'}
-          </Text>
-        </Pressable>
-      </View>
+
 
       {actionNotice ? (
         <View style={styles.noticeBanner}>
@@ -1072,7 +1038,7 @@ export const AdultVaultScreen = ({
           ) : (
             <FlatList
               key={`grid-${cols}-${isFocused ? 'focused' : 'idle'}`}
-              data={videos}
+              data={displayedVideos}
               keyExtractor={(item) => item.id}
               numColumns={cols}
               ListHeaderComponent={feedHeader}
@@ -1191,64 +1157,8 @@ export const AdultVaultScreen = ({
                 </Text>
               </HStack>
               <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
-                Add public Telegram channels like @channelname. Their video posts play privately inside the app.
+                Video posts from public Telegram channels play privately inside the app. Content loads automatically — no manual links needed.
               </Text>
-              <HStack space="sm" className="items-center" style={{ marginTop: 10 }}>
-                <TextInput
-                  value={telegramInput}
-                  onChangeText={setTelegramInput}
-                  placeholder="@channel or t.me/channel"
-                  placeholderTextColor="#6B7280"
-                  style={styles.sourceInput}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  returnKeyType="done"
-                  onSubmitEditing={() => void handleAddTelegramChannel()}
-                />
-                <Pressable
-                  onPress={() => void handleAddTelegramChannel()}
-                  disabled={!telegramInput.trim() || telegramAdding || telegramLoading}
-                  style={[
-                    styles.sourceAddBtn,
-                    (!telegramInput.trim() || telegramAdding || telegramLoading) && { opacity: 0.55 },
-                  ]}
-                >
-                  {telegramAdding ? (
-                    <ActivityIndicator size="small" color="#FFFFFF" />
-                  ) : (
-                    <Plus size={14} color="#FFFFFF" />
-                  )}
-                  <Text size="2xs" bold className="text-white">
-                    Add
-                  </Text>
-                </Pressable>
-              </HStack>
-              {telegramChannels.length > 0 ? (
-                <View style={styles.channelChipsWrap}>
-                  {telegramChannels.map((channel) => {
-                    const removable = telegramStored.some(
-                      (stored) => stored.toLowerCase() === channel.toLowerCase(),
-                    );
-                    return (
-                      <View key={channel} style={styles.channelChip}>
-                        <Send size={11} color="#34D399" />
-                        <Text size="2xs" style={{ color: '#E5E7EB' }}>
-                          @{channel}
-                        </Text>
-                        {removable ? (
-                          <Pressable
-                            onPress={() => void handleRemoveTelegramChannel(channel)}
-                            hitSlop={8}
-                            disabled={telegramAdding || telegramLoading}
-                          >
-                            <X size={12} color="#9CA3AF" />
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
               {telegramErrors.length > 0 ? (
                 <View style={{ marginTop: 8, gap: 3 }}>
                   {telegramErrors.slice(0, 3).map((err, idx) => (
@@ -1325,62 +1235,8 @@ export const AdultVaultScreen = ({
                 </Text>
               </HStack>
               <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
-                Paste a public Terabox share link. The app resolves the videos and plays them privately without ad pages.
+                Videos from public Terabox shares resolve and play privately inside the app — no ad pages, no manual links needed.
               </Text>
-              <HStack space="sm" className="items-center" style={{ marginTop: 10 }}>
-                <TextInput
-                  value={teraboxInput}
-                  onChangeText={setTeraboxInput}
-                  placeholder="https://terabox.com/s/..."
-                  placeholderTextColor="#6B7280"
-                  style={styles.sourceInput}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  returnKeyType="done"
-                  onSubmitEditing={() => void handleAddTeraboxLink()}
-                />
-                <Pressable
-                  onPress={() => void handleAddTeraboxLink()}
-                  disabled={!teraboxInput.trim() || teraboxAdding || teraboxLoading}
-                  style={[
-                    styles.sourceAddBtn,
-                    (!teraboxInput.trim() || teraboxAdding || teraboxLoading) && { opacity: 0.55 },
-                  ]}
-                >
-                  {teraboxAdding ? (
-                    <ActivityIndicator size="small" color="#FFFFFF" />
-                  ) : (
-                    <Plus size={14} color="#FFFFFF" />
-                  )}
-                  <Text size="2xs" bold className="text-white">
-                    Add
-                  </Text>
-                </Pressable>
-              </HStack>
-              {teraboxLinks.length > 0 ? (
-                <View style={styles.channelChipsWrap}>
-                  {teraboxLinks.map((link) => {
-                    const removable = teraboxStored.includes(link);
-                    return (
-                      <View key={link} style={styles.channelChip}>
-                        <Link2 size={11} color="#38BDF8" />
-                        <Text size="2xs" numberOfLines={1} style={{ color: '#E5E7EB', maxWidth: 190 }}>
-                          {shortTeraboxLink(link)}
-                        </Text>
-                        {removable ? (
-                          <Pressable
-                            onPress={() => void handleRemoveTeraboxLink(link)}
-                            hitSlop={8}
-                            disabled={teraboxAdding || teraboxLoading}
-                          >
-                            <X size={12} color="#9CA3AF" />
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
               {teraboxErrors.length > 0 ? (
                 <View style={{ marginTop: 8, gap: 3 }}>
                   {teraboxErrors.slice(0, 3).map((err, idx) => (
@@ -1404,12 +1260,10 @@ export const AdultVaultScreen = ({
               <View style={styles.emptyBox}>
                 <Cloud size={28} color="#6B7280" />
                 <Text size="sm" bold className="text-white mt-3">
-                  {teraboxLinks.length === 0 ? 'No Terabox links yet' : 'No Terabox videos found'}
+                  No Terabox videos found
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                  {teraboxLinks.length === 0
-                    ? 'Paste a public Terabox share link above to list its video files here.'
-                    : 'Use Refresh to try the links again, or add another share link.'}
+                  Use Refresh to try the links again.
                 </Text>
               </View>
             )
@@ -1699,8 +1553,25 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#262632',
     borderRadius: 12,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     height: 42,
+  },
+  searchRefreshBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(229,9,20,0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  topRightIconBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 6,
   },
   searchInput: {
     flex: 1,

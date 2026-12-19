@@ -14,6 +14,7 @@ import { getMonotonicUptimeMs } from '@/src/utils/apkIntegrity';
 import { vipKeyDocId } from './vipKeyFormat';
 
 const VIP_CACHE_KEY = 'streamz.vipSession.v1';
+const VIP_KEY_STORAGE_KEY = 'streamz.vipKey.v1';
 const VIP_REQUIRE_KEY_EACH_TIME_KEY = 'streamz.vipRequireKeyEachTime.v1';
 const VIP_OFFLINE_GRACE_MS = 24 * 3_600_000;
 
@@ -30,6 +31,23 @@ export async function setVipRequireKeyEachTime(enabled: boolean): Promise<void> 
   await AsyncStorage.setItem(VIP_REQUIRE_KEY_EACH_TIME_KEY, enabled ? '1' : '0').catch(
     () => undefined,
   );
+}
+
+export async function getStoredVipKey(): Promise<string | null> {
+  try {
+    const raw = await SecureStore.getItemAsync(VIP_KEY_STORAGE_KEY);
+    return raw ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveVipKey(rawKey: string): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(VIP_KEY_STORAGE_KEY, rawKey);
+  } catch {
+    // Do not downgrade to plaintext on failure.
+  }
 }
 
 export type VipActivateCode =
@@ -91,6 +109,7 @@ async function saveCachedVip(record: CachedVipRecord): Promise<void> {
 export async function clearCachedVipSession(): Promise<void> {
   await Promise.all([
     SecureStore.deleteItemAsync(VIP_CACHE_KEY).catch(() => undefined),
+    SecureStore.deleteItemAsync(VIP_KEY_STORAGE_KEY).catch(() => undefined),
     AsyncStorage.removeItem(VIP_CACHE_KEY).catch(() => undefined),
   ]);
 }
@@ -192,6 +211,7 @@ export async function activateVipKey(rawKey: string): Promise<VipActivateResult>
         expiresAt: result.expiresAt,
         validatedAt: Date.now(),
       });
+      await saveVipKey(rawKey);
     }
     return result;
   } catch (e) {

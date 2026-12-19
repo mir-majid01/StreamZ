@@ -27,15 +27,7 @@ describe('AdultCatalogService', () => {
     expect(ids.size).toBe(ADULT_CATEGORIES.length);
     const labels = ADULT_CATEGORIES.map((c) => c.label);
     expect(labels).toEqual(
-      expect.arrayContaining([
-        'Hentai Mix',
-        '3D Hentai',
-        'Anime Hentai',
-        'Hentai Parody',
-        'Hentai Cosplay',
-        'Hentai POV / VR',
-        'Uncensored Hentai',
-      ]),
+      expect.arrayContaining(['Hentai 18+']),
     );
   });
 
@@ -79,20 +71,35 @@ describe('AdultCatalogService', () => {
     });
 
     const res = await fetchAdultVideos({
-      categoryQuery: '3d hentai',
+      categoryQuery: 'hentai 18+',
       order: 'top-weekly',
       page: 1,
     });
 
     expect(requested).toEqual(
       expect.arrayContaining([
+        'hentai',
         '3d hentai',
-        'hentai 3d',
-        '3d animation hentai',
+        'hentai animation',
+        'anime hentai',
+        'hentai parody',
+        'cartoon hentai',
         'sfm hentai',
         'blender hentai',
-        'game character hentai',
-        'hentai parody',
+        'hentai cosplay',
+        'cosplay hentai',
+        'cosplay adult',
+        'anime cosplay',
+        'pov hentai',
+        'hentai pov',
+        'vr hentai',
+        'first person hentai',
+        'hentai uncensored',
+        'uncensored hentai',
+        'hentai english sub',
+        'hentai rule 34',
+        'anime porn',
+        'animated adult',
       ]),
     );
     expect(requested.length).toBeGreaterThanOrEqual(6);

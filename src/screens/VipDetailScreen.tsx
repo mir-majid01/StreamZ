@@ -619,7 +619,7 @@ export const VipDetailScreen = ({
               ) : (
                 <Play size={16} color="#FFFFFF" fill="#FFFFFF" />
               )}
-              <Text size="sm" bold className="text-white">
+              <Text size="sm" bold numberOfLines={1} className="text-white">
                 Watch in Landscape
               </Text>
             </Pressable>

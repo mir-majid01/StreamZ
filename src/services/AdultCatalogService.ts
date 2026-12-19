@@ -163,21 +163,16 @@ export const ADULT_CATEGORIES: AdultCategory[] = [
   { id: 'solo', label: 'Solo', query: 'solo' },
   { id: 'asian', label: 'Asian', query: 'asian' },
   { id: 'indian', label: 'Indian / Desi', query: 'indian desi' },
-  { id: 'hentai', label: 'Hentai Mix', query: 'hentai' },
-  { id: 'hentai-3d', label: '3D Hentai', query: '3d hentai' },
-  { id: 'hentai-anime', label: 'Anime Hentai', query: 'hentai anime' },
-  { id: 'hentai-parody', label: 'Hentai Parody', query: 'hentai parody' },
-  { id: 'hentai-cosplay', label: 'Hentai Cosplay', query: 'hentai cosplay' },
-  { id: 'hentai-vr', label: 'Hentai POV / VR', query: 'pov hentai' },
-  { id: 'hentai-uncensored', label: 'Uncensored Hentai', query: 'hentai uncensored' },
+  { id: 'hentai-18plus', label: 'Hentai 18+', query: 'hentai 18+' },
 ];
 
 /**
- * The single "hentai" query used to be a narrow, mostly-static list. Each animated/3D
- * category now merges several sibling queries so the feed stays wide and rotates on refresh.
+ * A single unified "Hentai 18+" category that merges every animated / 3D / hentai query
+ * so the feed is wide and rotates on refresh. All hentai sub-categories (Mix, 3D, Anime,
+ * Parody, Cosplay, POV/VR, Uncensored) plus anime 18+ content feed into this one catalog.
  */
 const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
-  hentai: [
+  'hentai 18+': [
     'hentai',
     '3d hentai',
     'hentai animation',
@@ -186,38 +181,20 @@ const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
     'cartoon hentai',
     'sfm hentai',
     'blender hentai',
-  ],
-  '3d hentai': [
-    '3d hentai',
-    'hentai 3d',
-    '3d animation hentai',
-    'sfm hentai',
-    'blender hentai',
-    'game character hentai',
-    'hentai parody',
-  ],
-  'hentai anime': [
-    'hentai anime',
-    'anime hentai',
-    'hentai animation',
-    '2d hentai',
-    'hentai uncensored',
-    'hentai english sub',
-  ],
-  'hentai parody': [
-    'hentai parody',
-    'cartoon hentai',
-    'parody hentai',
-    'anime parody',
-    'rule 34',
-  ],
-  'hentai cosplay': ['hentai cosplay', 'cosplay hentai', 'cosplay adult', 'anime cosplay'],
-  'pov hentai': ['pov hentai', 'hentai pov', 'vr hentai', 'first person hentai'],
-  'hentai uncensored': [
+    'hentai cosplay',
+    'cosplay hentai',
+    'cosplay adult',
+    'anime cosplay',
+    'pov hentai',
+    'hentai pov',
+    'vr hentai',
+    'first person hentai',
     'hentai uncensored',
     'uncensored hentai',
     'hentai english sub',
-    'hentai animation',
+    'hentai rule 34',
+    'anime porn',
+    'animated adult',
   ],
 };
 
