@@ -138,7 +138,11 @@ export const DetailScreen = ({
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
   const privateVault = route.params.privateVault === true;
-  const isAnime = route.params.isAnime === true;
+  // Preserve the tri-state: true = anime/VIP catalog entry, false = explicitly
+  // non-anime entry, undefined = unknown (Tooniboy Hindi is allowed, mismatch
+  // handling stays non-anime). Coercing undefined to false disabled the
+  // verified Hindi provider for anime opened from Search/Home.
+  const isAnime = route.params.isAnime;
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const deviceKind = useDeviceKind();
@@ -352,7 +356,7 @@ export const DetailScreen = ({
         isAnime,
       });
     },
-    [item, navigation, privateVault],
+    [item, navigation, privateVault, isAnime],
   );
 
   const onShare = async () => {
@@ -1033,8 +1037,8 @@ export const DetailScreen = ({
   );
 
   const openSimilar = useCallback(
-    (picked: MediaItem) => navigation.push('Detail', { item: picked, privateVault }),
-    [navigation, privateVault],
+    (picked: MediaItem) => navigation.push('Detail', { item: picked, privateVault, isAnime }),
+    [navigation, privateVault, isAnime],
   );
   const playEpisode = useCallback(
     (ep: Episode) =>
@@ -1240,7 +1244,7 @@ export const DetailScreen = ({
         similarLoadingMore={similarLoadingMore}
         onLoadMoreSimilar={loadMoreSimilar}
         onPressSimilar={(picked) =>
-          navigation.push('Detail', { item: picked, privateVault })
+          navigation.push('Detail', { item: picked, privateVault, isAnime })
         }
         watchProviders={privateVault ? [] : watchProviders}
         onOpenProvider={(pid) =>

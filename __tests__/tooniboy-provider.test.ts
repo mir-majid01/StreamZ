@@ -104,7 +104,7 @@ describe('Tooniboy Hindi dub provider', () => {
     expect(DEFAULT_EXTRACTABLE_EXTRACTORS).toContain('tooniboy');
   });
 
-  it('lists a Hindi stub only for anime requests', async () => {
+  it('lists a Hindi stub unless the request is explicitly marked non-anime', async () => {
     mockFetch({});
     const anime = await StreamflixService.listSources({
       tmdbId: 1,
@@ -121,6 +121,17 @@ describe('Tooniboy Hindi dub provider', () => {
       name: 'Hindi (Tooniboy)',
     });
     expect(stub?.extractUrl).toBe(searchUrl('Naruto Shippuden', 'tv', 1, 1));
+
+    // Search/Home/History leave the tri-state flag unset; the provider must
+    // still be attempted so anime outside the catalog tab get their Hindi dub.
+    const unspecified = await StreamflixService.listSources({
+      tmdbId: 1,
+      mediaType: 'tv',
+      season: 1,
+      episode: 1,
+      title: 'Naruto Shippuden',
+    });
+    expect(unspecified.some((s) => s.extractor === 'tooniboy')).toBe(true);
 
     const movie = await StreamflixService.listSources({
       tmdbId: 550,

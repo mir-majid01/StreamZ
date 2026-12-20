@@ -175,7 +175,7 @@ export const PlayerScreen = ({
     resumeFrom,
     localSourceId,
     privateVault = false,
-    isAnime = false,
+    isAnime,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
 
