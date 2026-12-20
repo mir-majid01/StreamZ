@@ -63,6 +63,10 @@ const VIDZEE_PLAYER = 'https://player.vidzee.wtf';
 const VIDZEE_CORE = 'https://core.vidzee.wtf';
 const VIDZEE_PASS = '4f2a9c7d1e8b3a6f0d5c2e9a7b1f4d8c';
 
+// Vidrock's rotating free proxies. They are slower/less reliable than the
+// other listers and answer the manifest itself with 403 when they are spent.
+const WEAK_PRIMARY_HOST_RE = /planetaryodyssey\.xyz|ngcloud\.app/i;
+
 export const STREAMFLIX_SERVER_ID = 'streamflix';
 
 export const STREAMFLIX_PLAYBACK_HEADERS: Record<string, string> = {
@@ -348,6 +352,14 @@ const probeStreamUrl = async (
     void res.body?.cancel?.().catch(() => {});
     controller.abort();
     if (res.status === 403 || res.status === 405 || res.status === 416) {
+      // A generic 403 stays uncertain because a CDN can reject the probe's
+      // Range request while the native player still succeeds. The known weak
+      // Vidrock proxies are different: they return 403 for the manifest
+      // itself with the playback headers, and mounting that URL only burns
+      // the player's startup budget before failing over. Skip them now.
+      if (res.status === 403 && WEAK_PRIMARY_HOST_RE.test(url)) {
+        return 'dead';
+      }
       return 'uncertain';
     }
     return 'dead';
@@ -1452,9 +1464,7 @@ const listSources = async (
 
   const hasFastPrimary =
     vidrock.length >= 3 ||
-    vidrock.some(
-      (s) => !/planetaryodyssey\.xyz|ngcloud\.app/i.test(s.uri),
-    );
+    vidrock.some((s) => !WEAK_PRIMARY_HOST_RE.test(s.uri));
   const secondaryGraceMs = hasFastPrimary
     ? SECONDARY_LIST_GRACE_MS
     : WEAK_PRIMARY_SECONDARY_GRACE_MS;

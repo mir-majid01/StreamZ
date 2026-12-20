@@ -340,6 +340,32 @@ describe('StreamflixService resilience and negative caching', () => {
     ).resolves.toBe('uncertain');
   });
 
+  it('treats 403 from the known weak Vidrock proxies as dead, not uncertain', async () => {
+    global.fetch = jest.fn(async () => ({
+      ok: false,
+      status: 403,
+      body: { cancel: async () => {} },
+    })) as unknown as typeof fetch;
+
+    await expect(
+      StreamflixService.probeStreamUrl(
+        'https://planetaryodyssey.xyz/tv/abc/bigtits.m3u8',
+        {},
+      ),
+    ).resolves.toBe('dead');
+    await expect(
+      StreamflixService.probeStreamUrl(
+        'https://cdn.ngcloud.app/tv/abc/master.m3u8',
+        {},
+      ),
+    ).resolves.toBe('dead');
+    // A regular CDN's 403 is still only unproven: the player may succeed
+    // with different transport/fingerprint than Node's fetch.
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
+    ).resolves.toBe('uncertain');
+  });
+
   it('validates HLS playlist bodies and rejects dead or stalled child segments', async () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -430,7 +456,7 @@ describe('StreamflixService resilience and negative caching', () => {
     expect(player).toContain('if (opts?.persist) setActive(id);');
     expect(player).toContain('switchToServer(id, resumeFromSeconds, { persist: true });');
     expect(player).toContain('switchToServer(next.id, resumeFromSeconds);');
-    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 3');
+    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 6');
   });
 
   it('resolves Hexa and VidLink direct sources even when Vidrock fails', async () => {

@@ -133,8 +133,14 @@ const PLAYBACK_STARTUP_BUDGET_MS = 6_000;
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
 const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 16;
 
-/** How many WebView servers to race concurrently during Smart Play failover. */
-const WEBVIEW_RACE_CONCURRENCY = 3;
+/**
+ * How many WebView servers to race concurrently during Smart Play failover.
+ * All built-in embed providers race together: with only half of them mounted,
+ * a provider that resolves in ~7s could sit in the next wave behind three
+ * embeds that never emit a URL and only die on the 16s timeout. Every hidden
+ * WebView is muted, ad-blocked and removed as soon as any provider wins.
+ */
+const WEBVIEW_RACE_CONCURRENCY = 6;
 
 /**
  * How long the resolver waits for the IMDb id before listing without it.
