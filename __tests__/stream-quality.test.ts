@@ -87,6 +87,51 @@ describe('HLS variant parsing and stream quality selection', () => {
     ]);
   });
 
+  it('only advertises verified quality options, holding back unverified stubs', () => {
+    const mkSource = (overrides: Partial<StreamflixSource>): StreamflixSource => ({
+      id: 'src-1',
+      name: 'Lyra (Vidrock)',
+      kind: 'hls',
+      uri: 'https://img.example/720/index.m3u8',
+      headers: {},
+      subtitles: [],
+      extractor: 'vidrock',
+      ...overrides,
+    });
+
+    const sources: StreamflixSource[] = [
+      // Resolved (has URI): always advertised.
+      mkSource({ id: 'v-1080p', name: 'Atlas 1080p (Vidrock)', quality: '1080p', resolution: 1080, uri: 'https://mp4.example/1080.mp4' }),
+      mkSource({ id: 'v-720p', name: 'Atlas 720p (Vidrock)', quality: '720p', resolution: 720, uri: 'https://mp4.example/720.mp4' }),
+      // Extractable stub (no URI, not verified): held back.
+      mkSource({ id: 'v-480p-stub', name: 'Atlas 480p (Vidrock)', quality: '480p', resolution: 480, uri: '' }),
+    ];
+
+    // Without verification: only the two sources with URIs are advertised.
+    const unverified = buildSiblingQualitySources({
+      sources,
+      activeSourceId: 'v-1080p',
+    });
+    expect(unverified.map((o) => o.label)).toEqual(['1080p', '720p']);
+
+    // With the 480p stub verified: it joins the advertised options.
+    const verified = buildSiblingQualitySources({
+      sources,
+      activeSourceId: 'v-1080p',
+      verifiedSourceIds: ['v-480p-stub'],
+    });
+    expect(verified.map((o) => o.label)).toEqual(['1080p', '720p', '480p']);
+
+    // The active source is advertised even without a URI; sources with URIs
+    // are always advertised too.
+    const activeNoUri = buildSiblingQualitySources({
+      sources,
+      activeSourceId: 'v-480p-stub',
+    });
+    expect(activeNoUri.map((o) => o.label).sort()).toEqual(['1080p', '480p', '720p']);
+    expect(activeNoUri.find((o) => o.label === '480p')?.active).toBe(true);
+  });
+
   describe('classifyPlaylistType', () => {
     it('classifies a VOD playlist with EXT-X-ENDLIST as VOD', () => {
       const vodPlaylist = [

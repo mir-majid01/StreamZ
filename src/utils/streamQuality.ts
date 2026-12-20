@@ -132,9 +132,18 @@ export const mergeVideoVariants = (
 export const buildSiblingQualitySources = ({
   sources,
   activeSourceId,
+  verifiedSourceIds,
 }: {
   sources: readonly StreamflixSource[];
   activeSourceId?: string | null;
+  /**
+   * Source IDs whose playability has been confirmed (probe-verified or
+   * currently playing). Only verified sources are advertised as quality
+   * options: an advertised 1080p that fails extraction leaves the user on a
+   * broken switch with no explanation. Unverified sources (no URI, not in the
+   * verified set) are held back until they resolve.
+   */
+  verifiedSourceIds?: readonly string[];
 }): StreamQualitySourceOption[] => {
   if (!sources.length) return [];
   const active = activeSourceId
@@ -142,13 +151,23 @@ export const buildSiblingQualitySources = ({
     : undefined;
   const activeLang = active?.language?.trim().toLowerCase() ?? '';
   const activeFamily = active?.id.replace(/-\d+p?$/i, '') ?? '';
+  const verified = new Set(verifiedSourceIds ?? []);
 
+  // A quality option is only advertised when the source is playable now: it
+  // carries a URI (already extracted) or it is the active or probe-verified
+  // source. Unverified extractable stubs are held back.
   const candidates = sources
     .map((s) => ({
       source: s,
       resolution: inferSourceResolution(s),
     }))
-    .filter(({ resolution }) => resolution > 0);
+    .filter(
+      ({ source, resolution }) =>
+        resolution > 0 &&
+        (Boolean(source.uri) ||
+          source.id === activeSourceId ||
+          verified.has(source.id)),
+    );
 
   if (!candidates.length) return [];
 

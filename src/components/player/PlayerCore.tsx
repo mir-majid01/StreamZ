@@ -817,8 +817,12 @@ export const PlayerCore = ({
       buildSiblingQualitySources({
         sources: streamflixSources,
         activeSourceId: activeStreamflixSourceId,
+        verifiedSourceIds: [
+          ...(verifiedDubIds ?? []),
+          ...(activeStreamflixSourceId ? [activeStreamflixSourceId] : []),
+        ],
       }),
-    [streamflixSources, activeStreamflixSourceId],
+    [streamflixSources, activeStreamflixSourceId, verifiedDubIds],
   );
 
   const drawerStreamflixSources = useMemo<StreamflixSourceOption[]>(
