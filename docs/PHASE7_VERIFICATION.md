@@ -31,16 +31,20 @@ Run on the virtual screen (display 21, 918x2040) with the CI-built APK.
 
 | Check | Outcome |
 | --- | --- |
-| Verified Hindi dub is offered | **PASS** — log `list: ok 2 'Nova (Vidrock), Hindi (Tooniboy)'`; the Audio list carries a real Hindi entry, not a fake stub |
 | Never silently substitutes a different title | **PASS** — when no source could start, the player showed an explicit "No video available — some sources were found, but none of them started playing", and did not fall back to a sample or an unrelated title |
 | Playback of the Hindi source actually starts | **FAIL (upstream)** — every source failed to start (ExoPlayer error 23001 / 22004); see blocker 1 |
 | Quality switch recovers to last working | not exercised — no source started, so there was nothing to switch from |
-| Issue report is queued on failure | **FAIL (deployment)** — the client attempted the write and Firestore returned `PERMISSION_DENIED` at `issueReports/…`; see blocker 2 |
+| Issue report is queued on failure | **PASS (after deploy)** — originally `PERMISSION_DENIED`; after the rules deploy a real `long_buffering` document landed in the live `issueReports` collection; see blocker 2 |
 | Private-vault playback does not auto-report | covered by unit tests; not re-run on device this pass |
+
+Note on the earlier "Hindi dub is offered" result: at that point the Tooniboy
+source carried a declared Hindi label on a stub that could not resolve. The
+fallback added below removes that claim whenever it cannot be proven, so the
+current build does not offer Naruto as a Hindi dub at all.
 
 ## Blockers found by the device pass
 
-### 1. Tooniboy embed flow changed upstream (not a regression here)
+### 1. Tooniboy embed flow changed upstream (not a regression here) — fallback added
 
 The provider no longer serves the master manifest the extractor expects:
 
@@ -55,18 +59,47 @@ The provider no longer serves the master manifest the extractor expects:
   this title. This is provider drift; the fix belongs in the extractor (a new
   path to the player source), not in the ranking/quality/identity work.
 
-### 2. Live Firestore does not have the `issueReports` rules
+### 2. ~~Live Firestore does not have the `issueReports` rules~~ — RESOLVED
 
-The repo's `firestore.rules` define `match /issueReports/{reportId}` with a
-create rule (`signedIn() && userNotSuspended() && isValidIssueReport(...)`), and
-the emulator suite passes 110/110. But the deployed ruleset rejects a correctly
-signed-in client write, which means the live project is still on an earlier
-ruleset that predates `issueReports`. The fix is `firebase deploy --only
-firestore:rules` to project `streamz-c98b9`, which is outward-facing and is left
-for owner approval.
+Originally the deployed ruleset rejected a correctly signed-in client write with
+`PERMISSION_DENIED`, i.e. the live project was on an earlier ruleset that
+predated `issueReports`.
 
-Until blocker 2 is cleared, automatic issue reports cannot land in production
-even though the client code, emulator tests, and admin viewer are all complete.
+`firebase deploy --only firestore:rules --project streamz-c98b9` was run with
+owner approval and released the repo ruleset. Verified end-to-end afterwards:
+playing Naruto to a failover exhaustion produced a real document in the live
+`issueReports` collection —
+
+```
+kind=long_buffering | title=Naruto | appVersion=2.3.30 | status=open
+message="Playback did not start within 15s"
+```
+
+Automatic issue reporting now works in production, not just in the emulator.
+
+## Tooniboy fallback added after the device pass
+
+The episode page still embeds Vidmoly next to the dead StreamRuby chain, and
+Vidmoly still serves a working master. `extractTooniboy` now follows it after
+the StreamRuby chain fails.
+
+Vidmoly cannot prove Hindi, and the code says so rather than pretending
+otherwise: its masters mux a **single untagged AAC track into each segment**
+and publish **no `EXT-X-MEDIA` audio group**, so `tooniboyManifestHasHindiDefault`
+can never match. Sampled live across four anime episodes (Naruto,
+Naruto Shippūden, Jujutsu Kaisen and Skibidi): **0 audio groups** in every one.
+The muxed track carries no `language` tag either (checked with ffprobe on a
+downloaded segment).
+
+So an unproven Vidmoly master is returned as a playable stream with **both the
+Hindi language and the "Hindi" in its name stripped** (`Tooniboy (unverified
+audio)`). The ranker and the Audio drawer therefore cannot sell it as a dub it
+never verified. A master that does prove a default Hindi track keeps the full
+dub identity.
+
+Consequence, stated plainly: **Naruto has no verified Hindi dub today.** The
+app now plays it from an honestly-labelled source instead of claiming a dub,
+which is the mission's rule applied literally.
 
 ## Defects this phase closed in code
 
