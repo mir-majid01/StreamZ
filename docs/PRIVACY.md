@@ -23,6 +23,28 @@ external streaming servers. It collects the minimum it needs to do those three t
 | A "last active" timestamp, refreshed while the app is in the foreground | Firestore (`users.lastActiveAt`) | To show who is currently using the service. |
 | App version, and coarse app-usage events | Google Analytics for Firebase | To know which build a problem belongs to. |
 | Crash and error reports | Firebase Crashlytics, if enabled in the build | To fix crashes. |
+| Automatic playback issue reports | Firestore (`issueReports`) | To find and fix playback failures on real devices. See the next section. |
+
+## Automatic playback issue reports
+
+When playback fails while you are signed in, the app files a report so the operator can see
+what broke without asking you to reproduce it. A report is written for: no playable source was
+found, sources were listed but none started (no video), startup or mid-playback buffering
+lasted long (15 s at startup, 10 s during playback), or a selected/requested audio dub could
+not be played.
+
+Each report contains the issue kind and a short message, the title and episode identifiers,
+the source requested, your user ID, app version, device make/model/OS version and RAM, the
+network type and online/connected/reachable state (read via `expo-network`; no SSID, carrier
+identity or IP address is sent), recent in-app playback telemetry and the last few hundred
+sanitized console log lines. Log text is scrubbed for bearer tokens, JWTs, API keys and
+query-string secrets before it leaves the device. Reports are deduplicated for 15 minutes and
+never throw into playback.
+
+**Playback from the private 18+ vault is never auto-reported.** Reports are only written when
+signed in, are readable only by StreamZ staff, and the report body cannot be changed after
+submission — staff may only change its triage status and add a note. Ask the operator
+(contacts above) to delete reports tied to your user ID if you want them removed.
 
 ## What is **not** collected
 

@@ -2204,7 +2204,7 @@ export const PlayerCore = ({
   const onBuffer = useCallback(
     (e: { isBuffering?: boolean }) => {
       const buffering = Boolean(e.isBuffering);
-      recordPlaybackBufferState(buffering);
+      recordPlaybackBufferState(Boolean(e.isBuffering));
       clearLongRebufferTimer();
       if (buffering) {
         longRebufferTimerRef.current = setTimeout(() => {
