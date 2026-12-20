@@ -290,6 +290,29 @@ describe('rankSources', () => {
     ).toMatch(/AVPlayer/);
   });
 
+  it('keeps the first preferred language ahead of the second even when the second is ready now and the first needs extraction', () => {
+    const englishDirect = vidrock('vidrock-rich', 'English', {
+      subtitles: [{ label: 'English', file: 'https://v.example/en.vtt' }],
+    });
+    const tooniboyHindi = make({
+      id: 'tooniboy-hindi',
+      extractor: 'tooniboy',
+      language: 'Hindi',
+      extractUrl: 'https://tooniboy.xyz/search/all?q=title',
+    });
+
+    // A Hindi-preferring viewer must get the verified Hindi extractor first,
+    // even though the English stream already carries a URL and subtitles.
+    const hindiFirst = rankSources([englishDirect, tooniboyHindi], {
+      preferredAudioLanguages: ['hi', 'en'],
+    });
+    expect(idsOf(hindiFirst)).toEqual(['tooniboy-hindi', 'vidrock-rich']);
+
+    // The default English preference keeps the direct English stream first.
+    const englishFirst = rankSources([englishDirect, tooniboyHindi]);
+    expect(idsOf(englishFirst)).toEqual(['vidrock-rich', 'tooniboy-hindi']);
+  });
+
   it('honours a caller-supplied preference list instead of assuming English', () => {
     const tamil = vidrock('vidrock-tamil', 'Tamil');
     const english = vidrock('vidrock-english', 'English');

@@ -52,15 +52,21 @@ export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
 //
 //   readiness 200 | subtitles 120 | format 60 | prior 50  =>  430
 //
-// is the most a candidate can earn from everything *except* audio language while
-// still being playable, and the least a preferred-language match can earn is
-//   audio 300 + readiness 130 + subtitles 0 + format 20 + prior 10  =>  460.
+// Rules:
+//   - a candidate claiming the caller's first preferred language and the worst
+//     playable shape: audio 400 + 250 + readiness 130 + subtitles 0 + format 20
+//     + prior 10  =>  810;
+//   - a candidate claiming only the second preferred language and the best
+//     playable shape: audio 350 + readiness 200 + subtitles 120 + format 60
+//     + prior 50  =>  780.
 //
-// So among candidates the app can actually play, a declared preferred language
-// can never be outvoted by an undeclared one — which is the requirement, stated
-// as arithmetic rather than as a hope. (A candidate with no URL and no extraction
-// path is the one thing allowed to score lower than its language would suggest,
-// and ranking it last is correct: it cannot play.)
+// So among candidates the app can actually play, the *first* preferred language
+// can never be outvoted by a second language, an undeclared one, or a provider
+// whose URL is already in hand. (A candidate with no URL and no extraction path
+// is the one thing allowed to score lower than its language would suggest, and
+// ranking it last is correct: it cannot play.) This matters for a user who
+// chose Hindi: a verified Hindi extractor (Tooniboy) must be tried before an
+// English direct stream, even though the latter skips a network hop.
 // ---------------------------------------------------------------------------
 
 /** Media URL in hand: this candidate can be handed to the player immediately. */
@@ -77,8 +83,14 @@ const READINESS_EXTRACTABLE = 130;
 const AUDIO_PREFERRED_BASE = 400;
 /** Per position further down the preferred list, so `en` beats `hi` by 50. */
 const AUDIO_PREFERRED_STEP = 50;
-/** Floor of a preferred match; see the 430-vs-460 arithmetic above. */
+/** Floor of a preferred match. */
 const AUDIO_PREFERRED_MIN = 300;
+/**
+ * Extra weight for the first preferred language only. The step above ranks the
+ * second preferred language (350) and this bonus keeps it below the worst
+ * playable first-language source: 350 + 430 = 780 < 400 + 250 + 160 = 810.
+ */
+const AUDIO_PRIMARY_PREFERENCE_BONUS = 250;
 /** English is declared but not in the caller's preferred list. */
 const AUDIO_ANY_ENGLISH = 250;
 /** Hindi is declared but not in the caller's preferred list. */
@@ -444,16 +456,20 @@ const scoreAudio = (
   const label = languageLabelFor(code) ?? code;
   const index = preferred.indexOf(code);
   if (index >= 0) {
-    const points = Math.max(
-      AUDIO_PREFERRED_MIN,
-      AUDIO_PREFERRED_BASE - index * AUDIO_PREFERRED_STEP,
-    );
+    const points =
+      Math.max(
+        AUDIO_PREFERRED_MIN,
+        AUDIO_PREFERRED_BASE - index * AUDIO_PREFERRED_STEP,
+      ) + (index === 0 ? AUDIO_PRIMARY_PREFERENCE_BONUS : 0);
     return {
       points,
       declared: true,
       languageCode: code,
       languageLabel: `claimed ${label}`,
-      reason: `claimed ${label}: preferred #${index + 1}`,
+      reason:
+        index === 0
+          ? `claimed ${label}: preferred #1`
+          : `claimed ${label}: preferred #${index + 1}`,
     };
   }
   if (code === 'en') {

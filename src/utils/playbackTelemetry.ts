@@ -309,6 +309,12 @@ export class PlaybackTelemetry {
     this.log(`[playback] id=${session.id} rebuffer_end=${Math.round(duration)}ms`);
   }
 
+  /** Current session snapshot, or null before a session starts (never throws). */
+  peek(): PlaybackTelemetrySnapshot | null {
+    if (!this.active) return null;
+    return this.snapshot();
+  }
+
   snapshot(): PlaybackTelemetrySnapshot {
     const session = this.active;
     if (!session) {
@@ -361,6 +367,8 @@ export const recordPlaybackError = (error: unknown): void =>
   playbackTelemetry.recordError(error);
 export const recordPlaybackBufferState = (isBuffering: boolean): void =>
   playbackTelemetry.recordBufferState(isBuffering);
+export const peekPlaybackSnapshot = (): PlaybackTelemetrySnapshot | null =>
+  playbackTelemetry.peek();
 export const endPlaybackSession = (
   reason?: string,
 ): PlaybackTelemetrySnapshot | null => playbackTelemetry.end(reason);

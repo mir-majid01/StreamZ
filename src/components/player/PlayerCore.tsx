@@ -44,6 +44,7 @@ import {
   recordPlaybackBufferState,
   recordPlaybackError,
 } from '@/src/utils/playbackTelemetry';
+import { LONG_BUFFERING_REBUFFER_MS } from '@/src/utils/issueReport';
 import {
   Toast,
   ToastDescription,
@@ -242,6 +243,11 @@ interface PlayerCoreProps {
    */
   onAudioLanguageMismatch?: (claimedLanguage: string, resumeFrom: number) => void;
   /**
+   * Fired once when a mid-playback rebuffer lasts at least
+   * LONG_BUFFERING_REBUFFER_MS, so the screen can file a long-buffering issue.
+   */
+  onLongRebuffer?: (durationMs: number) => void;
+  /**
    * Expected length of this title in minutes (TMDB runtime / episode runtime).
    * When set, a stream whose reported duration is drastically shorter is
    * treated as truncated and reported via `onTruncatedStream` so the screen
@@ -353,6 +359,7 @@ export const PlayerCore = ({
   onPlayRecommendation,
   privateVault = false,
   onAudioLanguageMismatch,
+  onLongRebuffer,
   expectedRuntimeMinutes = null,
   expectedRuntimeSettled = false,
   onTruncatedStream,
@@ -507,6 +514,18 @@ export const PlayerCore = ({
   const audioMismatchFiredRef = useRef(false);
   const onAudioLanguageMismatchRef = useRef(onAudioLanguageMismatch);
   onAudioLanguageMismatchRef.current = onAudioLanguageMismatch;
+  const onLongRebufferRef = useRef(onLongRebuffer);
+  onLongRebufferRef.current = onLongRebuffer;
+  const longRebufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const clearLongRebufferTimer = useCallback(() => {
+    if (longRebufferTimerRef.current) {
+      clearTimeout(longRebufferTimerRef.current);
+      longRebufferTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearLongRebufferTimer, [clearLongRebufferTimer]);
   const audioSwitchTokenRef = useRef(0);
   const pendingAudioSwitchRef = useRef<{
     token: number;
@@ -2184,11 +2203,19 @@ export const PlayerCore = ({
 
   const onBuffer = useCallback(
     (e: { isBuffering?: boolean }) => {
-      recordPlaybackBufferState(Boolean(e.isBuffering));
+      const buffering = Boolean(e.isBuffering);
+      recordPlaybackBufferState(buffering);
+      clearLongRebufferTimer();
+      if (buffering) {
+        longRebufferTimerRef.current = setTimeout(() => {
+          longRebufferTimerRef.current = null;
+          onLongRebufferRef.current?.(LONG_BUFFERING_REBUFFER_MS);
+        }, LONG_BUFFERING_REBUFFER_MS);
+      }
       if (!partyRole) return;
-      sendParty({ type: 'buffering', buffering: !!e.isBuffering });
+      sendParty({ type: 'buffering', buffering });
     },
-    [partyRole, sendParty],
+    [partyRole, sendParty, clearLongRebufferTimer],
   );
 
   useEffect(() => {

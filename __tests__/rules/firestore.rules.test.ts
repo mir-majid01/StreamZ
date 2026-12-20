@@ -3286,3 +3286,133 @@ describe('Link$terr free 24h key compatibility & isolation', () => {
     }
   });
 });
+
+describe('automatic issue reports', () => {
+  const reportDoc = (over: Record<string, unknown> = {}) => ({
+    uid: ALICE,
+    kind: 'no_video',
+    message: 'Sources were found but none started playing',
+    title: 'Naruto Shippuden',
+    tmdbId: '31910',
+    mediaType: 'tv',
+    season: 1,
+    episode: 1,
+    sourceName: 'streamflix',
+    requestedLanguage: 'hi',
+    dedupeKey: 'no_video:31910:tv:1:1:hi',
+    createdAt: Date.now(),
+    status: 'open',
+    appVersion: '2.4.0',
+    versionCode: 20400,
+    platform: 'android',
+    platformVersion: '35',
+    device: {
+      model: 'Pixel 7',
+      manufacturer: 'Google',
+      brand: 'google',
+      osName: 'Android',
+      osVersion: '15',
+      osBuildId: 'BP2A.250101.001',
+      deviceType: 'PHONE',
+      totalMemoryMb: 8192,
+    },
+    network: { online: true, connected: true, reachable: true, type: 'WIFI' },
+    playback: '{"id":"pb_1"}',
+    playbackSummary: 'id=pb_1 stage=preparing',
+    logs: '2026-01-01T00:00:00.000Z LOG [playback] session_start',
+    extras: { tried_servers: '3', had_candidates: 'true' },
+    ...over,
+  });
+
+  it('lets a subscriber file a report about their own playback', async () => {
+    await assertSucceeds(setDoc(doc(alice(), 'issueReports', 'r1'), reportDoc()));
+    expect((await readAsAdmin('issueReports/r1')).uid).toBe(ALICE);
+  });
+
+  it('refuses anonymous writes, spoofed uids and suspended accounts', async () => {
+    await assertFails(setDoc(doc(anon(), 'issueReports', 'r1'), reportDoc()));
+    await assertFails(setDoc(doc(bob(), 'issueReports', 'r1'), reportDoc()));
+    await assertFails(setDoc(doc(alice(), 'issueReports', 'r1'), reportDoc({ uid: BOB })));
+
+    await seed('users', ALICE, { ...activationFields(ALICE, HASH_A, 'inst-alice1'), status: 'suspended' });
+    await assertFails(setDoc(doc(alice(), 'issueReports', 'r1'), reportDoc()));
+  });
+
+  it('rejects malformed, oversized and closed-on-create reports', async () => {
+    const bad: Record<string, unknown>[] = [
+      { kind: 'other' },
+      { message: '' },
+      { message: 'x'.repeat(401) },
+      { status: 'resolved' },
+      { logs: 'x'.repeat(60_001) },
+      { playback: 'x'.repeat(12_001) },
+      { extras: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, 'v'])) },
+      { device: { model: 'Pixel' } },
+      { network: { online: true } },
+      { dedupeKey: '' },
+      { unexpected: true },
+    ];
+    for (const [i, over] of bad.entries()) {
+      await assertFails(setDoc(doc(alice(), 'issueReports', `bad-${i}`), reportDoc(over)));
+    }
+    const { extras: _extras, ...missing } = reportDoc();
+    await assertFails(setDoc(doc(alice(), 'issueReports', 'missing'), missing));
+  });
+
+  it('keeps the queue hidden from other subscribers and readable by staff', async () => {
+    await seed('issueReports', 'r1', reportDoc());
+    await assertFails(getDoc(doc(bob(), 'issueReports', 'r1')));
+    await assertFails(getDoc(doc(alice(), 'issueReports', 'r1')));
+    for (const role of ['admin', 'manager', 'support']) {
+      await assertSucceeds(getDoc(doc(staff(role), 'issueReports', 'r1')));
+    }
+  });
+
+  it('lets only admins and managers triage status without editing the report body', async () => {
+    await seed('issueReports', 'r1', reportDoc());
+    const now = Date.now();
+    const triage = {
+      status: 'investigating',
+      statusNote: 'Checking Tooniboy listing',
+      updatedAt: now,
+      updatedBy: 'manager@example.com',
+    };
+    await assertSucceeds(updateDoc(doc(staff('manager'), 'issueReports', 'r1'), triage));
+    await env.withSecurityRulesDisabled(async (admin) => {
+      await setDoc(doc(admin.firestore(), 'issueReports', 'r1'), reportDoc());
+    });
+    await assertSucceeds(
+      updateDoc(doc(staff('admin'), 'issueReports', 'r1'), {
+        ...triage,
+        status: 'resolved',
+        updatedBy: 'admin@example.com',
+      }),
+    );
+
+    // Subscribers and read-only support cannot triage.
+    await assertFails(updateDoc(doc(alice(), 'issueReports', 'r1'), triage));
+    await assertFails(updateDoc(doc(staff('support'), 'issueReports', 'r1'), triage));
+
+    // Triage cannot rewrite the body, spoof the actor or send stale timestamps.
+    await assertFails(updateDoc(doc(staff('admin'), 'issueReports', 'r1'), { message: 'tampered' }));
+    await assertFails(
+      updateDoc(doc(staff('admin'), 'issueReports', 'r1'), {
+        ...triage,
+        updatedBy: 'someone@example.com',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('admin'), 'issueReports', 'r1'), {
+        ...triage,
+        updatedAt: now - 3_600_000,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(staff('admin'), 'issueReports', 'r1'), {
+        ...triage,
+        status: 'deleted',
+      }),
+    );
+    await assertFails(deleteDoc(doc(staff('admin'), 'issueReports', 'r1')));
+  });
+});

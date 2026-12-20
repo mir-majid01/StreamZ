@@ -3,8 +3,10 @@ import { registerRootComponent } from 'expo';
 import { Appearance } from 'react-native';
 import { enableFreeze } from 'react-native-screens';
 
+import { installLogCapture } from '@/src/utils/logBuffer';
 import App from './App';
 
+installLogCapture();
 mark('bundle-evaluated');
 
 // StreamZ is dark-only. Pin the scheme here, at module evaluation, before the

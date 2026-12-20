@@ -719,6 +719,89 @@ service cloud.firestore {
         && data.sessions <= 200;
     }
 
+    // Domain validator for issueReports/{reportId}: subscriber-written automatic
+    // playback issue reports. Every field is bounded so one client cannot fill
+    // Firestore; the admin app (staff) reads them and may only change triage fields.
+    function isValidIssueReport(data) {
+      return data.keys().hasOnly([
+          'uid', 'kind', 'message', 'title', 'tmdbId', 'mediaType', 'season',
+          'episode', 'sourceName', 'requestedLanguage', 'dedupeKey', 'createdAt',
+          'status', 'appVersion', 'versionCode', 'platform', 'platformVersion',
+          'device', 'network', 'playback', 'playbackSummary', 'logs', 'extras'
+        ])
+        && data.keys().hasAll([
+          'uid', 'kind', 'message', 'title', 'tmdbId', 'mediaType', 'season',
+          'episode', 'sourceName', 'requestedLanguage', 'dedupeKey', 'createdAt',
+          'status', 'appVersion', 'versionCode', 'platform', 'platformVersion',
+          'device', 'network', 'playback', 'playbackSummary', 'logs', 'extras'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.kind in ['no_video', 'long_buffering', 'unavailable_content', 'dub_failure']
+        && data.message is string
+        && data.message.size() >= 1
+        && data.message.size() <= 400
+        && data.title is string
+        && data.title.size() <= 200
+        && (data.tmdbId == null || (data.tmdbId is string && data.tmdbId.size() <= 32))
+        && (data.mediaType == null || data.mediaType in ['movie', 'tv'])
+        && (data.season == null || (data.season is int && data.season >= 0 && data.season <= 10000))
+        && (data.episode == null || (data.episode is int && data.episode >= 0 && data.episode <= 100000))
+        && (data.sourceName == null || (data.sourceName is string && data.sourceName.size() <= 120))
+        && (data.requestedLanguage == null || (data.requestedLanguage is string && data.requestedLanguage.size() <= 40))
+        && data.dedupeKey is string
+        && data.dedupeKey.size() >= 1
+        && data.dedupeKey.size() <= 160
+        && data.createdAt is int
+        && data.createdAt > 0
+        && data.createdAt <= request.time.toMillis() + 86400000
+        && data.status == 'open'
+        && data.appVersion is string
+        && data.appVersion.size() <= 40
+        && (data.versionCode == null || (data.versionCode is int && data.versionCode > 0))
+        && data.platform is string
+        && data.platform.size() <= 16
+        && data.platformVersion is string
+        && data.platformVersion.size() <= 32
+        && data.device is map
+        && data.device.keys().hasOnly([
+          'model', 'manufacturer', 'brand', 'osName', 'osVersion', 'osBuildId',
+          'deviceType', 'totalMemoryMb'
+        ])
+        && data.device.keys().hasAll([
+          'model', 'manufacturer', 'brand', 'osName', 'osVersion', 'osBuildId',
+          'deviceType', 'totalMemoryMb'
+        ])
+        && data.device.model is string && data.device.model.size() <= 80
+        && data.device.manufacturer is string && data.device.manufacturer.size() <= 60
+        && data.device.brand is string && data.device.brand.size() <= 60
+        && data.device.osName is string && data.device.osName.size() <= 24
+        && data.device.osVersion is string && data.device.osVersion.size() <= 24
+        && data.device.osBuildId is string && data.device.osBuildId.size() <= 80
+        && data.device.deviceType is string && data.device.deviceType.size() <= 24
+        && (data.device.totalMemoryMb == null
+            || (data.device.totalMemoryMb is int && data.device.totalMemoryMb > 0))
+        && data.network is map
+        && data.network.keys().hasOnly(['online', 'connected', 'reachable', 'type'])
+        && data.network.keys().hasAll(['online', 'connected', 'reachable', 'type'])
+        && data.network.online is bool
+        && data.network.connected is bool
+        && (data.network.reachable == null || data.network.reachable is bool)
+        && data.network.type is string
+        && data.network.type.size() >= 1
+        && data.network.type.size() <= 24
+        && data.playback is string
+        && data.playback.size() <= 12000
+        && data.playbackSummary is string
+        && data.playbackSummary.size() <= 600
+        && data.logs is string
+        && data.logs.size() <= 60000
+        && data.extras is map
+        && data.extras.size() <= 16;
+    }
+
     function isValidAiTimestamp(value, allowPast) {
       return (
         value is int
@@ -1492,6 +1575,37 @@ service cloud.firestore {
           || (request.resource.data.after is map && request.resource.data.after.size() <= 20)
         );
       allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------ issue reports
+
+    // Subscriber-written automatic playback issue reports. Any signed-in, non-suspended
+    // user may file a report about their own playback; only staff can read the queue, and
+    // only admins/managers can triage it (status/statusNote only — report content is
+    // immutable). Delete is denied so the queue keeps its history.
+    match /issueReports/{reportId} {
+      allow get: if isStaff();
+      allow list: if isStaff();
+
+      allow create: if signedIn()
+        && userNotSuspended()
+        && isValidIssueReport(request.resource.data);
+
+      allow update: if isKeyStaff()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'statusNote', 'updatedAt', 'updatedBy'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasAll([
+          'status', 'updatedAt', 'updatedBy'
+        ])
+        && request.resource.data.status in ['open', 'investigating', 'resolved', 'dismissed']
+        && isValidOptionalStringMax(request.resource.data, 'statusNote', 1000)
+        && request.resource.data.updatedAt is int
+        && isRecentEpochMs(request.resource.data.updatedAt)
+        && request.resource.data.updatedBy is string
+        && request.resource.data.updatedBy == request.auth.token.email;
+
+      allow delete: if false;
     }
 
     // ------------------------------------------------------------------ non-client / internal collections

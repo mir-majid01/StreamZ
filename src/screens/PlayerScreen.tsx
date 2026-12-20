@@ -41,6 +41,11 @@ import {
   recordPlaybackFailover,
   startPlaybackSession,
 } from '@/src/utils/playbackTelemetry';
+import {
+  LONG_BUFFERING_STARTUP_MS,
+  type IssueKind,
+} from '@/src/utils/issueReport';
+import { reportIssueNow } from '@/src/services/IssueReportingService';
 import { TMDBService } from '@/src/services/TMDBService';
 import { buildEmbedUrl } from '@/src/utils/streamUrl';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
@@ -78,6 +83,7 @@ import {
 } from '@/src/utils/sourceResolution';
 import {
   formatScoreBreakdown,
+  normalizeLanguageTag,
   onDemandSourceType,
   rankSources,
   type RankedSource,
@@ -222,11 +228,25 @@ export const PlayerScreen = ({
   const gateAuthorized =
     !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
   const toast = useToast();
+  const reportPlaybackIssueRef = useRef<
+    (
+      kind: IssueKind,
+      message: string,
+      opts?: {
+        requestedLanguage?: string | null;
+        extras?: Record<string, string | number | boolean | null | undefined>;
+      },
+    ) => void
+  >(() => {});
   const notifySelectedDubUnavailable = useCallback(
     (
       description = 'Trying another stream.',
       title = 'Selected audio dub unavailable',
     ) => {
+      reportPlaybackIssueRef.current(
+        'dub_failure',
+        `${title}: ${description}`,
+      );
       toast.show({
         placement: 'top',
         duration: 3200,
@@ -266,6 +286,37 @@ export const PlayerScreen = ({
   const [episode, setEpisode] = useState<number | undefined>(initialEpisode);
   const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState<string | undefined>(initialSubtitle);
+
+  // Automatic issue reports (no video, long buffering, unavailable content,
+  // dub failure). Private-vault playback is never auto-reported.
+  const reportPlaybackIssue = useCallback(
+    (
+      kind: IssueKind,
+      message: string,
+      opts?: {
+        requestedLanguage?: string | null;
+        extras?: Record<string, string | number | boolean | null | undefined>;
+      },
+    ) => {
+      if (privateVault) return;
+      const current = itemRef.current;
+      reportIssueNow({
+        kind,
+        message,
+        title: getTitle(current),
+        tmdbId: current.id,
+        mediaType: current.media_type === 'tv' ? 'tv' : 'movie',
+        season: season ?? null,
+        episode: episode ?? null,
+        sourceName: activeServerRef.current?.id ?? null,
+        requestedLanguage:
+          opts?.requestedLanguage ?? audioSettings.preferredLanguage ?? null,
+        extras: opts?.extras,
+      });
+    },
+    [audioSettings.preferredLanguage, episode, privateVault, season],
+  );
+  reportPlaybackIssueRef.current = reportPlaybackIssue;
   /**
    * Expected length of this title in minutes (TMDB runtime / episode runtime),
    * used by PlayerCore's truncated-stream guard. Null when unknown — the
@@ -533,6 +584,7 @@ export const PlayerScreen = ({
   // One secret-free telemetry session per playback target. Switching episode on
   // the same mounted screen starts a fresh session rather than blending two.
   useEffect(() => {
+    listedHadSourcesRef.current = false;
     startPlaybackSession({
       mode: directPlayback ? 'direct' : localSourceId ? 'offline' : 'stream',
       mediaType: type,
@@ -544,6 +596,53 @@ export const PlayerScreen = ({
     // Only the playback target defines the lifecycle; callback/prop churn does not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id, type, season, episode]);
+
+  // Long buffering: if the first frame still has not arrived well after the
+  // screen mounted (across failovers), report the session once.
+  useEffect(() => {
+    if (playbackConfirmed || waitingForHost || privateVault) return;
+    const timer = setTimeout(() => {
+      reportPlaybackIssue(
+        'long_buffering',
+        `Playback did not start within ${Math.round(LONG_BUFFERING_STARTUP_MS / 1000)}s`,
+        { extras: { stage: 'startup', elapsed_ms: LONG_BUFFERING_STARTUP_MS } },
+      );
+    }, LONG_BUFFERING_STARTUP_MS);
+    return () => clearTimeout(timer);
+  }, [
+    item.id,
+    type,
+    season,
+    episode,
+    playbackConfirmed,
+    waitingForHost,
+    privateVault,
+    reportPlaybackIssue,
+  ]);
+
+  // Report unrecoverable "no video" / "unavailable content" once, when the
+  // screen settles on its failure state.
+  useEffect(() => {
+    if (!noSource) return;
+    const hadSources = listedHadSourcesRef.current;
+    reportPlaybackIssue(
+      hadSources ? 'no_video' : 'unavailable_content',
+      hadSources
+        ? 'Sources were found for this title but none started playing'
+        : 'No playable source was found for this title',
+      {
+        extras: {
+          had_candidates: hadSources,
+          tried_servers: triedServerIds.size,
+          last_failure: lastFailure?.reason ?? 'none',
+          smart_play: smartPlayEnabled,
+        },
+      },
+    );
+    // Report once per failed target/source attempt; refs capture the latest
+    // failure details without making this effect re-run mid-resolution.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noSource, item.id, season, episode]);
 
   useEffect(() => {
     if (gateAuthorized) markPlayback('config_ready');
@@ -783,6 +882,9 @@ export const PlayerScreen = ({
     key: string;
     sources: StreamflixSource[];
   } | null>(null);
+  // Whether the current target ever produced at least one candidate; used to
+  // tell "nothing exists for this title" from "sources existed but none played".
+  const listedHadSourcesRef = useRef(false);
   const triedStreamflixIdsRef = useRef<Set<string>>(new Set());
   const [triedStreamflixIds, setTriedStreamflixIds] = useState<Set<string>>(
     new Set(),
@@ -991,7 +1093,10 @@ export const PlayerScreen = ({
         markPlayback('ranking_done');
         const ordered = ranked.map((entry) => entry.source);
         setStreamflixSources(ordered);
-        if (ordered.length > 0) markPlayback('first_candidate');
+        if (ordered.length > 0) {
+          listedHadSourcesRef.current = true;
+          markPlayback('first_candidate');
+        }
         if (!listed.length) {
           onScrapeErrorRef.current();
           return;
@@ -1100,12 +1205,45 @@ export const PlayerScreen = ({
         const timedOutExtractors = new Set<string>();
         let fallbackUncertainDirect: StreamflixSource | null = null;
         let fallbackTimeoutDirect: StreamflixSource | null = null;
+        const preferredAudioOrder = buildPreferredAudioOrder(
+          audioSettings.preferredLanguage,
+        );
+        const primaryPreferredLanguage = preferredAudioOrder[0];
+        const preferPrimaryAudio =
+          Boolean(primaryPreferredLanguage) &&
+          primaryPreferredLanguage !== 'en';
         let cursor = 0;
         markPlayback('resolution_start');
 
         while (cursor < order.length) {
           if (cancelled || resolvedRef.current) return;
           const current = order[cursor];
+
+          // A user who explicitly picked a non-English language (Hindi, Tamil…)
+          // wants that audio, not just any stream that starts fastest. When the
+          // top-ranked candidate is an extractor that claims that language, give
+          // it the full patient budget before falling back: extraction on a
+          // multi-hop Hindi provider (Tooniboy: search → episode → Ruby → /dl →
+          // master playlist) routinely takes longer than the 5s first-contact
+          // probe. Anything else keeps the fast-first schedule.
+          if (
+            cursor === 0 &&
+            preferPrimaryAudio &&
+            !current.uri &&
+            normalizeLanguageTag(current.language) ===
+              primaryPreferredLanguage &&
+            !timedOutExtractors.has(current.extractor) &&
+            !StreamflixService.isExtractorUnavailable(current.extractor)
+          ) {
+            const outcome = await tryCandidate(
+              current,
+              budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+              true,
+            );
+            if (outcome === 'stop') return;
+            cursor += 1;
+            continue;
+          }
 
           if (current.uri) {
             if (
@@ -1870,6 +2008,17 @@ export const PlayerScreen = ({
     }
   }, [activeStreamflixSourceId]);
 
+  const handleLongRebuffer = useCallback(
+    (durationMs: number) => {
+      reportPlaybackIssue(
+        'long_buffering',
+        `Playback buffered for ${Math.round(durationMs / 1000)}s`,
+        { extras: { stage: 'rebuffer', buffered_ms: durationMs } },
+      );
+    },
+    [reportPlaybackIssue],
+  );
+
   // For anime and VIP hentai, a claimed audio-language mismatch must never
   // auto-switch sources. Preserve the active player session and surface a
   // clear notice instead. Genuine playback-error and truncated-stream
@@ -1880,6 +2029,14 @@ export const PlayerScreen = ({
       if (playingDownloaded || directPlayback) return;
       if (isAnime) {
         recordPlaybackFailover('audio_mismatch_anime_ignored');
+        reportPlaybackIssue(
+          'dub_failure',
+          `${claimedLanguage} audio not available on current stream`,
+          {
+            requestedLanguage: claimedLanguage,
+            extras: { mode: 'anime_no_auto_switch' },
+          },
+        );
         toast.show({
           placement: 'top',
           duration: 3600,
@@ -1906,6 +2063,16 @@ export const PlayerScreen = ({
           s.id !== badId &&
           !triedStreamflixIdsRef.current.has(s.id) &&
           s.language?.trim().toLowerCase() === norm,
+      );
+      reportPlaybackIssue(
+        'dub_failure',
+        alt
+          ? `${claimedLanguage} audio missing; switched to an alternate source`
+          : `${claimedLanguage} audio unavailable on this title`,
+        {
+          requestedLanguage: claimedLanguage,
+          extras: { alternate_source: Boolean(alt) },
+        },
       );
       if (alt) {
         handleSelectStreamflixSource(alt.id, resumeFrom, { failover: true });
@@ -1934,6 +2101,7 @@ export const PlayerScreen = ({
       triedStreamflixIdsRef,
       markTriedStreamflix,
       recordPlaybackFailover,
+      reportPlaybackIssue,
       toast,
     ],
   );
@@ -2413,6 +2581,7 @@ export const PlayerScreen = ({
         onPlaybackFailed={playingDownloaded || directPlayback ? undefined : handlePlaybackFailed}
         onPlaybackConfirmed={handlePlaybackConfirmed}
         onAudioLanguageMismatch={handleAudioLanguageMismatch}
+        onLongRebuffer={handleLongRebuffer}
         privateVault={privateVault}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}
