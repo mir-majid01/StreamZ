@@ -408,11 +408,12 @@ export const PlayerScreen = ({
   >(resumeFrom);
   const resolvedRef = useRef(false);
   /**
-   * Resolution epoch: bumped at the start of every resolution attempt.
-   * `finish()` rejects results from stale epochs, so a slow resolution from an
-   * earlier attempt can never overwrite a newer one.
+   * Resolution attempt epoch: bumped at the start of every resolution attempt.
+   * `finish()` rejects results from stale epochs, so a slow earlier attempt
+   * can never overwrite a newer one. Separate from the mount/unmount epoch at
+   * line ~2449 which tracks whether the screen is still mounted.
    */
-  const resolutionEpochRef = useRef(0);
+  const resolutionAttemptEpochRef = useRef(0);
   /**
    * Resolution-in-flight mutex: only one resolution attempt may commit a source
    * at a time. Prevents duplicate init and racing between failover, quality
@@ -531,7 +532,7 @@ export const PlayerScreen = ({
     (s: ReactVideoSource, epoch?: number) => {
       // Reject results from a stale resolution epoch — a slow earlier attempt
       // must not commit a source after a newer attempt has started.
-      if (epoch !== undefined && epoch !== resolutionEpochRef.current) return;
+      if (epoch !== undefined && epoch !== resolutionAttemptEpochRef.current) return;
       if (resolvedRef.current) return;
       if (resolutionInFlightRef.current) return;
       resolutionInFlightRef.current = true;
@@ -1027,8 +1028,8 @@ export const PlayerScreen = ({
     const run = async () => {
       // Capture the epoch at the start of this attempt so finish() can reject
       // results from a stale attempt (started by a previous effect run).
-      const attemptEpoch = resolutionEpochRef.current + 1;
-      resolutionEpochRef.current = attemptEpoch;
+      const attemptEpoch = resolutionAttemptEpochRef.current + 1;
+      resolutionAttemptEpochRef.current = attemptEpoch;
       if (resolutionInFlightRef.current) return;
       resolutionInFlightRef.current = true;
 

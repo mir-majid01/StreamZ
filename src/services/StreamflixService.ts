@@ -1418,19 +1418,28 @@ const stripTitleDecoration = (normalized: string): string =>
     .replace(/\s+/g, ' ')
     .trim();
 
-const tooniboyTitleScore = (wanted: string, candidate: string): number => {
-  const a = normalizeTitleWords(wanted);
-  const b = normalizeTitleWords(candidate);
-  if (!a || !b) return 0;
-
+export const tooniboyTitleScore = (wanted: string, candidate: string): number => {
   const wantedYear = extractYear(wanted);
   const candidateYear = extractYear(candidate);
+
+  // Strip year tokens before normalization so 'Naruto' and 'Naruto (2002)'
+  // reduce to the same base title 'naruto' for comparison.
+  const withoutYear = (t: string) => t.replace(YEAR_TOKEN, ' ');
+  const a = normalizeTitleWords(withoutYear(wanted));
+  const b = normalizeTitleWords(withoutYear(candidate));
+  if (!a || !b) return 0;
 
   // If both titles carry a year and they differ, this is a remake or a
   // different title entirely — reject rather than playing the wrong movie.
   if (wantedYear != null && candidateYear != null && wantedYear !== candidateYear) return 0;
 
-  if (a === b) return 100;
+  if (a === b) {
+    // Same base title: same year → exact match; one side has a year →
+    // ambiguous (can't confirm it's the same title); neither → exact.
+    if (wantedYear != null && candidateYear != null) return 100;
+    if ((wantedYear != null) !== (candidateYear != null)) return 60;
+    return 100;
+  }
   const strippedA = stripTitleDecoration(a);
   const strippedB = stripTitleDecoration(b);
   if (strippedA && strippedB && strippedA === strippedB) {

@@ -90,7 +90,7 @@ const AUDIO_PREFERRED_MIN = 300;
  * second preferred language (350) and this bonus keeps it below the worst
  * playable first-language source: 350 + 430 = 780 < 400 + 250 + 160 = 810.
  */
-const AUDIO_PRIMARY_PREFERENCE_BONUS = 250;
+export const AUDIO_PRIMARY_PREFERENCE_BONUS = 250;
 /** English is declared but not in the caller's preferred list. */
 const AUDIO_ANY_ENGLISH = 250;
 /** Hindi is declared but not in the caller's preferred list. */
