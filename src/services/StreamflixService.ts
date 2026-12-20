@@ -1727,7 +1727,16 @@ const extractTooniboy = async (
         ) ?? [],
       ),
     ).slice(0, 2);
-    if (!rubyUrls.length) continue;
+    // Vidmoly serves a plain `sources` list on the same episode page and is
+    // followed only after the StreamRuby chain fails (see below).
+    const vidmolyUrls = Array.from(
+      new Set(
+        pageHtml.match(
+          /https?:\/\/(?:www\.)?vidmoly\.(?:to|net|me)\/embed-[A-Za-z0-9]+\.html/g,
+        ) ?? [],
+      ),
+    ).slice(0, 2);
+    if (!rubyUrls.length && !vidmolyUrls.length) continue;
 
     for (const rubyUrl of rubyUrls) {
       let rubyRes: Response;
@@ -1845,6 +1854,104 @@ const extractTooniboy = async (
         subtitles,
         ...(resolution
           ? { resolution, quality: `${resolution}p` }
+          : {}),
+      };
+    }
+
+    // StreamRuby's embed no longer yields a master (the /dl endpoint returns a
+    // share interstitial), and Vidmoly on the same page still does. Vidmoly's
+    // masters usually carry no HLS audio groups, so we must NOT inherit the
+    // source's declared Hindi: the returned language is whatever the manifest
+    // proves. A manifest with a default Hindi track is claimed Hindi; one
+    // without is left unlabelled so it is never advertised as a dub.
+    for (const vidmolyUrl of vidmolyUrls) {
+      let vmRes: Response;
+      try {
+        vmRes = await streamflixFetch(
+          vidmolyUrl,
+          {
+            headers: {
+              Accept:
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              Referer: episodeUrl,
+            },
+          },
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        continue;
+      }
+      if (!vmRes.ok) continue;
+      const vmHtml = (await vmRes.text()).replace(/\\\//g, '/');
+      const vmFile =
+        /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(vmHtml)?.[1]?.trim() ||
+        /https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/.exec(vmHtml)?.[0] ||
+        '';
+      if (!vmFile || !/^https?:\/\//i.test(vmFile)) continue;
+
+      const vmOrigin = originOfUrl(vmRes.url || vidmolyUrl) || 'https://vidmoly.net';
+      const vmHeaders: Record<string, string> = {
+        Referer: `${vmOrigin}/`,
+        'User-Agent': USER_AGENT,
+      };
+      let vmMasterRes: Response;
+      try {
+        vmMasterRes = await streamflixFetch(
+          vmFile,
+          {
+            headers: {
+              Accept: 'application/vnd.apple.mpegurl,*/*',
+              ...vmHeaders,
+            },
+          },
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        continue;
+      }
+      if (!vmMasterRes.ok) continue;
+      const vmManifest = await vmMasterRes.text();
+      if (!vmManifest.includes('#EXTM3U')) continue;
+
+      const provenHindi = tooniboyManifestHasHindiDefault(vmManifest);
+      if (!provenHindi) {
+        // This source exists to supply the Hindi dub. A Vidmoly master with no
+        // Hindi track cannot stand in for it: returning it would either keep
+        // the stub's Hindi claim (a fake dub) or resolve to a non-dub stream
+        // the user did not ask for. Try the next candidate instead.
+        log('tooniboy: vidmoly has no Hindi track', shortUrl(vmFile));
+        continue;
+      }
+
+      let vmResolution: number | undefined;
+      const vmResRe = /RESOLUTION=(\d+)x(\d+)/g;
+      let vmMatch: RegExpExecArray | null;
+      while ((vmMatch = vmResRe.exec(vmManifest))) {
+        const height = Number(vmMatch[2]);
+        if (
+          Number.isFinite(height) &&
+          height > 0 &&
+          (vmResolution == null || height > vmResolution)
+        ) {
+          vmResolution = height;
+        }
+      }
+
+      log('tooniboy: vidmoly', 'verified Hindi', shortUrl(vmFile));
+      return {
+        ...source,
+        uri: vmFile,
+        kind: 'hls',
+        // Reaching here means the manifest has a default Hindi audio track.
+        language: 'Hindi',
+        headers: vmHeaders,
+        subtitles: parseTooniboySubtitles(vmHtml),
+        ...(vmResolution
+          ? { resolution: vmResolution, quality: `${vmResolution}p` }
           : {}),
       };
     }

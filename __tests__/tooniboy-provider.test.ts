@@ -46,6 +46,17 @@ jwplayer("vplayer").setup({
 });
 </script>`;
 
+// What rubystm.com/dl actually returns today: a share/registration interstitial
+// with no `sources` block and no m3u8.
+const RUBY_INTERSTITIAL = `<html><body>
+<input type="checkbox" name="sr-earn-mode">
+<a href="https://streamruby.com/?op=registration">Sign up</a>
+</body></html>`;
+
+const VIDMOLY_HTML = `<script>jwplayer("v").setup({
+  sources: [{file:"https://vid.example/master.m3u8"}]
+});</script>`;
+
 type MockRoute = (url: string, init?: RequestInit) => unknown;
 
 const mockFetch = (routes: Record<string, MockRoute>) => {
@@ -187,5 +198,62 @@ describe('Tooniboy Hindi dub provider', () => {
     // Search is always called; fallback direct-URL attempts may add more calls
     // when no series candidate exists, but all fail without a match.
     expect(fetchMock).toHaveBeenCalled();
+  });
+
+  describe('Vidmoly fallback when the StreamRuby chain yields no master', () => {
+    const episodeWith = (embeds: string) =>
+      htmlRoute(`<a data-src="${embeds}">x</a>`);
+
+    const vidmolyRoutes = (master: string) => ({
+      ...happyRoutes(master),
+      '/episode/naruto-shippuden-1x1/': episodeWith(
+        'https://rubystm.com/e/xoqjn1xk4pkj.html https://vidmoly.net/embed-abc123.html',
+      ),
+      'nuvorel.top/dl': htmlRoute(RUBY_INTERSTITIAL),
+      'vidmoly.net/embed-abc123.html': () =>
+        textResponse(VIDMOLY_HTML, 'https://vidmoly.net/embed-abc123.html'),
+      'vid.example/master.m3u8': () =>
+        textResponse(master, 'https://vid.example/master.m3u8'),
+    });
+
+    it('follows Vidmoly and claims Hindi when the manifest proves it', async () => {
+      mockFetch(vidmolyRoutes(HINDI_MASTER));
+      const resolved = await StreamflixService.resolveSource(
+        tooniboySource('Naruto Shippuden'),
+      );
+      expect(resolved).toMatchObject({
+        uri: 'https://vid.example/master.m3u8',
+        kind: 'hls',
+        language: 'Hindi',
+        quality: '1080p',
+        resolution: 1080,
+      });
+    });
+
+    it('never claims Hindi for a Vidmoly master with no Hindi track', async () => {
+      mockFetch(vidmolyRoutes(ENGLISH_ONLY_MASTER));
+      const resolved = await StreamflixService.resolveSource(
+        tooniboySource('Naruto Shippuden'),
+      );
+      // No fake dub: a master without a Hindi track cannot stand in for the
+      // Hindi source, so nothing is resolved rather than mislabelled.
+      expect(resolved).toBeNull();
+    });
+
+    it('returns nothing when neither StreamRuby nor Vidmoly yields a master', async () => {
+      mockFetch({
+        ...happyRoutes(ENGLISH_ONLY_MASTER),
+        '/episode/naruto-shippuden-1x1/': episodeWith(
+          'https://rubystm.com/e/xoqjn1xk4pkj.html https://vidmoly.net/embed-abc123.html',
+        ),
+        'nuvorel.top/dl': htmlRoute(RUBY_INTERSTITIAL),
+        'vidmoly.net/embed-abc123.html': () =>
+          textResponse('<html>no sources here</html>', 'https://vidmoly.net/embed-abc123.html'),
+      });
+      const resolved = await StreamflixService.resolveSource(
+        tooniboySource('Naruto Shippuden'),
+      );
+      expect(resolved).toBeNull();
+    });
   });
 });
