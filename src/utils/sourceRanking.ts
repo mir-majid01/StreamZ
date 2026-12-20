@@ -497,8 +497,10 @@ const scoreAudio = (
       points: AUDIO_ANY_ENGLISH,
       declared: true,
       languageCode: code,
-      languageLabel: `claimed ${label}`,
-      reason: 'claimed English, outside the preferred list',
+      languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
+      reason: isVerified
+        ? 'claimed English, outside the preferred list'
+        : 'claimed English, outside the preferred list — not probe-verified',
     };
   }
   if (code === 'hi') {
@@ -506,16 +508,20 @@ const scoreAudio = (
       points: AUDIO_ANY_HINDI,
       declared: true,
       languageCode: code,
-      languageLabel: `claimed ${label}`,
-      reason: 'claimed Hindi, outside the preferred list',
+      languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
+      reason: isVerified
+        ? 'claimed Hindi, outside the preferred list'
+        : 'claimed Hindi, outside the preferred list — not probe-verified',
     };
   }
   return {
     points: AUDIO_DECLARED_OTHER,
     declared: true,
     languageCode: code,
-    languageLabel: `claimed ${label}`,
-    reason: `claimed ${label}: not a preferred language`,
+    languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
+    reason: isVerified
+      ? `claimed ${label}: not a preferred language`
+      : `claimed ${label}: not a preferred language — not probe-verified`,
   };
 };
 

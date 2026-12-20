@@ -157,10 +157,14 @@ describe('rankSources', () => {
       verifiedSourceIds: ['vidzee-hindi'],
     });
     // Verified Hindi (probe-verified) gets the primary bonus and leads.
-    expect(idsOf(ranked).slice(0, 2)).toEqual([
-      'vidzee-hindi',
-      'vidrock-verified-en',
-    ]);
+    // Both English direct streams tie on score and are separated only by id
+    // order, so assert the invariant: verified Hindi first, and the two
+    // English direct streams hold the next slots.
+    const top = idsOf(ranked).slice(0, 3);
+    expect(top[0]).toBe('vidzee-hindi');
+    expect(new Set(top.slice(1))).toEqual(
+      new Set(['vidrock-orion', 'vidrock-verified-en']),
+    );
     // The breakdown should say "verified" for the promoted source.
     const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
     expect(hindiEntry.score.audio.languageLabel).toBe('claimed Hindi');
