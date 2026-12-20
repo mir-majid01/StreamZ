@@ -938,6 +938,7 @@ export const PlayerScreen = ({
                     title: getTitle(currentItem),
                     year,
                     imdbId: imdbIdForListingRef.current,
+                    isAnime,
                   },
                   signal,
                 ),
@@ -1406,6 +1407,7 @@ export const PlayerScreen = ({
     season,
     episode,
     year,
+    isAnime,
     // Deliberately not `imdbId` or mutable `activeServer`/`item` refs: an unrelated
     // background server refresh or late IMDb enrichment must not cancel the active attempt.
     preferredStreamflixSourceId,
@@ -1551,6 +1553,7 @@ export const PlayerScreen = ({
             title: getTitle(item),
             year,
             imdbId: imdbIdForListingRef.current,
+            isAnime,
           };
           const listed = await StreamflixService.listSources(
             req,
@@ -1647,6 +1650,7 @@ export const PlayerScreen = ({
     season,
     episode,
     year,
+    isAnime,
   ]);
 
   // A stream that DID resolve but then failed to actually play (403,

@@ -62,6 +62,9 @@ const VIDEASY_DEC = `${ENC_DEC_API}/dec-videasy`;
 const VIDZEE_PLAYER = 'https://player.vidzee.wtf';
 const VIDZEE_CORE = 'https://core.vidzee.wtf';
 const VIDZEE_PASS = '4f2a9c7d1e8b3a6f0d5c2e9a7b1f4d8c';
+const TOONIBOY_ORIGIN = 'https://tooniboy.xyz';
+const TOONIBOY_SEARCH_TIMEOUT_MS = 3200;
+const TOONIBOY_PAGE_TIMEOUT_MS = 3600;
 
 // Vidrock's rotating free proxies. They are slower/less reliable than the
 // other listers and answer the manifest itself with 403 when they are spent.
@@ -83,6 +86,8 @@ export interface StreamflixResolveRequest {
   title?: string;
   year?: string;
   imdbId?: string | null;
+  /** True only for anime catalogue items; gates the Hindi dub provider. */
+  isAnime?: boolean;
 }
 
 export interface StreamflixSubtitle {
@@ -109,6 +114,7 @@ export interface StreamflixSource {
     | 'meowtv'
     | 'videasy'
     | 'vidzee'
+    | 'tooniboy'
     | 'flixquest';
   extractUrl?: string;
   /** Additional dub/quality candidates discovered when extracting this entry. */
@@ -1385,6 +1391,401 @@ const extractMeowTv = async (
   };
 };
 
+const TOONIBOY_TITLE_NOISE =
+  /\b(?:hindi|dub|dubbed|fan|720p|1080p|480p|360p)\b/g;
+
+const normalizeTitleWords = (value: string): string =>
+  value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+const stripTitleDecoration = (normalized: string): string =>
+  normalized
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(TOONIBOY_TITLE_NOISE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const tooniboyTitleScore = (wanted: string, candidate: string): number => {
+  const a = normalizeTitleWords(wanted);
+  const b = normalizeTitleWords(candidate);
+  if (!a || !b) return 0;
+  if (a === b) return 100;
+  const strippedA = stripTitleDecoration(a);
+  const strippedB = stripTitleDecoration(b);
+  if (strippedA && strippedB && strippedA === strippedB) return 85;
+  return 0;
+};
+
+const originOfUrl = (url: string): string => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+};
+
+const listTooniboy = (req: StreamflixResolveRequest): StreamflixSource[] => {
+  if (req.isAnime === false) return [];
+  const title = req.title?.trim();
+  if (!title) return [];
+  if (
+    req.mediaType === 'tv' &&
+    (req.season == null || req.episode == null)
+  ) {
+    return [];
+  }
+  const params = new URLSearchParams();
+  params.set('q', title);
+  params.set('mediaType', req.mediaType);
+  if (req.season != null) params.set('season', String(req.season));
+  if (req.episode != null) params.set('episode', String(req.episode));
+  return [
+    {
+      id: 'tooniboy-hindi',
+      name: 'Hindi (Tooniboy)',
+      language: 'Hindi',
+      kind: 'hls',
+      uri: '',
+      headers: {
+        Referer: `${TOONIBOY_ORIGIN}/`,
+        'User-Agent': USER_AGENT,
+      },
+      subtitles: [],
+      extractor: 'tooniboy',
+      extractUrl: `${TOONIBOY_ORIGIN}/search/all?${params.toString()}`,
+    },
+  ];
+};
+
+const fetchTooniboyText = async (
+  url: string,
+  referer: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ text: string; finalUrl: string; origin: string } | null> => {
+  const res = await streamflixFetch(
+    url,
+    {
+      headers: {
+        Accept:
+          'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        Referer: referer,
+      },
+    },
+    timeoutMs,
+    signal,
+  );
+  if (!res.ok) return null;
+  const text = await res.text();
+  const finalUrl = res.url || url;
+  return { text, finalUrl, origin: originOfUrl(finalUrl) || originOfUrl(url) };
+};
+
+const findTooniboyEpisodeUrl = (
+  html: string,
+  season: number,
+  episode: number,
+): string => {
+  const suffix = `-${season}x${episode}/`;
+  const re = /href="(\/episode\/[^"#?]+)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html))) {
+    if (match[1].endsWith(suffix)) return `${TOONIBOY_ORIGIN}${match[1]}`;
+  }
+  return '';
+};
+
+const tooniboyManifestHasHindiDefault = (manifest: string): boolean => {
+  const audioLines = manifest
+    .split(/\r?\n/)
+    .filter((line) => /^#EXT-X-MEDIA:TYPE=AUDIO/i.test(line));
+  if (!audioLines.length) return false;
+  const isHindi = (line: string) =>
+    /LANGUAGE\s*=\s*"(?:hi|hin)(?:[-_][^"]*)?"/i.test(line) ||
+    /NAME\s*=\s*"[^"]*(?:हिन्दी|हिंदी|hindi)/i.test(line);
+  const hindi = audioLines.find(isHindi);
+  if (!hindi) return false;
+  if (/DEFAULT\s*=\s*YES/i.test(hindi)) return true;
+  const anotherDefault = audioLines.some(
+    (line) => line !== hindi && /DEFAULT\s*=\s*YES/i.test(line),
+  );
+  return !anotherDefault && /AUTOSELECT\s*=\s*YES/i.test(hindi);
+};
+
+const parseTooniboySubtitles = (html: string): StreamflixSubtitle[] => {
+  const out: StreamflixSubtitle[] = [];
+  const objects =
+    html.match(/\{[^{}]*kind\s*:\s*["']captions["'][^{}]*\}/g) ?? [];
+  for (const obj of objects) {
+    const file = /file\s*:\s*["']([^"']+)["']/.exec(obj)?.[1]?.trim();
+    if (!file || !/^https?:\/\//i.test(file)) continue;
+    const label =
+      /label\s*:\s*["']([^"']+)["']/.exec(obj)?.[1]?.trim() || 'Subtitles';
+    out.push({ label, file });
+  }
+  return out;
+};
+
+const extractTooniboy = async (
+  source: StreamflixSource,
+  signal?: AbortSignal,
+): Promise<StreamflixSource | null> => {
+  if (!source.extractUrl) return null;
+  let params: URLSearchParams;
+  try {
+    params = new URL(source.extractUrl).searchParams;
+  } catch {
+    return null;
+  }
+  const query = params.get('q')?.trim() || '';
+  const mediaType = params.get('mediaType') === 'movie' ? 'movie' : 'tv';
+  const season = Number(params.get('season') ?? 1);
+  const episode = Number(params.get('episode') ?? 1);
+  if (!query) return null;
+  if (
+    mediaType === 'tv' &&
+    (!Number.isFinite(season) || !Number.isFinite(episode))
+  ) {
+    return null;
+  }
+
+  log('tooniboy: search', query, mediaType, season, episode);
+  const searchParams = new URLSearchParams();
+  searchParams.set('q', query);
+  const search = await fetchTooniboyText(
+    `${TOONIBOY_ORIGIN}/search/all?${searchParams.toString()}`,
+    `${TOONIBOY_ORIGIN}/`,
+    TOONIBOY_SEARCH_TIMEOUT_MS,
+    signal,
+  );
+  if (!search) return null;
+  let rows: Array<{ title?: string; type?: string; url?: string }> = [];
+  try {
+    const parsed = JSON.parse(search.text) as {
+      data?: Array<{ title?: string; type?: string; url?: string }>;
+    };
+    rows = Array.isArray(parsed.data) ? parsed.data : [];
+  } catch {
+    return null;
+  }
+  const wantedType = mediaType === 'movie' ? 'movie' : 'series';
+  const candidates = rows
+    .map((row, index) => ({
+      row,
+      index,
+      score: tooniboyTitleScore(query, row.title || ''),
+    }))
+    .filter(
+      (entry) =>
+        entry.score > 0 &&
+        entry.row.type === wantedType &&
+        typeof entry.row.url === 'string' &&
+        entry.row.url.length > 0,
+    )
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const aHindi = /hindi/i.test(a.row.url || '') ? 1 : 0;
+      const bHindi = /hindi/i.test(b.row.url || '') ? 1 : 0;
+      if (bHindi !== aHindi) return bHindi - aHindi;
+      return a.index - b.index;
+    })
+    .slice(0, 2);
+  if (!candidates.length) return null;
+
+  for (const candidate of candidates) {
+    const relativeUrl = candidate.row.url || '';
+    const slug = relativeUrl
+      .replace(/^\/?(?:series|movies)\//, '')
+      .replace(/\/+$/, '')
+      .split(/[?#]/)[0];
+    if (!slug) continue;
+
+    let episodeUrl = '';
+    if (mediaType === 'movie') {
+      episodeUrl = /^https?:\/\//i.test(relativeUrl)
+        ? relativeUrl
+        : `${TOONIBOY_ORIGIN}${relativeUrl.startsWith('/') ? '' : '/'}${relativeUrl}`;
+    } else {
+      const seasonPage = await fetchTooniboyText(
+        `${TOONIBOY_ORIGIN}/series/${slug}/season/${season}`,
+        `${TOONIBOY_ORIGIN}/`,
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+      if (seasonPage) {
+        episodeUrl = findTooniboyEpisodeUrl(
+          seasonPage.text,
+          season,
+          episode,
+        );
+      }
+      if (!episodeUrl) {
+        const seriesPage = await fetchTooniboyText(
+          `${TOONIBOY_ORIGIN}/series/${slug}`,
+          `${TOONIBOY_ORIGIN}/`,
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+        if (seriesPage) {
+          episodeUrl = findTooniboyEpisodeUrl(
+            seriesPage.text,
+            season,
+            episode,
+          );
+        }
+      }
+      if (!episodeUrl) {
+        const baseSlug = slug.replace(/-hindi-dub$/i, '');
+        episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${season}x${episode}/`;
+      }
+    }
+    if (!episodeUrl) continue;
+
+    const episodePage = await fetchTooniboyText(
+      episodeUrl,
+      `${TOONIBOY_ORIGIN}/`,
+      TOONIBOY_PAGE_TIMEOUT_MS,
+      signal,
+    );
+    if (!episodePage) continue;
+    const pageHtml = episodePage.text.replace(/\\\//g, '/');
+    const rubyUrls = Array.from(
+      new Set(
+        pageHtml.match(
+          /https?:\/\/(?:www\.)?(?:rubystm\.com|nuvorel\.top)\/e\/[A-Za-z0-9]+\.html/g,
+        ) ?? [],
+      ),
+    ).slice(0, 2);
+    if (!rubyUrls.length) continue;
+
+    for (const rubyUrl of rubyUrls) {
+      let rubyRes: Response;
+      try {
+        rubyRes = await streamflixFetch(
+          rubyUrl,
+          {
+            headers: {
+              Accept:
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              Referer: episodeUrl,
+            },
+          },
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        continue;
+      }
+      if (!rubyRes.ok) continue;
+      await rubyRes.text().catch(() => '');
+      const rubyFinal = rubyRes.url || rubyUrl;
+      const rubyOrigin = originOfUrl(rubyFinal) || originOfUrl(rubyUrl);
+      if (!rubyOrigin) continue;
+      const code =
+        /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyFinal)?.[1] ??
+        /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyUrl)?.[1] ??
+        '';
+      if (!code) continue;
+
+      let dlRes: Response;
+      try {
+        dlRes = await streamflixFetch(
+          `${rubyOrigin}/dl`,
+          {
+            method: 'POST',
+            headers: {
+              Accept:
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Origin: rubyOrigin,
+              Referer: rubyFinal,
+            },
+            body: `op=embed&file_code=${encodeURIComponent(code)}&auto=1&referer=${encodeURIComponent(`${TOONIBOY_ORIGIN}/`)}`,
+          },
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        continue;
+      }
+      if (!dlRes.ok) continue;
+      const dlHtml = (await dlRes.text()).replace(/\\\//g, '/');
+      const fileMatch =
+        /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(dlHtml);
+      const masterUrl =
+        fileMatch?.[1]?.trim() ||
+        /https?:\/\/[^"'\s<>]+master\.m3u8[^"'\s<>]*/.exec(dlHtml)?.[0] ||
+        '';
+      if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) continue;
+
+      const streamHeaders: Record<string, string> = {
+        Referer: `${rubyOrigin}/`,
+        Origin: rubyOrigin,
+        'User-Agent': USER_AGENT,
+      };
+      let masterRes: Response;
+      try {
+        masterRes = await streamflixFetch(
+          masterUrl,
+          {
+            headers: {
+              Accept: 'application/vnd.apple.mpegurl,*/*',
+              ...streamHeaders,
+            },
+          },
+          TOONIBOY_PAGE_TIMEOUT_MS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        continue;
+      }
+      if (!masterRes.ok) continue;
+      const manifest = await masterRes.text();
+      if (!manifest.includes('#EXTM3U')) continue;
+      if (!tooniboyManifestHasHindiDefault(manifest)) {
+        log('tooniboy: no default Hindi audio', shortUrl(masterUrl));
+        continue;
+      }
+
+      let resolution: number | undefined;
+      const resRe = /RESOLUTION=(\d+)x(\d+)/g;
+      let resMatch: RegExpExecArray | null;
+      while ((resMatch = resRe.exec(manifest))) {
+        const height = Number(resMatch[2]);
+        if (
+          Number.isFinite(height) &&
+          height > 0 &&
+          (resolution == null || height > resolution)
+        ) {
+          resolution = height;
+        }
+      }
+      const subtitles = parseTooniboySubtitles(dlHtml);
+      log('tooniboy: ok', query, `${season}x${episode}`, shortUrl(masterUrl));
+      return {
+        ...source,
+        uri: masterUrl,
+        kind: 'hls',
+        language: 'Hindi',
+        headers: streamHeaders,
+        subtitles,
+        ...(resolution
+          ? { resolution, quality: `${resolution}p` }
+          : {}),
+      };
+    }
+  }
+  return null;
+};
+
 const safeList = async (
   label: string,
   fn: () => Promise<StreamflixSource[]>,
@@ -1487,7 +1888,16 @@ const listSources = async (
   const meowtv = isExtractorUnavailable('meowtv') ? [] : listMeowTv(req);
   const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
   const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
-  const sources = [...vidrock, ...hexa, ...vidlink, ...meowtv, ...videasy, ...vidzee];
+  const tooniboy = listTooniboy(req);
+  const sources = [
+    ...vidrock,
+    ...hexa,
+    ...vidlink,
+    ...meowtv,
+    ...videasy,
+    ...vidzee,
+    ...tooniboy,
+  ];
   log(
     'list: ok',
     sources.length,
@@ -1628,6 +2038,9 @@ const resolveSource = async (
       return await extractVideasy(source, signal, fallbackImdbId);
     }
     if (source.extractor === 'vidzee') return await extractVidzee(source, signal);
+    if (source.extractor === 'tooniboy') {
+      return await extractTooniboy(source, signal);
+    }
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw error;
     log('resolveSource: error', source.name, error instanceof Error ? error.message : error);

@@ -41,6 +41,7 @@ export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
   'meowtv',
   'videasy',
   'vidzee',
+  'tooniboy',
 ];
 
 // ---------------------------------------------------------------------------
@@ -161,6 +162,10 @@ const EXTRACTOR_PRIORS: Record<string, { points: number; reason: string }> = {
   vidzee: {
     points: 20,
     reason: 'lists no URL and no subtitles; extraction adds a key fetch plus a per-server decrypt',
+  },
+  tooniboy: {
+    points: 22,
+    reason: 'lists no URL; extraction searches the Hindi catalogue, resolves a Ruby embed and verifies a default Hindi HLS audio track',
   },
 };
 /** Anything we have never seen: no structural information, so no credit either way. */

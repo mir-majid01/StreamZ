@@ -47,6 +47,7 @@ export const DownloadResolverHost = () => {
           episode: req.episode,
           title: req.title,
           imdbId: req.imdbId,
+          isAnime: req.isAnime,
         }).then((resolved) => {
           if (!resolved) throw new Error('Streamflix: no stream found');
           return {

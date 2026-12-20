@@ -123,6 +123,8 @@ export interface ResolveRequest {
   /** Raw show/movie title. */
   title?: string;
   imdbId?: string | null;
+  /** True only for anime catalogue items; lets the Hindi provider resolve. */
+  isAnime?: boolean;
 }
 
 export interface ResolvedStream {
