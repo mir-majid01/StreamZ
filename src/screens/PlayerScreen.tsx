@@ -1596,12 +1596,17 @@ export const PlayerScreen = ({
           for (const v of verified) {
             byId.set(v.id, { ...(byId.get(v.id) ?? {}), ...v });
           }
-          // Prune dead unverified Vidzee stubs once probing finishes so users
-          // never tap a broken 404 dub entry.
+          // Prune every dead declared-language stub once probing finishes so
+          // users never tap a broken dub entry (MeowTV/Vidzee advertise hardcoded
+          // Hindi/regional servers even when the provider has no stream for this
+          // title). Non-language extractors like Videasy keep their empty-URI
+          // stubs because they are regular playback sources, not dub claims.
           return Array.from(byId.values()).filter(
             (s) =>
               s.id === activeStreamflixSourceId ||
-              !(s.extractor === 'vidzee' && !s.uri && !verifiedIds.has(s.id)),
+              !s.language?.trim() ||
+              Boolean(s.uri) ||
+              verifiedIds.has(s.id),
           );
         };
         if (usingStreamflix) {

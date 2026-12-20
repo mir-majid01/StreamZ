@@ -573,18 +573,30 @@ export const DetailScreen = ({
               timeoutMs: 6000,
             })
               .then((verified) => {
-                if (cancelled || !verified.length) return;
-                setVerifiedDownloadSourceIds((prev) => {
-                  const next = new Set(prev);
-                  for (const v of verified) next.add(v.id);
-                  return next;
-                });
+                if (cancelled || controller.signal.aborted) return;
+                if (verified.length) {
+                  setVerifiedDownloadSourceIds((prev) => {
+                    const next = new Set(prev);
+                    for (const v of verified) next.add(v.id);
+                    return next;
+                  });
+                }
                 setDownloadStreamflixSources((prev) => {
                   const byId = new Map(prev.map((s) => [s.id, s]));
                   for (const v of verified) {
                     byId.set(v.id, { ...(byId.get(v.id) ?? {}), ...v });
                   }
-                  return Array.from(byId.values());
+                  const verifiedIds = new Set(verified.map((v) => v.id));
+                  // Drop dead declared-language stubs (MeowTV/Vidzee hardcode
+                  // Hindi/regional servers) that failed to verify, matching the
+                  // player's dub picker so downloads do not advertise fake dubs.
+                  return Array.from(byId.values()).filter(
+                    (s) =>
+                      s.id === resolvedDownloadSourceIdRef.current ||
+                      !s.language?.trim() ||
+                      Boolean(s.uri) ||
+                      verifiedIds.has(s.id),
+                  );
                 });
               })
               .catch(() => {});

@@ -237,6 +237,53 @@ describe('dub probing separates unverified from verified', () => {
     const verified = await StreamflixService.probeLanguageDubs([hindiDub]);
     expect(verified.map((s) => s.id)).toEqual(['dub-hi']);
   });
+
+  it('treats a dead MeowTV Hindi stub (HTTP 410) as unverified', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/streams/ticket')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ticket: 'ticket-1' }),
+        };
+      }
+      if ((init?.method ?? 'GET') === 'GET') {
+        return { ok: false, status: 410 };
+      }
+      return { ok: false, status: 500 };
+    }) as unknown as typeof fetch;
+    const verified = await StreamflixService.probeLanguageDubs([
+      {
+        id: 'meowtv-hindi',
+        name: 'Hindi (MeowTV)',
+        language: 'Hindi',
+        kind: 'hls',
+        uri: '',
+        headers: {},
+        subtitles: [],
+        extractor: 'meowtv',
+        extractUrl: 'https://api.meowtv.ru/streams/tv/65733/1/1?s=hindi',
+      },
+    ]);
+    expect(verified).toEqual([]);
+  });
+
+  it('hides dead declared-language stubs from player and download pickers', () => {
+    const drawer = read('src/components/player/PlayerSettingsDrawer.tsx');
+    const screen = read('src/screens/PlayerScreen.tsx');
+    const detail = read('src/screens/DetailScreen.tsx');
+    // Dub rows require probe/playback evidence (or are the active stream).
+    expect(drawer).toContain('(s.verified || s.id === activeStreamflixSourceId)');
+    expect(drawer).toContain('No verified language dubs found for this title.');
+    // Background probing prunes every unverified empty-URI language stub,
+    // not just Vidzee.
+    expect(screen).not.toContain(
+      "s.extractor === 'vidzee' && !s.uri && !verifiedIds.has(s.id)",
+    );
+    expect(screen).toContain('!s.language?.trim() ||');
+    expect(detail).toContain('!s.language?.trim() ||');
+  });
 });
 
 describe('PlayerCore wiring for confirmed switching and stale guards', () => {

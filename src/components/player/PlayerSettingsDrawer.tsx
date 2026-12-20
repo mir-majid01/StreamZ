@@ -272,8 +272,13 @@ export const PlayerSettingsDrawer = ({
   );
   const activeSourceName =
     activeSource?.name ?? streamflixSources[0]?.name ?? 'Auto';
-  const declaredDubSources = streamflixSources.filter((s) =>
-    Boolean(s.language?.trim()),
+  // A provider's language claim is only a hint until probing or playback
+  // verifies it. Never offer an unverified dub row to tap: tapping one used to
+  // show "Hindi" and then fail with "Selected audio dub unavailable".
+  const declaredDubSources = streamflixSources.filter(
+    (s) =>
+      Boolean(s.language?.trim()) &&
+      (s.verified || s.id === activeStreamflixSourceId),
   );
   const dubOptions = declaredDubSources.length
     ? activeSource && !activeSource.language?.trim()
@@ -526,7 +531,7 @@ export const PlayerSettingsDrawer = ({
                   ) : null}
                   {!dubsLoading && sortedDubOptions.length === 0 ? (
                     <Text size="xs" className="px-2 py-1 text-muted-foreground">
-                      No separate dubbed streams advertised. You can switch servers under Source.
+                      No verified language dubs found for this title. You can switch servers under Source.
                     </Text>
                   ) : null}
                 </VStack>
