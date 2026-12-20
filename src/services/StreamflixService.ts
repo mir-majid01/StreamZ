@@ -1917,15 +1917,12 @@ const extractTooniboy = async (
       const vmManifest = await vmMasterRes.text();
       if (!vmManifest.includes('#EXTM3U')) continue;
 
+      // Vidmoly muxes one untagged audio track into every segment and publishes
+      // no EXT-X-MEDIA group, so a "default Hindi track" can essentially never
+      // be proven here. An unproven master is still returned, but with the
+      // Hindi claim AND the Hindi name stripped, so it can never be presented
+      // as a dub the user did not get.
       const provenHindi = tooniboyManifestHasHindiDefault(vmManifest);
-      if (!provenHindi) {
-        // This source exists to supply the Hindi dub. A Vidmoly master with no
-        // Hindi track cannot stand in for it: returning it would either keep
-        // the stub's Hindi claim (a fake dub) or resolve to a non-dub stream
-        // the user did not ask for. Try the next candidate instead.
-        log('tooniboy: vidmoly has no Hindi track', shortUrl(vmFile));
-        continue;
-      }
 
       let vmResolution: number | undefined;
       const vmResRe = /RESOLUTION=(\d+)x(\d+)/g;
@@ -1941,15 +1938,23 @@ const extractTooniboy = async (
         }
       }
 
-      log('tooniboy: vidmoly', 'verified Hindi', shortUrl(vmFile));
+      log(
+        'tooniboy: vidmoly',
+        provenHindi ? 'verified Hindi' : 'no Hindi track (labelled as non-Hindi)',
+        shortUrl(vmFile),
+      );
       return {
         ...source,
         uri: vmFile,
         kind: 'hls',
-        // Reaching here means the manifest has a default Hindi audio track.
-        language: 'Hindi',
         headers: vmHeaders,
         subtitles: parseTooniboySubtitles(vmHtml),
+        ...(provenHindi
+          ? { language: 'Hindi' }
+          : // Drop both the language and the "Hindi" in the name: leaving
+            // either behind would let the ranker or the Audio drawer offer
+            // this stream as a dub it never proved.
+            { name: 'Tooniboy (unverified audio)', language: undefined }),
         ...(vmResolution
           ? { resolution: vmResolution, quality: `${vmResolution}p` }
           : {}),

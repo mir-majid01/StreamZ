@@ -235,9 +235,12 @@ describe('Tooniboy Hindi dub provider', () => {
       const resolved = await StreamflixService.resolveSource(
         tooniboySource('Naruto Shippuden'),
       );
-      // No fake dub: a master without a Hindi track cannot stand in for the
-      // Hindi source, so nothing is resolved rather than mislabelled.
-      expect(resolved).toBeNull();
+      // The stream is playable, so it is still returned - but it must carry
+      // neither the Hindi language nor a "Hindi" name, or the Audio drawer and
+      // the ranker would offer a dub that was never verified.
+      expect(resolved?.uri).toBe('https://vid.example/master.m3u8');
+      expect(resolved?.language).toBeUndefined();
+      expect(resolved?.name).not.toMatch(/hindi/i);
     });
 
     it('returns nothing when neither StreamRuby nor Vidmoly yields a master', async () => {
