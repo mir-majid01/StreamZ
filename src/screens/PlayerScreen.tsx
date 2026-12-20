@@ -408,6 +408,18 @@ export const PlayerScreen = ({
   >(resumeFrom);
   const resolvedRef = useRef(false);
   /**
+   * Resolution epoch: bumped at the start of every resolution attempt.
+   * `finish()` rejects results from stale epochs, so a slow resolution from an
+   * earlier attempt can never overwrite a newer one.
+   */
+  const resolutionEpochRef = useRef(0);
+  /**
+   * Resolution-in-flight mutex: only one resolution attempt may commit a source
+   * at a time. Prevents duplicate init and racing between failover, quality
+   * retry, and manual source switching.
+   */
+  const resolutionInFlightRef = useRef(false);
+  /**
    * True only once the native player has reported a real load for the source it
    * was mounted with. A URL from a host is not playback, and this is what keeps
    * those two facts apart in the UI and in the startup watchdog below.
@@ -515,12 +527,20 @@ export const PlayerScreen = ({
 
   useImmersivePlayerChrome(navigation);
 
-  const finish = useCallback((s: ReactVideoSource) => {
-    if (resolvedRef.current) return;
-    resolvedRef.current = true;
-    markPlayback('resolution_done');
-    setSource(s);
-  }, []);
+  const finish = useCallback(
+    (s: ReactVideoSource, epoch?: number) => {
+      // Reject results from a stale resolution epoch — a slow earlier attempt
+      // must not commit a source after a newer attempt has started.
+      if (epoch !== undefined && epoch !== resolutionEpochRef.current) return;
+      if (resolvedRef.current) return;
+      if (resolutionInFlightRef.current) return;
+      resolutionInFlightRef.current = true;
+      resolvedRef.current = true;
+      markPlayback('resolution_done');
+      setSource(s);
+    },
+    [],
+  );
 
   // Every source change is a fresh attempt the player has not proven yet —
   // whether it came from a first resolution, a failover, or a manual switch.
@@ -911,7 +931,7 @@ export const PlayerScreen = ({
   const year = (getReleaseDate(item) || '').split('-')[0];
 
   const playResolvedSource = useCallback(
-    (resolved: StreamflixSource) => {
+    (resolved: StreamflixSource, epoch?: number) => {
       explicitDubAttemptRef.current = null;
       const unpacked = StreamflixService.flattenAlternates([resolved]);
       if (unpacked.length > 0) {
@@ -942,11 +962,14 @@ export const PlayerScreen = ({
         !/\.(mp4|mkv|webm|mov|avi|flv|m4v|mpd)(\?|#|$)/i.test(resolved.uri)
           ? 'm3u8'
           : undefined);
-      finish({
-        uri: resolved.uri,
-        type: inferredType,
-        headers: resolved.headers ?? playbackHeadersFor(activeServer),
-      });
+      finish(
+        {
+          uri: resolved.uri,
+          type: inferredType,
+          headers: resolved.headers ?? playbackHeadersFor(activeServer),
+        },
+        epoch,
+      );
       setActiveStreamflixSourceId(resolved.id);
       setExtractorSubtitles(resolved.subtitles ?? []);
       publishHostSource(resolved.uri, resolved.kind, resolved.id);
@@ -1002,6 +1025,13 @@ export const PlayerScreen = ({
     const currentServer = activeServerRef.current;
     const currentItem = itemRef.current;
     const run = async () => {
+      // Capture the epoch at the start of this attempt so finish() can reject
+      // results from a stale attempt (started by a previous effect run).
+      const attemptEpoch = resolutionEpochRef.current + 1;
+      resolutionEpochRef.current = attemptEpoch;
+      if (resolutionInFlightRef.current) return;
+      resolutionInFlightRef.current = true;
+
       // Bounded wait for the IMDb enrichment the listing call can use. The
       // lookup settles itself at IMDB_LOOKUP_BUDGET_MS, so a black-holed TMDB
       // delays the first listing by at most that budget and a healthy one
@@ -1196,7 +1226,7 @@ export const PlayerScreen = ({
           if (cancelled || resolvedRef.current) return 'stop';
           if (resolved?.uri) {
             setTryingStreamflixSource(null);
-            playResolvedSourceRef.current(resolved);
+            playResolvedSourceRef.current(resolved, attemptEpoch);
             return 'stop';
           }
           markTriedStreamflixRef.current(candidate.id);
@@ -1323,7 +1353,7 @@ export const PlayerScreen = ({
                 }
               }
               setTryingStreamflixSource(null);
-              playResolvedSourceRef.current(race.winner.value);
+              playResolvedSourceRef.current(race.winner.value, attemptEpoch);
               const outcome = 'stop';
               if (outcome === 'stop') return;
             }
@@ -1431,7 +1461,7 @@ export const PlayerScreen = ({
           if (cancelled || resolvedRef.current) return;
           if (race.winner?.value.uri) {
             setTryingStreamflixSource(null);
-            playResolvedSourceRef.current(race.winner.value);
+            playResolvedSourceRef.current(race.winner.value, attemptEpoch);
             const outcome = 'stop';
             if (outcome === 'stop') return;
           }
@@ -1489,7 +1519,7 @@ export const PlayerScreen = ({
             );
           }
           setTryingStreamflixSource(null);
-          playResolvedSourceRef.current(directFallback);
+          playResolvedSourceRef.current(directFallback, attemptEpoch);
           return;
         }
 
