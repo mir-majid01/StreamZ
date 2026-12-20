@@ -125,13 +125,18 @@ describe('rankSources', () => {
     expect(rotated).toEqual(forward);
   });
 
-  it('puts the declared preferred languages first, English before Hindi, and both ahead of anything undeclared', () => {
+  it('ranks verified preferred languages first; unverified claims compete on technical merit', () => {
     const ranked = rankSources(pool);
     expect(DEFAULT_PREFERRED_AUDIO_LANGUAGES).toEqual(['en', 'hi']);
+    // vidrock-orion (English, has URL) leads; fq-0-auto (English subs, has URL)
+    // beats unverified vidzee-hindi because unverified claims get no
+    // preferred-language ranking priority.
     expect(idsOf(ranked).slice(0, 2)).toEqual([
       'vidrock-orion',
-      'vidzee-hindi',
+      'fq-0-auto',
     ]);
+    // Declared sources still carry language points (even unverified), while
+    // undeclared sources score zero on audio.
     const undeclared = ranked.filter((entry) => !entry.score.audio.declared);
     const declared = ranked.filter((entry) => entry.score.audio.declared);
     const worstMatch = Math.min(...declared.map((e) => e.score.audio.points));
@@ -140,13 +145,61 @@ describe('rankSources', () => {
     expect(bestUndeclared).toBe(0);
   });
 
+  it('promotes a verified preferred-language source above a verified English direct stream', () => {
+    const poolWithVerified = [
+      ...pool,
+      vidrock('vidrock-verified-en', 'English', {
+        uri: 'https://vidrock.example/verified.m3u8',
+      }),
+    ];
+    const ranked = rankSources(poolWithVerified, {
+      preferredAudioLanguages: ['hi', 'en'],
+      verifiedSourceIds: ['vidzee-hindi'],
+    });
+    // Verified Hindi (probe-verified) gets the primary bonus and leads.
+    expect(idsOf(ranked).slice(0, 2)).toEqual([
+      'vidzee-hindi',
+      'vidrock-verified-en',
+    ]);
+    // The breakdown should say "verified" for the promoted source.
+    const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
+    expect(hindiEntry.score.audio.languageLabel).toBe('claimed Hindi');
+    expect(hindiEntry.score.audio.reason).toContain('preferred #1');
+  });
+
+  it('does not promote an unverified preferred-language claim above a playable English stream', () => {
+    const ranked = rankSources(pool, {
+      preferredAudioLanguages: ['hi', 'en'],
+    });
+    // vidzee-hindi is unverified: no primary bonus, so it falls behind the
+    // English direct URL and the flixquest source with English subtitles.
+    const hindiPos = ranked.findIndex((e) => e.source.id === 'vidzee-hindi');
+    const fqPos = ranked.findIndex((e) => e.source.id === 'fq-0-auto');
+    const orionPos = ranked.findIndex((e) => e.source.id === 'vidrock-orion');
+    expect(orionPos).toBeLessThan(hindiPos);
+    expect(fqPos).toBeLessThan(hindiPos);
+    // The unverified Hindi claim is still declared (shown in UI) but unverified.
+    const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
+    expect(hindiEntry.score.audio.declared).toBe(true);
+    expect(hindiEntry.score.audio.languageLabel).toContain('unverified');
+  });
+
   it('ranks a listing that can offer English *and* Hindi above one that offers only English', () => {
     const both = idsOf(rankSources(pool));
     const englishOnly = idsOf(
       rankSources(pool.filter((s) => s.id !== 'vidzee-hindi')),
     );
-    // Both preferred languages surface ahead of anything that claims nothing.
-    expect(both.slice(0, 2)).toEqual(['vidrock-orion', 'vidzee-hindi']);
+    // Without verification, unverified claims don't get preferred priority:
+    // the English direct URL and flixquest with subs surface first.
+    expect(both.slice(0, 2)).toEqual(['vidrock-orion', 'fq-0-auto']);
+    // When vidzee-hindi IS verified, it jumps to the top for Hindi preference.
+    const hindiVerified = idsOf(
+      rankSources(pool, {
+        preferredAudioLanguages: ['hi', 'en'],
+        verifiedSourceIds: ['vidzee-hindi'],
+      }),
+    );
+    expect(hindiVerified[0]).toBe('vidzee-hindi');
     // Without a Hindi source to promote, second place falls to the source with
     // English subtitles — still not to a language the user did not ask for.
     expect(englishOnly.slice(0, 2)).toEqual(['vidrock-orion', 'fq-0-auto']);
@@ -193,8 +246,9 @@ describe('rankSources', () => {
     });
     const declaredHindi = vidzee('vidzee-hindi', 'Hindi');
 
+    // Unverified: the undeclared source with a URL beats the unverified Hindi claim.
     const ranked = rankSources([rich, declaredHindi]);
-    expect(idsOf(ranked)).toEqual(['vidzee-hindi', 'vidrock-rich']);
+    expect(idsOf(ranked)).toEqual(['vidrock-rich', 'vidzee-hindi']);
 
     const undeclared = ranked.find((e) => e.source.id === 'vidrock-rich')!;
     expect(undeclared.score.audio.points).toBe(0);
@@ -202,6 +256,12 @@ describe('rankSources', () => {
     expect(undeclared.score.audio.languageCode).toBeUndefined();
     expect(undeclared.score.audio.languageLabel).toBe('language not stated');
     expect(undeclared.score.audio.languageLabel.toLowerCase()).not.toContain('english');
+
+    // Verified: the declared preferred language leads.
+    const verifiedRanked = rankSources([rich, declaredHindi], {
+      verifiedSourceIds: ['vidzee-hindi'],
+    });
+    expect(idsOf(verifiedRanked)).toEqual(['vidzee-hindi', 'vidrock-rich']);
   });
 
   it('breaks a total tie on extractor, then on id, in code-unit order', () => {
@@ -301,27 +361,43 @@ describe('rankSources', () => {
       extractUrl: 'https://tooniboy.xyz/search/all?q=title',
     });
 
-    // A Hindi-preferring viewer must get the verified Hindi extractor first,
-    // even though the English stream already carries a URL and subtitles.
-    const hindiFirst = rankSources([englishDirect, tooniboyHindi], {
+    // Unverified: the English direct stream (URL in hand, subtitles) beats the
+    // unverified Hindi claim. Unverified provider claims get no ranking priority.
+    const englishFirst = rankSources([englishDirect, tooniboyHindi], {
       preferredAudioLanguages: ['hi', 'en'],
     });
-    expect(idsOf(hindiFirst)).toEqual(['tooniboy-hindi', 'vidrock-rich']);
-
-    // The default English preference keeps the direct English stream first.
-    const englishFirst = rankSources([englishDirect, tooniboyHindi]);
     expect(idsOf(englishFirst)).toEqual(['vidrock-rich', 'tooniboy-hindi']);
+
+    // Verified: once the Hindi extractor is probe-verified, it leads for Hindi
+    // preference even though the English stream already carries a URL.
+    const hindiFirst = rankSources([englishDirect, tooniboyHindi], {
+      preferredAudioLanguages: ['hi', 'en'],
+      verifiedSourceIds: ['tooniboy-hindi'],
+    });
+    expect(idsOf(hindiFirst)).toEqual(['tooniboy-hindi', 'vidrock-rich']);
   });
 
   it('honours a caller-supplied preference list instead of assuming English', () => {
     const tamil = vidrock('vidrock-tamil', 'Tamil');
     const english = vidrock('vidrock-english', 'English');
+    // Default preference: English wins (both unverified, English is preferred).
     expect(idsOf(rankSources([tamil, english]))).toEqual([
       'vidrock-english',
       'vidrock-tamil',
     ]);
+    // Tamil preference, both unverified: English still wins because unverified
+    // claims don't get preferred-language scoring (AUDIO_ANY_ENGLISH > AUDIO_DECLARED_OTHER).
     expect(
       idsOf(rankSources([tamil, english], { preferredAudioLanguages: ['ta', 'en'] })),
+    ).toEqual(['vidrock-english', 'vidrock-tamil']);
+    // When Tamil is verified, the user's preference is honoured.
+    expect(
+      idsOf(
+        rankSources([tamil, english], {
+          preferredAudioLanguages: ['ta', 'en'],
+          verifiedSourceIds: ['vidrock-tamil'],
+        }),
+      ),
     ).toEqual(['vidrock-tamil', 'vidrock-english']);
   });
 });

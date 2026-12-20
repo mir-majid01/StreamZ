@@ -404,6 +404,14 @@ export interface RankingContext {
   readonly platform?: string;
   /** Extractors the app can run an extraction hop for. */
   readonly extractableExtractors?: readonly string[];
+  /**
+   * Source IDs whose language claim has been probe-verified (or that are the
+   * currently playing source). Only verified sources receive the primary
+   * language preference bonus; unverified provider claims are ranked as if the
+   * language were not preferred, so a dead MeowTV Hindi stub can't outrank a
+   * playable English stream just by claiming Hindi.
+   */
+  readonly verifiedSourceIds?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -435,11 +443,13 @@ const scoreReadiness = (source: RankableSource, extractable: readonly string[]):
 const scoreAudio = (
   source: RankableSource,
   preferred: readonly string[],
+  verifiedSourceIds: readonly string[],
 ): AudioSignal => {
   const code = normalizeLanguageTag(source.language);
   const claim = String(source.language ?? '')
     .trim()
     .slice(0, 40);
+  const isVerified = verifiedSourceIds.includes(source.id);
 
   if (!code) {
     return {
@@ -455,21 +465,31 @@ const scoreAudio = (
 
   const label = languageLabelFor(code) ?? code;
   const index = preferred.indexOf(code);
-  if (index >= 0) {
+
+  // An unverified provider claim is not evidence the language is actually
+  // playable. Don't let a dead MeowTV Hindi stub outrank a verified stream
+  // just by claiming Hindi: unverified claims fall back to the non-preferred
+  // declared-language tiers (AUDIO_ANY_ENGLISH / AUDIO_ANY_HINDI /
+  // AUDIO_DECLARED_OTHER) instead of the preferred-language score.
+  const effectiveIndex = isVerified ? index : -1;
+
+  if (effectiveIndex >= 0) {
     const points =
       Math.max(
         AUDIO_PREFERRED_MIN,
-        AUDIO_PREFERRED_BASE - index * AUDIO_PREFERRED_STEP,
-      ) + (index === 0 ? AUDIO_PRIMARY_PREFERENCE_BONUS : 0);
+        AUDIO_PREFERRED_BASE - effectiveIndex * AUDIO_PREFERRED_STEP,
+      ) + (effectiveIndex === 0 ? AUDIO_PRIMARY_PREFERENCE_BONUS : 0);
     return {
       points,
       declared: true,
       languageCode: code,
-      languageLabel: `claimed ${label}`,
+      languageLabel: isVerified
+        ? `claimed ${label}`
+        : `claimed ${label} (unverified)`,
       reason:
-        index === 0
-          ? `claimed ${label}: preferred #1`
-          : `claimed ${label}: preferred #${index + 1}`,
+        effectiveIndex === 0
+          ? `claimed ${label}: preferred #1${isVerified ? '' : ' — not probe-verified'}`
+          : `claimed ${label}: preferred #${effectiveIndex + 1}${isVerified ? '' : ' — not probe-verified'}`,
     };
   }
   if (code === 'en') {
@@ -627,11 +647,12 @@ export const rankSources = <T extends RankableSource>(
   const preferredSubs = context.preferredSubtitleLanguages ?? preferredAudio;
   const extractable = context.extractableExtractors ?? DEFAULT_EXTRACTABLE_EXTRACTORS;
   const applePlayer = context.platform === 'ios' || context.platform === 'macos';
+  const verified = context.verifiedSourceIds ?? [];
 
   return candidates
     .map((source) => {
       const readiness = scoreReadiness(source, extractable);
-      const audio = scoreAudio(source, preferredAudio);
+      const audio = scoreAudio(source, preferredAudio, verified);
       const subtitles = scoreSubtitles(source, preferredSubs);
       const format = scoreFormat(source, readiness, applePlayer);
       const prior = scorePrior(source);

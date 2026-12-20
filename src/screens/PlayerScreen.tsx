@@ -1088,6 +1088,10 @@ export const PlayerScreen = ({
           preferredAudioLanguages: buildPreferredAudioOrder(
             audioSettings.preferredLanguage,
           ),
+          verifiedSourceIds: [
+            ...verifiedDubIds,
+            ...(activeStreamflixSourceId ? [activeStreamflixSourceId] : []),
+          ],
         });
         setSourceRanking(ranked);
         markPlayback('ranking_done');
@@ -1703,6 +1707,10 @@ export const PlayerScreen = ({
             preferredAudioLanguages: buildPreferredAudioOrder(
               audioSettings.preferredLanguage,
             ),
+            verifiedSourceIds: [
+              ...verifiedDubIds,
+              ...(activeStreamflixSourceId ? [activeStreamflixSourceId] : []),
+            ],
           }).map((r) => r.source);
           baseCandidates = ranked;
           if (!usingStreamflix) {
