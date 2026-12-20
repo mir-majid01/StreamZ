@@ -13,10 +13,34 @@ describe('isPrivateVipRoute', () => {
     expect(isPrivateVipRoute({ name: 'Detail', params: { privateVault: true } })).toBe(true);
   });
 
+  it('treats the VIP 18+ anime catalog (ViewMore with animeHentai query) as private', () => {
+    expect(
+      isPrivateVipRoute({
+        name: 'ViewMore',
+        params: { title: 'Hentai Anime (18+)', query: { kind: 'animeHentai' } },
+      }),
+    ).toBe(true);
+    // The ordinary anime catalog is public and must not hold FLAG_SECURE.
+    expect(
+      isPrivateVipRoute({
+        name: 'ViewMore',
+        params: { title: 'Anime', query: { kind: 'anime' } },
+      }),
+    ).toBe(false);
+    // Other public catalogs stay unprotected too.
+    expect(
+      isPrivateVipRoute({
+        name: 'ViewMore',
+        params: { title: 'Movies', query: { kind: 'trendingMovies' } },
+      }),
+    ).toBe(false);
+  });
+
   it('does not keep secure-screen mode for public routes', () => {
     expect(isPrivateVipRoute({ name: 'Main' })).toBe(false);
     expect(isPrivateVipRoute({ name: 'Player', params: { privateVault: false } })).toBe(false);
     expect(isPrivateVipRoute({ name: 'Detail', params: { item: {} } })).toBe(false);
+    expect(isPrivateVipRoute({ name: 'ViewMore', params: {} })).toBe(false);
     expect(isPrivateVipRoute(null)).toBe(false);
     expect(isPrivateVipRoute(undefined)).toBe(false);
   });

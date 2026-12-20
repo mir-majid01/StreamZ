@@ -13,7 +13,10 @@ export const isPrivateVipRoute = (route: PrivateVipRouteLike | null | undefined)
   if (route.name === 'AdultVault' || route.name === 'VipDetail') return true;
   const params =
     route.params && typeof route.params === 'object'
-      ? (route.params as { privateVault?: unknown })
+      ? (route.params as { privateVault?: unknown; query?: { kind?: unknown } })
       : null;
-  return params?.privateVault === true;
+  if (params?.privateVault === true) return true;
+  // The 18+ anime catalog is a VIP-private surface even though it is rendered by ViewMore. Its
+  // poster artwork and titles must stay out of recents and screenshots just like the Vault.
+  return route.name === 'ViewMore' && params?.query?.kind === 'animeHentai';
 };
