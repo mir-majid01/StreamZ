@@ -1394,6 +1394,14 @@ const extractMeowTv = async (
 const TOONIBOY_TITLE_NOISE =
   /\b(?:hindi|dub|dubbed|fan|720p|1080p|480p|360p)\b/g;
 
+/** Four-digit year (1900-2099), used to distinguish remakes from originals. */
+const YEAR_TOKEN = /\b(19|20)\d{2}\b/;
+
+const extractYear = (title: string): number | null => {
+  const match = YEAR_TOKEN.exec(title);
+  return match ? Number(match[0]) : null;
+};
+
 const normalizeTitleWords = (value: string): string =>
   value
     .normalize('NFKD')
@@ -1414,10 +1422,24 @@ const tooniboyTitleScore = (wanted: string, candidate: string): number => {
   const a = normalizeTitleWords(wanted);
   const b = normalizeTitleWords(candidate);
   if (!a || !b) return 0;
+
+  const wantedYear = extractYear(wanted);
+  const candidateYear = extractYear(candidate);
+
+  // If both titles carry a year and they differ, this is a remake or a
+  // different title entirely — reject rather than playing the wrong movie.
+  if (wantedYear != null && candidateYear != null && wantedYear !== candidateYear) return 0;
+
   if (a === b) return 100;
   const strippedA = stripTitleDecoration(a);
   const strippedB = stripTitleDecoration(b);
-  if (strippedA && strippedB && strippedA === strippedB) return 85;
+  if (strippedA && strippedB && strippedA === strippedB) {
+    // Stripped match: when only one side has a year the match is ambiguous —
+    // we can't confirm it's the same title. Score low so it never beats an
+    // exact match, and the caller can detect ambiguity.
+    if ((wantedYear != null) !== (candidateYear != null)) return 60;
+    return 85;
+  }
   return 0;
 };
 
@@ -1595,12 +1617,45 @@ const extractTooniboy = async (
       return a.index - b.index;
     })
     .slice(0, 2);
+
+  // Content identity: if multiple candidates score >= 85 (exact or stripped
+  // title match), the search is ambiguous — we cannot confirm which title the
+  // user wants. Refuse to play rather than silently substituting a remake or
+  // similarly-named title.
+  const highScored = candidates.filter((c) => c.score >= 85);
+  if (highScored.length > 1) {
+    log('tooniboy: ambiguous title match', candidates.map((c) => c.row.title));
+    return null;
+  }
+
+  if (!candidates.length && mediaType === 'tv') {
+    // Tooniboy's search only lists movies for some series (e.g. Doraemon),
+    // even though their TV episodes exist at /episode/<slug>-SxE/.
+    // Fall back to deriving a slug from the title and trying the direct
+    // episode URL before giving up.
+    const fallbackSlug = query
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .trim();
+    if (fallbackSlug) {
+      candidates.push({
+        row: { title: query, type: 'series', url: `/episode/${fallbackSlug}/` },
+        index: 0,
+        score: 85,
+      });
+    }
+  }
   if (!candidates.length) return null;
 
   for (const candidate of candidates) {
     const relativeUrl = candidate.row.url || '';
     const slug = relativeUrl
-      .replace(/^\/?(?:series|movies)\//, '')
+      .replace(/^\/?(?:series|movies|episode)\//, '')
       .replace(/\/+$/, '')
       .split(/[?#]/)[0];
     if (!slug) continue;
@@ -1640,7 +1695,9 @@ const extractTooniboy = async (
         }
       }
       if (!episodeUrl) {
-        const baseSlug = slug.replace(/-hindi-dub$/i, '');
+        const baseSlug = slug
+          .replace(/-hindi-dub$/i, '')
+          .replace(/-\d+x\d+$/i, '');
         episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${season}x${episode}/`;
       }
     }
