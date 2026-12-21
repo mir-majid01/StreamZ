@@ -27,6 +27,7 @@ export type RootStackParamList = {
    */
   Subscription: { reason?: 'expired' } | undefined;
   Blocked: undefined;
+  Maintenance: undefined;
   Main: undefined;
   Search: undefined;
   AiAssistant: undefined;

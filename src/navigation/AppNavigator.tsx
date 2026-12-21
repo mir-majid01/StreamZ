@@ -13,6 +13,7 @@ import { SplashScreen } from '@/src/screens/SplashScreen';
 import { LoginScreen } from '@/src/screens/LoginScreen';
 import { SubscriptionScreen } from '@/src/screens/SubscriptionScreen';
 import { BlockedScreen } from '@/src/screens/BlockedScreen';
+import { MaintenanceScreen } from '@/src/screens/MaintenanceScreen';
 import { SearchScreen } from '@/src/screens/SearchScreen';
 import { AiAssistantScreen } from '@/src/screens/AiAssistantScreen';
 import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
@@ -211,6 +212,7 @@ export const AppNavigator = () => {
         <Stack.Screen name="Login" component={LoginScreen} options={gateOptions} />
         <Stack.Screen name="Subscription" component={SubscriptionScreen} options={gateOptions} />
         <Stack.Screen name="Blocked" component={BlockedScreen} options={gateOptions} />
+        <Stack.Screen name="Maintenance" component={MaintenanceScreen} options={gateOptions} />
         <Stack.Screen name="Main" component={isTVLayout ? TVNavigator : TabNavigator} options={gateOptions} />
         {/* Search and Downloads left the tab bar (search now lives in the Home
             header, downloads under Settings), so they need stack entries of

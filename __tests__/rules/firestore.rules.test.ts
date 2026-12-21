@@ -942,6 +942,76 @@ describe('release policy', () => {
   });
 });
 
+describe('maintenance policy', () => {
+  const GOOD = {
+    enabled: true,
+    message: 'StreamZ is being updated and will be back shortly.',
+    startsAt: null,
+    endsAt: null,
+    updatedAt: Date.now(),
+  };
+
+  it('lets an unsigned-in device read the one policy document', async () => {
+    // The block has to reach a device parked on Login, so the document is public before sign-in.
+    await seed('maintenancePolicy', 'latest', GOOD);
+    await assertSucceeds(getDoc(doc(anon(), 'maintenancePolicy', 'latest')));
+  });
+
+  it('keeps every other document in that collection unreachable', async () => {
+    await seed('maintenancePolicy', 'latest', GOOD);
+    await seed('maintenancePolicy', 'draft', GOOD);
+    await assertFails(getDoc(doc(anon(), 'maintenancePolicy', 'draft')));
+    await assertFails(getDoc(doc(alice(), 'maintenancePolicy', 'draft')));
+    await assertFails(getDocs(collection(anon(), 'maintenancePolicy')));
+  });
+
+  it('accepts a well-formed notice from an admin', async () => {
+    await assertSucceeds(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), GOOD));
+  });
+
+  it('refuses a malformed notice even from an admin', async () => {
+    const bad = [
+      { enabled: 'yes' },                  // not a bool
+      { enabled: true, message: '' },      // empty message
+      { enabled: true, message: 'x'.repeat(501) }, // over the 500-char cap
+      { enabled: true, message: 'hi', startsAt: -1 }, // negative epoch
+      { enabled: true, message: 'hi', startsAt: 1_000_000, endsAt: 500_000 }, // end before start
+      { enabled: true, message: 'hi', updatedAt: 'now' }, // not a number
+      { message: 'hi' },                   // missing required enabled
+      { enabled: true },                   // missing required message
+    ];
+    for (const over of bad) {
+      await assertFails(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), { ...GOOD, ...over }));
+    }
+  });
+
+  it('refuses an extra field', async () => {
+    await assertFails(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), {
+      ...GOOD,
+      secretField: 'nope',
+    }));
+  });
+
+  it('refuses everyone who is not an admin, including other staff', async () => {
+    await assertFails(setDoc(doc(staff('manager'), 'maintenancePolicy', 'latest'), GOOD));
+    await assertFails(setDoc(doc(staff('support'), 'maintenancePolicy', 'latest'), GOOD));
+    await assertFails(setDoc(doc(alice(), 'maintenancePolicy', 'latest'), GOOD));
+    await assertFails(setDoc(doc(anon(), 'maintenancePolicy', 'latest'), GOOD));
+    await assertFails(updateDoc(doc(alice(), 'maintenancePolicy', 'latest'), { enabled: false }));
+  });
+
+  it('lets only an admin clear the notice', async () => {
+    await seed('maintenancePolicy', 'latest', GOOD);
+    await assertFails(deleteDoc(doc(alice(), 'maintenancePolicy', 'latest')));
+    await assertFails(deleteDoc(doc(staff('manager'), 'maintenancePolicy', 'latest')));
+    await assertSucceeds(deleteDoc(doc(staff('admin'), 'maintenancePolicy', 'latest')));
+  });
+
+  it('an absent document reads as missing and never blocks', async () => {
+    await assertSucceeds(getDoc(doc(anon(), 'maintenancePolicy', 'latest')));
+  });
+});
+
 describe('watch sessions', () => {
   it('accepts an open session owned by the caller', async () => {
     await assertSucceeds(setDoc(doc(alice(), 'watchSessions', SESSION), sessionDoc()));

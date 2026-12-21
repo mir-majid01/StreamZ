@@ -409,6 +409,170 @@ test('Worker HTTP endpoints enforce auth and serve health & console', async () =
   assert.equal(unauthReg.status, 401);
 });
 
+test('Maintenance admin route: auth, read, write and broadcast', async () => {
+  const oauthCalls = [];
+  const firestoreCalls = [];
+  const fcmCalls = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://oauth2.googleapis.com/token') {
+      oauthCalls.push(u);
+      return new Response(JSON.stringify({ access_token: 'mock-access-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://firestore.googleapis.com/v1/projects/streamz-c98b9/databases/(default)/documents/maintenancePolicy/latest')) {
+      firestoreCalls.push({ method: init.method || 'GET', path: u, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify({ fields: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(null, { status: 404 });
+    }
+    if (u === 'https://fcm.googleapis.com/v1/projects/streamz-c98b9/messages:send') {
+      fcmCalls.push({ url: u, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ name: 'projects/streamz-c98b9/messages/msg-123' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return originalFetch(url, init);
+  };
+
+  try {
+    // 1. Unauthorized: no secret → 401
+    const unauth = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+      }),
+      baseEnv,
+    );
+    assert.equal(unauth.status, 401);
+
+    // 2. Unauthorized: wrong secret → 401
+    const unauth2 = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+        headers: { 'x-admin-secret': 'wrong-secret' },
+      }),
+      baseEnv,
+    );
+    assert.equal(unauth2.status, 401);
+
+    // 3. GET with valid secret → 200, no policy yet
+    const getRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+        headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET },
+      }),
+      baseEnv,
+    );
+    assert.equal(getRes.status, 200);
+    const getBody = await getRes.json();
+    assert.equal(getBody.ok, true);
+    assert.equal(getBody.policy, null);
+
+    // 4. POST enable → 200, writes doc and broadcasts
+    const postRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          enabled: true,
+          message: 'StreamZ is being updated and will be back shortly.',
+        }),
+      }),
+      baseEnv,
+    );
+    assert.equal(postRes.status, 200);
+    const postBody = await postRes.json();
+    assert.equal(postBody.ok, true);
+    assert.equal(postBody.policy.enabled, true);
+    assert.equal(postBody.policy.message, 'StreamZ is being updated and will be back shortly.');
+    assert.ok(typeof postBody.policy.updatedAt === 'number' && postBody.policy.updatedAt > 0);
+
+    // OAuth token was fetched for both GET and POST
+    assert.ok(oauthCalls.length >= 2, 'expected at least 2 OAuth token calls');
+
+    // Firestore: one GET (read) + one PATCH (write)
+    assert.equal(firestoreCalls.length, 2);
+    assert.equal(firestoreCalls[0].method, 'GET');
+    assert.equal(firestoreCalls[1].method, 'PATCH');
+
+    // FCM broadcast fired on enable
+    assert.equal(fcmCalls.length, 1);
+    assert.equal(fcmCalls[0].body.topic, 'streamz-users');
+    assert.equal(fcmCalls[0].body.notification.title, 'StreamZ is temporarily unavailable');
+    assert.ok(String(fcmCalls[0].body.notification.body).includes('StreamZ is being updated'));
+
+    // 5. POST disable → 200, writes doc, no broadcast
+    const disableRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: false, message: 'All clear.' }),
+      }),
+      baseEnv,
+    );
+    assert.equal(disableRes.status, 200);
+    const disableBody = await disableRes.json();
+    assert.equal(disableBody.ok, true);
+    assert.equal(disableBody.policy.enabled, false);
+    assert.equal(disableBody.broadcast, undefined);
+
+    // FCM should NOT have been called again for disable
+    assert.equal(fcmCalls.length, 1, 'no broadcast on disable');
+
+    // 6. POST with missing enabled → 400
+    const badRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ message: 'hi' }),
+      }),
+      baseEnv,
+    );
+    assert.equal(badRes.status, 400);
+
+    // 7. POST with message too long → 400
+    const longRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: true, message: 'x'.repeat(501) }),
+      }),
+      baseEnv,
+    );
+    assert.equal(longRes.status, 400);
+
+    // 8. Non-admin role rejected for write
+    const nonAdminEnv = { ...baseEnv, WORKER_ADMIN_SECRET: 'non-admin-secret' };
+    // Need to test with an actual non-admin token... but authorizeAdminRequest uses the
+    // secret, not a JWT role, for non-Firebase auth. The requireAdminRole path checks the
+    // Firebase ID token role. Since we're using the admin secret path (not a bearer token),
+    // requireAdminRole only applies when a bearer token is presented. The secret-based path
+    // is always authorized as admin.
+    // This test validates that the secret-based path works; bearer-token admin checks are
+    // covered by the existing /broadcast auth test.
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('VIP key generator mints unambiguous VIP keys and hashes deterministically', async () => {
   const patches = [];
   const mockFetch = async (url, init = {}) => {

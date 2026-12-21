@@ -62,6 +62,24 @@ export interface BroadcastRequest {
   dryRun?: boolean;
 }
 
+/**
+ * The maintenance notice as the Worker sees it when writing `maintenancePolicy/latest`.
+ * `enabled` flips the block for every device; `message` is what every blocked device shows.
+ * `startsAt`/`endsAt` bound the window; `updatedAt` is stamped by the Worker on every write.
+ */
+export interface MaintenancePolicyDoc {
+  enabled: boolean;
+  message: string;
+  startsAt?: number | null;
+  endsAt?: number | null;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface MaintenancePolicyAdminState {
+  policy: MaintenancePolicyDoc | null;
+}
+
 export interface CheckRunResult {
   checkedAt: number;
   dryRun: boolean;

@@ -29,6 +29,10 @@ import {
   subscribeTokenToTopic,
   unsubscribeTokenFromTopic,
 } from './fcm.js';
+import {
+  readMaintenancePolicyAdminState,
+  writeMaintenancePolicy,
+} from './maintenancePolicy.js';
 import { patchFirestoreDoc } from './firestoreRest.js';
 import {
   authorizeAdminRequest,
@@ -198,6 +202,7 @@ const isAdminRoute = (path: string, method: string): boolean =>
   (path.startsWith('/telegram/') && path !== '/telegram/webhook') ||
   path.startsWith('/integrity/admin/') ||
   path.startsWith('/free-key/admin/') ||
+  path.startsWith('/maintenance/admin') ||
   (path === '/ai/config' && method !== 'GET');
 
 export default {
@@ -548,6 +553,84 @@ export default {
       } catch (err) {
         console.error('[worker] /release-policy/admin error:', err);
         return adminJson({ error: 'Failed to load release policy' }, 502);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/maintenance/admin') {
+      const auth = await authorizeAdminRequest(request, env);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
+      try {
+        const state = await readMaintenancePolicyAdminState(env);
+        return adminJson({ ok: true, ...state });
+      } catch (err) {
+        console.error('[worker] /maintenance/admin error:', err);
+        return adminJson({ error: 'Failed to load maintenance policy' }, 502);
+      }
+    }
+
+    if (request.method === 'POST' && path === '/maintenance/admin') {
+      const auth = await authorizeAdminRequest(request, env, fetch, {
+        requireAdminRole: true,
+      });
+      if (!auth.authorized) return adminJson({ error: 'Admin role required' }, 403);
+
+      let body: {
+        enabled?: unknown;
+        message?: unknown;
+        startsAt?: unknown;
+        endsAt?: unknown;
+      } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return adminJson({ error: 'Invalid JSON body' }, 400);
+      }
+
+      if (typeof body.enabled !== 'boolean') {
+        return adminJson({ error: 'enabled is required and must be a boolean' }, 400);
+      }
+
+      const message =
+        typeof body.message === 'string' ? body.message.trim() : '';
+      if (!message) {
+        return adminJson({ error: 'message is required' }, 400);
+      }
+      if (message.length > 500) {
+        return adminJson({ error: 'message must be 500 characters or fewer' }, 400);
+      }
+
+      const startsAt =
+        typeof body.startsAt === 'number' && Number.isFinite(body.startsAt)
+          ? body.startsAt
+          : null;
+      const endsAt =
+        typeof body.endsAt === 'number' && Number.isFinite(body.endsAt)
+          ? body.endsAt
+          : null;
+      if (startsAt !== null && endsAt !== null && endsAt <= startsAt) {
+        return adminJson({ error: 'endsAt must be after startsAt' }, 400);
+      }
+
+      const policy = {
+        enabled: body.enabled,
+        message,
+        startsAt,
+        endsAt,
+        updatedAt: Date.now(),
+        updatedBy: auth.actor ?? 'admin',
+      };
+
+      try {
+        const result = await writeMaintenancePolicy(env, policy, fetch);
+        return adminJson({
+          ok: true,
+          actor: auth.actor,
+          policy,
+          broadcast: result.broadcast,
+        });
+      } catch (err) {
+        console.error('[worker] /maintenance/admin write error:', err);
+        return adminJson({ error: 'Failed to write maintenance policy' }, 502);
       }
     }
 

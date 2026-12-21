@@ -3,6 +3,12 @@ import type { AccessResult, GateDecision } from '@/src/firebase/models';
 export interface GateFacts {
   uid: string | null;
   /**
+   * The service notice is in force on this device's clock and was read from the published
+   * document. Checked before anything else: a device waiting out a service window must not be
+   * routed by what its own session happens to look like.
+   */
+  maintenanceActive?: boolean;
+  /**
    * Firebase has delivered its first `onAuthStateChanged` callback, so `uid === null` now
    * means "there is no session" rather than "nothing has told us yet". Without this the two
    * are indistinguishable and the very first frames of the app answer a signed-out device for
@@ -30,6 +36,9 @@ export interface GateFacts {
 
 /**
  * Ordering rules, in the order they are applied:
+ *  -2. A published service notice in force locks the gate with no path around it. It outranks
+ *     integrity, auth and subscription state, because it is a fact about the service and not
+ *     about this device or this account.
  *  -1. Runtime integrity failure (signature mismatch, debugger/hook in release) locks the gate.
  *  0. Auth has to be known before anything else can be. An app that cannot say whether a
  *     session exists says so, and never guesses `signedOut` — a guess here is the one that
@@ -44,6 +53,11 @@ export interface GateFacts {
  *     cached expiry, and only for a non-negative age (a future-dated cache entry is not trusted).
  */
 export function decideGate(f: GateFacts): GateDecision {
+  // First, and unconditionally: nothing below is knowable about a service that has said it is
+  // closed, and every other verdict would be a claim made on behalf of a service that is not
+  // taking requests. Offline grace does not rescue it, a cached authorization does not rescue it,
+  // and a signed-out device reaches the same screen as a paying one.
+  if (f.maintenanceActive === true) return 'maintenance';
   if (f.integrityOk === false) return 'blocked';
   // A device that cannot reach auth has not reached a signed-out state; it has reached the
   // same dead end as a device that cannot reach the server, and `needsServerContact` is the
@@ -79,7 +93,7 @@ function grace(f: GateFacts): GateDecision {
   return age <= f.graceMs ? 'offlineCached' : 'needsServerContact';
 }
 
-const ROUTES: Record<GateDecision, 'Login' | 'Subscription' | 'Main' | 'Blocked'> = {
+const ROUTES: Record<GateDecision, 'Login' | 'Subscription' | 'Main' | 'Blocked' | 'Maintenance'> = {
   signedOut: 'Login',
   needsSubscription: 'Subscription',
   ready: 'Main',
@@ -87,13 +101,20 @@ const ROUTES: Record<GateDecision, 'Login' | 'Subscription' | 'Main' | 'Blocked'
   bootstrapping: 'Blocked',
   needsServerContact: 'Blocked',
   blocked: 'Blocked',
+  maintenance: 'Maintenance',
 };
 
-export const routeFor = (d: GateDecision): 'Login' | 'Subscription' | 'Main' | 'Blocked' =>
-  ROUTES[d];
+export const routeFor = (
+  d: GateDecision,
+): 'Login' | 'Subscription' | 'Main' | 'Blocked' | 'Maintenance' => ROUTES[d];
 
-/** The stack screens that *are* the gate, as opposed to screens that live behind it. */
-const GATE_SCREEN = new Set<string>(['Login', 'Subscription', 'Blocked']);
+export type GateRoute = 'Login' | 'Subscription' | 'Main' | 'Blocked' | 'Maintenance';
+
+/**
+ * The screens that *are* the gate, as opposed to screens that live behind it. `Maintenance` is
+ * one of them so that, like the others, the stack is forced onto it and off it by the same rule.
+ */
+const GATE_SCREEN = new Set<string>(['Login', 'Subscription', 'Blocked', 'Maintenance']);
 
 /**
  * The gate route the stack must show, or null when the stack is already allowed to be
@@ -110,9 +131,9 @@ const GATE_SCREEN = new Set<string>(['Login', 'Subscription', 'Blocked']);
  * gate screen at startup.
  */
 export function gateResetFor(
-  sessionRoute: 'Login' | 'Subscription' | 'Main' | 'Blocked',
+  sessionRoute: GateRoute,
   currentRoute: string | undefined,
-): 'Login' | 'Subscription' | 'Main' | 'Blocked' | null {
+): GateRoute | null {
   if (!currentRoute || currentRoute === 'Splash') return null;
   if (GATE_SCREEN.has(currentRoute)) return currentRoute === sessionRoute ? null : sessionRoute;
   return sessionRoute === 'Main' ? null : sessionRoute;
