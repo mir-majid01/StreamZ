@@ -438,6 +438,36 @@ export const evaluateAudioSwitch = (
 /** Time a manual native audio switch waits for confirmation before reverting. */
 export const AUDIO_SWITCH_CONFIRM_TIMEOUT_MS = 3000;
 
+/**
+ * How many times a switch deadline may be extended on observed progress.
+ *
+ * Audit finding A4 said 3 s is too short for slow decoders. That may well be
+ * true on some hardware, but a duration nobody measured must not be replaced by
+ * a different duration nobody measured — so the 3 s default is untouched and
+ * the *mechanism* is fixed instead. The old timer measured one thing: how long
+ * since the user tapped. A player that is actively reporting the switch in
+ * flight therefore ran out of time exactly like a player that had gone silent,
+ * and both were reported as "couldn't confirm".
+ *
+ * A report showing the switch still `pending` is evidence the player is working
+ * on it, so the deadline restarts from that report. Silence still fails at 3 s,
+ * unsolicited reports stop buying time after this many extensions, and the
+ * worst case is bounded rather than open-ended.
+ */
+export const AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS = 3;
+
+/**
+ * Whether a fresh "still pending" report should restart the confirmation
+ * deadline, or whether this switch has already had all the extra time it is
+ * entitled to.
+ */
+export const shouldExtendAudioSwitchDeadline = (
+  progressReports: number,
+): boolean =>
+  Number.isFinite(progressReports) &&
+  progressReports >= 0 &&
+  progressReports < AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS;
+
 
 /**
  * The exact point at which a claimed source language can be called missing.

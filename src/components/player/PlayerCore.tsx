@@ -102,6 +102,7 @@ import {
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
   AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
+  AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS,
   audioTracksNotice,
   enrichAudioTrackOptions,
   evaluateAudioLanguageMismatch,
@@ -111,6 +112,7 @@ import {
   hasAudioTrackIndex,
   normalizeAudioLanguageCode,
   resolveActiveAudioIndex,
+  shouldExtendAudioSwitchDeadline,
 } from '@/src/utils/audioTracks';
 import {
   computeHorizontalDragTarget,
@@ -537,6 +539,8 @@ export const PlayerCore = ({
     token: number;
     targetIndex: number | null;
     previousSelected: number | null;
+    /** How many times the deadline has been extended on observed progress. */
+    progressReports: number;
     timer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
   const claimedSourceLanguage = useMemo(() => {
@@ -595,17 +599,29 @@ export const PlayerCore = ({
         pendingAudioSwitchRef.current = null;
         return;
       }
-      pendingAudioSwitchRef.current = {
-        token,
-        targetIndex,
-        previousSelected,
-        timer: setTimeout(() => {
+      // The deadline used to measure only "time since the tap", so a player
+      // that was visibly working on the switch and one that had gone silent
+      // both failed at 3 s. See `AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS`: a
+      // report showing the switch still pending restarts this deadline, and
+      // the count lives on the pending entry so a new switch starts fresh.
+      const armTimer = (progressReports: number) => {
+        const timer = setTimeout(() => {
           const current = pendingAudioSwitchRef.current;
           if (!current || current.token !== token) return;
           const verdict =
             current.targetIndex != null
               ? evaluateAudioSwitch(audioTracksRef.current, current.targetIndex)
               : 'failed';
+          if (
+            verdict === 'pending' &&
+            shouldExtendAudioSwitchDeadline(current.progressReports)
+          ) {
+            // Still switching and still within the extension budget: keep
+            // waiting rather than claiming the track is unavailable.
+            current.progressReports += 1;
+            current.timer = armTimer(current.progressReports);
+            return;
+          }
           pendingAudioSwitchRef.current = null;
           if (verdict === 'confirmed' || verdict === 'unconfirmed') return;
           // The native player never reported the requested track selected
@@ -615,7 +631,15 @@ export const PlayerCore = ({
           showAudioSwitchProblem(
             `Couldn't confirm “${targetLabel}”. Restored the previous audio track.`,
           );
-        }, AUDIO_SWITCH_CONFIRM_TIMEOUT_MS),
+        }, AUDIO_SWITCH_CONFIRM_TIMEOUT_MS);
+        return timer;
+      };
+      pendingAudioSwitchRef.current = {
+        token,
+        targetIndex,
+        previousSelected,
+        progressReports: 0,
+        timer: armTimer(0),
       };
     },
     [restoreAudioSelection, showAudioSwitchProblem],
