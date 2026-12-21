@@ -35,6 +35,12 @@ import {
   stopNativeDownloadKeepAlive,
 } from '@/src/utils/apkIntegrity';
 import { serveLocalHls, stopLocalHlsServer } from './LocalDownloadServer';
+import {
+  isCompleteMediaSegment,
+  isPlausibleDownload,
+  looksLikeErrorBody,
+  type DownloadedKind,
+} from '@/src/utils/downloadIntegrity';
 import { WyzieService } from './WyzieService';
 
 // ---------------------------------------------------------------------------
@@ -215,56 +221,6 @@ const extForUrl = (url: string, fallback = 'ts'): string => {
   return ext;
 };
 
-const asciiHead = (bytes: Uint8Array, max = 32): string => {
-  const n = Math.min(bytes.length, max);
-  let s = '';
-  for (let i = 0; i < n; i++) s += String.fromCharCode(bytes[i]);
-  return s;
-};
-
-/** CDN 403/JSON bodies that File.downloadFileAsync still writes to disk. */
-const looksLikeErrorBody = (bytes: Uint8Array): boolean => {
-  if (!bytes.length) return true;
-  let i = 0;
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xef &&
-    bytes[1] === 0xbb &&
-    bytes[2] === 0xbf
-  ) {
-    i = 3;
-  }
-  while (
-    i < bytes.length &&
-    (bytes[i] === 0x20 ||
-      bytes[i] === 0x09 ||
-      bytes[i] === 0x0a ||
-      bytes[i] === 0x0d)
-  ) {
-    i += 1;
-  }
-  if (i >= bytes.length) return true;
-  const head = asciiHead(bytes.subarray(i)).toLowerCase();
-  return (
-    head.startsWith('<') ||
-    head.startsWith('{') ||
-    head.startsWith('[') ||
-    head.startsWith('error')
-  );
-};
-
-type DownloadedKind = 'segment' | 'sidecar' | 'file';
-
-const isPlausibleDownload = (
-  bytes: Uint8Array,
-  kind: DownloadedKind,
-): boolean => {
-  if (looksLikeErrorBody(bytes)) return false;
-  if (kind === 'sidecar') return bytes.length >= 16;
-  if (kind === 'file') return bytes.length >= 1024;
-  return bytes.length >= 32;
-};
-
 const assertPlausibleDownload = async (
   destFile: File,
   kind: DownloadedKind,
@@ -274,6 +230,25 @@ const assertPlausibleDownload = async (
   throw new Error(
     `Downloaded ${kind} looks like an error page (${bytes.length} bytes)`,
   );
+};
+
+/**
+ * Strict check applied to a downloaded media segment before it is promoted
+ * from `*.part` onto its final path.
+ */
+const assertPlausibleSegment = async (
+  partFile: File,
+  idx: number,
+): Promise<void> => {
+  const bytes = await partFile.bytes();
+  if (looksLikeErrorBody(bytes)) {
+    throw new Error(`Segment ${idx} looks like an error page (${bytes.length} bytes)`);
+  }
+  if (!isCompleteMediaSegment(bytes)) {
+    throw new Error(
+      `Segment ${idx} is not a complete media segment (${bytes.length} bytes)`,
+    );
+  }
 };
 
 const IOS_UNSUPPORTED_EXTS = new Set(['webm', 'mkv', 'avi']);
@@ -887,10 +862,15 @@ class DownloadServiceImpl {
     }
     const destUri = `${job.localDir}/video.${ext}`;
     const destFile = new File(destUri);
-    try {
-      if (destFile.exists) destFile.delete();
-    } catch {
-      /* noop */
+    // Same staging rule as segments: a failed transfer must never leave a
+    // partial body at the final path, where a resume would trust it.
+    const partFile = new File(`${destUri}.part`);
+    for (const f of [destFile, partFile]) {
+      try {
+        if (f.exists) f.delete();
+      } catch {
+        /* noop */
+      }
     }
 
     let lastError = '';
@@ -903,7 +883,7 @@ class DownloadServiceImpl {
       const controller = new AbortController();
       this.trackAbort(id, controller);
       try {
-        await File.downloadFileAsync(url, destFile, {
+        await File.downloadFileAsync(url, partFile, {
           headers: job.headers,
           idempotent: true,
           signal: controller.signal,
@@ -916,19 +896,25 @@ class DownloadServiceImpl {
             });
           },
         });
-        await assertPlausibleDownload(destFile, 'file');
+        await assertPlausibleDownload(partFile, 'file');
         // Server told us how big the file is; if what landed is materially
         // smaller, the connection dropped mid-transfer. Treat that as a failure
         // (retryable) rather than a completed-but-corrupt download.
         if (
           reportedTotal > 0 &&
-          destFile.size != null &&
-          destFile.size < reportedTotal * 0.95
+          partFile.size != null &&
+          partFile.size < reportedTotal * 0.95
         ) {
           throw new Error(
-            `Incomplete download (${destFile.size} of ${reportedTotal} bytes)`,
+            `Incomplete download (${partFile.size} of ${reportedTotal} bytes)`,
           );
         }
+        try {
+          if (destFile.exists) destFile.delete();
+        } catch {
+          /* noop */
+        }
+        partFile.move(destFile);
         this.updateJob(id, {
           status: 'completed',
           completedSegments: 1,
@@ -938,7 +924,7 @@ class DownloadServiceImpl {
       } catch (e) {
         lastError = e instanceof Error ? e.message : String(e);
         try {
-          if (destFile.exists) destFile.delete();
+          if (partFile.exists) partFile.delete();
         } catch {
           /* noop */
         }
@@ -1271,6 +1257,10 @@ class DownloadServiceImpl {
     const job = this.jobs.get(id);
     if (!job) return false;
     const destFile = new File(destUri);
+    // Same staging rule as `downloadOneSegment`: an interrupted Android
+    // download leaves a partial file, and a truncated init segment or key is
+    // indistinguishable from a good one by size alone.
+    const partFile = new File(`${destUri}.part`);
     try {
       if (destFile.exists) {
         await assertPlausibleDownload(destFile, 'sidecar');
@@ -1283,22 +1273,33 @@ class DownloadServiceImpl {
         /* noop */
       }
     }
+    try {
+      if (partFile.exists) partFile.delete();
+    } catch {
+      /* noop */
+    }
 
     for (let attempt = 1; attempt <= SEGMENT_RETRIES; attempt++) {
       if (this.cancelled.has(id)) return false;
       const controller = new AbortController();
       this.trackAbort(id, controller);
       try {
-        await File.downloadFileAsync(url, destFile, {
+        await File.downloadFileAsync(url, partFile, {
           headers: job.headers,
           idempotent: true,
           signal: controller.signal,
         });
-        await assertPlausibleDownload(destFile, 'sidecar');
+        await assertPlausibleDownload(partFile, 'sidecar');
+        try {
+          if (destFile.exists) destFile.delete();
+        } catch {
+          /* noop */
+        }
+        partFile.move(destFile);
         return true;
       } catch (e) {
         try {
-          if (destFile.exists) destFile.delete();
+          if (partFile.exists) partFile.delete();
         } catch {
           /* noop */
         }
@@ -1331,12 +1332,23 @@ class DownloadServiceImpl {
     if (!job) return;
 
     const destFile = new File(destUri);
+    // Segments are downloaded to `destUri.part` and only moved onto `destUri`
+    // after the body validated. `expo-file-system` streams straight to the
+    // destination on Android and leaves a partially written file behind when
+    // a download is aborted or interrupted, so an existing destination file
+    // is the only evidence that a segment truly finished. Without this, a
+    // pause mid-segment left a truncated file that the resume path below
+    // accepted as complete (">= 32 bytes and not an error page").
+    const partFile = new File(`${destUri}.part`);
     // Skip segments that already exist on disk (e.g. from a previous pass
     // that was paused mid-way). This keeps resume-after-pause O(remaining)
     // instead of re-downloading the whole thing.
     try {
       if (destFile.exists) {
-        await assertPlausibleDownload(destFile, 'segment');
+        // Strict container check, not the 32-byte floor: files left by an
+        // interrupted download from an older build can be truncated yet
+        // large, and must be re-fetched instead of counted as complete.
+        await assertPlausibleSegment(destFile, idx);
         this.markSegmentComplete(id, idx);
         return;
       }
@@ -1347,6 +1359,12 @@ class DownloadServiceImpl {
         /* fall through and download */
       }
     }
+    // A partial from an interrupted run must never be reused.
+    try {
+      if (partFile.exists) partFile.delete();
+    } catch {
+      /* noop */
+    }
 
     for (let attempt = 1; attempt <= SEGMENT_RETRIES; attempt++) {
       if (this.cancelled.has(id)) return;
@@ -1354,7 +1372,7 @@ class DownloadServiceImpl {
       this.trackAbort(id, controller);
       let last = 0;
       try {
-        await File.downloadFileAsync(url, destFile, {
+        await File.downloadFileAsync(url, partFile, {
           headers: job.headers,
           idempotent: true,
           signal: controller.signal,
@@ -1369,12 +1387,21 @@ class DownloadServiceImpl {
             });
           },
         });
-        await assertPlausibleDownload(destFile, 'segment');
+        // Validate the staged part, not the destination: a truncated body can
+        // still exceed the size floor, so only a body that parses as a media
+        // segment is promoted.
+        await assertPlausibleSegment(partFile, idx);
+        try {
+          if (destFile.exists) destFile.delete();
+        } catch {
+          /* noop */
+        }
+        partFile.move(destFile);
         this.markSegmentComplete(id, idx);
         return;
       } catch (e) {
         try {
-          if (destFile.exists) destFile.delete();
+          if (partFile.exists) partFile.delete();
         } catch {
           /* noop */
         }
