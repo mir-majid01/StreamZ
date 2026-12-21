@@ -1,3 +1,9 @@
+import type { CatalogExtractor } from '@/src/services/catalog/providers';
+import {
+  extractCatalogSource,
+  isCatalogExtractor,
+  listCatalogSources,
+} from '@/src/services/catalog/CatalogSourcesService';
 import { cbc, gcm } from '@noble/ciphers/aes.js';
 import { bytesToUtf8, hexToBytes, utf8ToBytes } from '@noble/ciphers/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -127,10 +133,17 @@ export interface StreamflixSource {
     | 'videasy'
     | 'vidzee'
     | 'tooniboy'
-    | 'flixquest';
+    | 'flixquest'
+    | CatalogExtractor;
   extractUrl?: string;
   /** Provider content tag (FlixQuest `content`), preserved for ranking. */
   content?: string;
+  /**
+   * Claim-only multi-hop extractors (catalog providers) are not resolved
+   * by the background dub-discovery sweep: their files do not declare HLS
+   * renditions, and probing every provider there would burn the whole budget.
+   */
+  skipDubProbe?: boolean;
   /**
    * Dub evidence (see `dubEvidence`): `alive` = probe ok/uncertain;
    * `languageProven`/`provenLanguageCodes`/`dubOptions` = languages the
@@ -2259,6 +2272,7 @@ const listSources = async (
   const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
   const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
   const tooniboy = listTooniboy(req);
+  const catalog = listCatalogSources(req);
   const sources = [
     ...vidrock,
     ...hexa,
@@ -2267,6 +2281,7 @@ const listSources = async (
     ...videasy,
     ...vidzee,
     ...tooniboy,
+    ...catalog,
   ];
   log(
     'list: ok',
@@ -2407,6 +2422,12 @@ const resolveSource = async (
     if (source.extractor === 'vidzee') return await extractVidzee(source, signal);
     if (source.extractor === 'tooniboy') {
       return await extractTooniboy(source, signal);
+    }
+    if (isCatalogExtractor(source.extractor)) {
+      return (await extractCatalogSource(
+        source as unknown as Parameters<typeof extractCatalogSource>[0],
+        signal,
+      )) as StreamflixSource | null;
     }
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw error;

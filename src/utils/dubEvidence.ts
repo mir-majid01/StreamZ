@@ -146,15 +146,22 @@ export const selectDubDiscoveryCandidates = <
     kind: string;
     extractor: string;
     alternateSources?: readonly unknown[];
+    skipDubProbe?: boolean;
   },
 >(
   sources: readonly T[],
 ): T[] => {
   const declared = sources.filter(
-    (s) => Boolean(s.language?.trim()) || Boolean(s.alternateSources?.length),
+    (s) =>
+      !s.skipDubProbe &&
+      (Boolean(s.language?.trim()) || Boolean(s.alternateSources?.length)),
   );
   const undeclaredHls = sources.filter(
-    (s) => !s.language?.trim() && Boolean(s.uri) && s.kind === "hls",
+    (s) =>
+      !s.skipDubProbe &&
+      !s.language?.trim() &&
+      Boolean(s.uri) &&
+      s.kind === "hls",
   );
   const byExtractor = new Map<string, T[]>();
   for (const source of undeclaredHls) {

@@ -33,6 +33,10 @@ import {
   type CodecSignal,
   type OnDemandSourceType,
 } from '@/src/utils/sourceFormat';
+import {
+  CATALOG_EXTRACTOR_IDS,
+  CATALOG_PRIORS,
+} from '@/src/services/catalog/providers';
 
 export { onDemandSourceType, type OnDemandSourceType };
 
@@ -56,6 +60,7 @@ export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
   'videasy',
   'vidzee',
   'tooniboy',
+  ...CATALOG_EXTRACTOR_IDS,
 ];
 
 // ---------------------------------------------------------------------------
@@ -213,6 +218,11 @@ const EXTRACTOR_PRIORS: Record<string, { points: number; reason: string }> = {
     points: 22,
     reason: 'lists no URL; extraction searches the Hindi catalogue, resolves a Ruby embed and verifies a default Hindi HLS audio track',
   },
+  // Catalog providers (HDHub4u, 4KHDHub, MoviesDrive, …). They
+  // list stubs immediately and resolve through a shared multi-hop chain to
+  // signed R2 / PixelDrain files; priors order the most reliable/fastest
+  // providers first while staying inside the 0..50 prior band.
+  ...CATALOG_PRIORS,
 };
 /** Anything we have never seen: no structural information, so no credit either way. */
 const PRIOR_UNKNOWN = 10;

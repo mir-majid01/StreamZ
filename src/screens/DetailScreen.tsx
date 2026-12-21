@@ -38,6 +38,7 @@ import {
 import { CastSheet } from '@/src/components/CastSheet';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useDownloads } from '@/src/hooks/useDownloads';
+import { isCatalogExtractor } from '@/src/services/catalog/providers';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
@@ -638,9 +639,11 @@ export const DetailScreen = ({
                   return Array.from(byId.values()).filter(
                     (s) =>
                       s.id === resolvedDownloadSourceIdRef.current ||
-                      // Tooniboy extraction is slow; a dub-probe timeout is
-                      // not proof it is dead, so never prune its stub.
+                      // Tooniboy and the catalog providers are
+                      // multi-hop extractors; a dub-probe timeout is not proof
+                      // they are dead, so never prune their stubs.
                       s.extractor === 'tooniboy' ||
+                      isCatalogExtractor(s.extractor) ||
                       !s.language?.trim() ||
                       Boolean(s.uri) ||
                       verifiedIds.has(s.id),

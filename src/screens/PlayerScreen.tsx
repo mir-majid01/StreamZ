@@ -31,6 +31,7 @@ import {
 } from '@/src/hooks/useServers';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
+import { isCatalogExtractor } from '@/src/services/catalog/providers';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import {
@@ -2411,9 +2412,10 @@ export const PlayerScreen = ({
           return Array.from(byId.values()).filter(
             (s) =>
               s.id === activeStreamflixSourceId ||
-              // Tooniboy extraction routinely outlasts the dub-probe
-              // window; a timeout there is not proof of death.
+              // Tooniboy and the catalog providers are
+              // multi-hop extractors; a dub-probe timeout is not proof of death.
               s.extractor === 'tooniboy' ||
+              isCatalogExtractor(s.extractor) ||
               !s.language?.trim() ||
               Boolean(s.uri) ||
               verifiedIds.has(s.id),

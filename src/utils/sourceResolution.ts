@@ -168,10 +168,13 @@ export function budgetForAttempt(attempt: number, patientMs: number): number {
  */
 export const PATIENT_RETRY_CANDIDATES = 1;
 
-/** Multi-hop extractors (Tooniboy: search->episode->embed->master) cannot
- * finish inside the 5s first-contact budget by construction. */
+import { isCatalogExtractor } from '@/src/services/catalog/providers';
+
+/** Multi-hop extractors (Tooniboy: search->episode->embed->master; catalog
+ * download sites: search->page->archive->cloud->generator) cannot finish
+ * inside the 5s first-contact budget by construction. */
 export function budgetForExtractor(extractor: string|undefined, attempt: number, patientMs: number): number {
-  if (attempt<=0 && extractor==='tooniboy') return Math.max(FIRST_CONTACT_BUDGET_MS, Math.min(12_000, patientMs));
+  if (attempt<=0 && (extractor==='tooniboy' || isCatalogExtractor(extractor ?? ''))) return Math.max(FIRST_CONTACT_BUDGET_MS, Math.min(12_000, patientMs));
   return budgetForAttempt(attempt, patientMs);
 }
 
