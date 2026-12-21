@@ -418,7 +418,7 @@ describe('truncated-stream guard', () => {
 
     it('classifies from the child media playlists', () => {
       expect(core).toContain('classifyFromChildren: true');
-      expect(core).toContain('fetchHlsPlaylistType(');
+      expect(core).toContain('fetchHlsPlaylistClassification(');
     });
 
     it('fires the failover only for a truncated outcome', () => {
@@ -434,7 +434,7 @@ describe('truncated-stream guard', () => {
 
     it('resets the classification when the manifest identity changes', () => {
       const resetIndex = core.indexOf(
-        "setHlsClassification({ mediaKey: mediaIdentityKey, type: 'UNKNOWN', resolved: false });",
+        "type: 'UNKNOWN',\n      resolved: false,\n      totalDurationSeconds: null,",
       );
       expect(resetIndex).toBeGreaterThan(-1);
     });

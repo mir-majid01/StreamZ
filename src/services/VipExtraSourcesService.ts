@@ -336,6 +336,13 @@ export async function loadTelegramFeed(channels: string[]): Promise<VipExtraFeed
   const all: VipExtraItem[] = [];
   settled.forEach((result, index) => {
     if (result.status === 'fulfilled') {
+      if (result.value.length === 0) {
+        // 200 with no inline video posts used to vanish silently, leaving an
+        // empty tab with no explanation.
+        errors.push(
+          `@${unique[index]}: no playable video posts in the public preview (posts may be text/photo only, or videos need the Telegram app).`,
+        );
+      }
       all.push(...result.value);
     } else {
       const message =
@@ -603,6 +610,30 @@ const teraboxItemIsVideo = (row: Record<string, unknown>, filename: string, thum
   return String(row.category) === '1';
 };
 
+/** Recursively flatten nested folder rows (`list`/`children`) when present. */
+export function flattenTeraboxRows(
+  rows: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    out.push(row);
+    for (const key of ['list', 'children'] as const) {
+      const nested = row[key];
+      if (Array.isArray(nested)) {
+        out.push(
+          ...flattenTeraboxRows(
+            nested.filter(
+              (r): r is Record<string, unknown> =>
+                Boolean(r) && typeof r === 'object',
+            ),
+          ),
+        );
+      }
+    }
+  }
+  return out;
+}
+
 export async function resolveTeraboxShare(linkInput: string): Promise<VipExtraItem[]> {
   const info = parseTeraboxLink(linkInput);
   if (!info) {
@@ -610,7 +641,7 @@ export async function resolveTeraboxShare(linkInput: string): Promise<VipExtraIt
   }
   const shortInfo = await fetchTeraboxShortInfo(info.surl);
   const items: VipExtraItem[] = [];
-  for (const row of shortInfo.list) {
+  for (const row of flattenTeraboxRows(shortInfo.list)) {
     const fsId = String(row.fs_id ?? '').trim();
     if (!fsId) continue;
     const filename =
@@ -766,14 +797,15 @@ export async function resolveTeraboxFile(params: {
   let playback: { url: string; kind: 'direct' | 'hls' } | null = null;
   try {
     const shortInfo = await fetchTeraboxShortInfo(cleanSurl);
+    const flatList = flattenTeraboxRows(shortInfo.list);
     const row =
       (params.fsId
-        ? shortInfo.list.find((entry) => String(entry.fs_id ?? '') === params.fsId)
+        ? flatList.find((entry) => String(entry.fs_id ?? '') === params.fsId)
         : undefined) ??
       (params.filePath
-        ? shortInfo.list.find((entry) => entry.path === params.filePath)
+        ? flatList.find((entry) => entry.path === params.filePath)
         : undefined) ??
-      shortInfo.list[0];
+      flatList[0];
     if (!row) throw new Error('That file is no longer in the Terabox share.');
     playback = await resolveTeraboxPlayback(shortInfo, cleanSurl, row);
   } catch (err) {
@@ -920,6 +952,8 @@ export async function loadVipExtraSources(): Promise<{
   telegramStored: string[];
   teraboxLinks: string[];
   teraboxStored: string[];
+  /** Admin Firestore config failure, surfaced instead of swallowed. */
+  configError: string | null;
 }> {
   const [storedChannels, storedLinks] = await Promise.all([
     listStoredTelegramChannels(),
@@ -927,6 +961,7 @@ export async function loadVipExtraSources(): Promise<{
   ]);
   const channels = [...storedChannels];
   const links = [...storedLinks];
+  let configError: string | null = null;
   try {
     const cfg = await fetchVipCatalogConfig();
     for (const raw of cfg.telegramChannels ?? []) {
@@ -942,12 +977,39 @@ export async function loadVipExtraSources(): Promise<{
       }
     }
   } catch {
-    /* admin config is optional; local sources still work offline */
+    // Local/built-in sources still work, but the failure is surfaced so an
+    // empty admin-configured section is explainable instead of silent.
+    configError =
+      'Admin VIP config could not be loaded; showing built-in and saved sources only.';
   }
   return {
     telegramChannels: channels,
     telegramStored: storedChannels,
     teraboxLinks: links,
     teraboxStored: storedLinks,
+    configError,
   };
+}
+
+/**
+ * Empty-state copy that names the active search. The shared search box
+ * filters every tab; an empty Telegram/Terabox tab used to say "no videos
+ * yet" even when the real cause was the search text.
+ */
+export function vipEmptyStateText(
+  kind: 'telegram' | 'terabox' | 'favorites' | 'downloads',
+  query: string,
+  fallback: string,
+): string {
+  const q = query.trim();
+  if (!q) return fallback;
+  const label =
+    kind === 'telegram'
+      ? 'Telegram videos'
+      : kind === 'terabox'
+        ? 'Terabox videos'
+        : kind === 'favorites'
+          ? 'favorites'
+          : 'downloads';
+  return `No ${label} matched your search "${q}". Clear the search to see everything.`;
 }

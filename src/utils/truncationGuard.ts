@@ -57,6 +57,15 @@ export interface TruncationEvaluationInput {
    * is never mistaken for "runtime unavailable".
    */
   expectedRuntimeSettled: boolean;
+  /**
+   * Sum of `#EXTINF` durations from the media playlist, when the caller
+   * probed it. `undefined` = not provided (legacy callers); `null` =
+   * probed but unknown. When provided, a native-duration truncation
+   * verdict requires the playlist sum to corroborate the shortness: the
+   * native duration is provisional early (partial manifest load) and a
+   * playlist that sums to ~expected must not be rejected on it.
+   */
+  playlistDurationSeconds?: number | null;
 }
 
 export type TruncationEvaluation =
@@ -87,6 +96,7 @@ export const evaluateTruncation = (
     durationSeconds,
     expectedRuntimeMinutes,
     expectedRuntimeSettled,
+    playlistDurationSeconds,
   } = input;
 
   // The manifest has not been classified yet — wait for it.
@@ -124,6 +134,23 @@ export const evaluateTruncation = (
 
   // Under half the expected runtime AND at least 20 minutes short.
   if (!isHalfOrMore && !isWithinTolerance) {
+    if (playlistDurationSeconds !== undefined) {
+      const playlistKnown =
+        playlistDurationSeconds != null &&
+        Number.isFinite(playlistDurationSeconds) &&
+        playlistDurationSeconds > 0;
+      // No corroboration available yet — wait rather than reject on a
+      // provisional native duration alone.
+      if (!playlistKnown) return { status: 'pending' };
+      const playlistAlsoShort =
+        playlistDurationSeconds <
+          expectedSeconds * TRUNCATION_MIN_RATIO &&
+        expectedSeconds - playlistDurationSeconds >=
+          TRUNCATION_MIN_SHORT_MINUTES * 60;
+      // Playlist sums to ~expected while native reports short: the native
+      // duration is provisional; wait for it to settle instead of switching.
+      if (!playlistAlsoShort) return { status: 'pending' };
+    }
     return { status: 'checked', reason: 'truncated' };
   }
   if (durationSeconds >= expectedSeconds) {

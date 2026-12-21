@@ -73,6 +73,8 @@ export interface PlaybackServer {
    * `resolver` is `flixquest`. Used as `?provider=` on stream-movie/tv.
    */
   scraperProviderId?: string;
+  /** FlixQuest provider `content` tag (e.g. "anime"); drives anime ordering. */
+  scraperContent?: string;
 }
 
 export interface AddServerOptions {
@@ -379,6 +381,7 @@ export const ServersProvider = ({ children }: { children: ReactNode }) => {
             builtIn: true,
             resolver: 'flixquest' as const,
             scraperProviderId: p.id,
+            scraperContent: p.content,
           })),
         );
       } catch {

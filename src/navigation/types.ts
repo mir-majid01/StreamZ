@@ -85,6 +85,10 @@ export type RootStackParamList = {
     /** When true, this item came from the anime or VIP hentai catalog and
      * audio-language mismatch should not trigger automatic source switching. */
     isAnime?: boolean;
+    /** Continuous episode number across seasons (anime numbering fallback). */
+    absoluteEpisode?: number;
+    /** Per-season episode counts so Player can recompute absolute on switch. */
+    seasonEpisodeCounts?: Array<{ season_number: number; episode_count?: number }>;
   };
 };
 

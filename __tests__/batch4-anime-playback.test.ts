@@ -52,7 +52,7 @@ describe('batch4 anime playback', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/master.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
   it('probe segment-deep ok path still ok (movie regression)', async () => {
@@ -75,7 +75,7 @@ describe('batch4 anime playback', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/master.m3u8', {}),
-    ).resolves.toBe('ok');
+    ).resolves.toMatchObject({ status: 'ok' });
   });
 
   it('PlayerScreen guards: failover clears failed source, probes resolved', () => {
@@ -88,7 +88,7 @@ describe('batch4 anime playback', () => {
     expect(src).toContain('mergePlaybackHeaders(');
     // patient retry runs before uncertain-direct fallback
     expect(src.indexOf('owedAPatientTurn.slice')).toBeLessThan(
-      src.indexOf('const directFallback = fallbackUncertainDirect'),
+      src.indexOf('const directFallback = selectProbeFallback('),
     );
   });
 });

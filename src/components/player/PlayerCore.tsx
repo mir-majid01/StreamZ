@@ -188,7 +188,7 @@ import {
 import { File } from 'expo-file-system';
 import {
   fetchHlsMasterInfo,
-  fetchHlsPlaylistType,
+  fetchHlsPlaylistClassification,
   formatResolutionLabel,
   type HlsAudioRendition,
   type HlsPlaylistType,
@@ -1090,7 +1090,14 @@ export const PlayerCore = ({
     mediaKey: string;
     type: HlsPlaylistType;
     resolved: boolean;
-  }>({ mediaKey: '', type: 'UNKNOWN', resolved: false });
+    /** Playlist #EXTINF sum corroborating (or refuting) native duration. */
+    totalDurationSeconds: number | null;
+  }>({
+    mediaKey: '',
+    type: 'UNKNOWN',
+    resolved: false,
+    totalDurationSeconds: null,
+  });
   const [nativeVideoTracks, setNativeVideoTracks] = useState<VideoTrack[]>([]);
   const [detectedResolutionLabel, setDetectedResolutionLabel] = useState<string | null>(null);
   const [selectedVariantUri, setSelectedVariantUri] = useState<string | null>(
@@ -1827,7 +1834,12 @@ export const PlayerCore = ({
     // Any manifest change invalidates the previous classification. The
     // `resolved: false` state means "not classified yet", which is distinct
     // from "classified as UNKNOWN" — the truncation guard waits for it.
-    setHlsClassification({ mediaKey: mediaIdentityKey, type: 'UNKNOWN', resolved: false });
+    setHlsClassification({
+      mediaKey: mediaIdentityKey,
+      type: 'UNKNOWN',
+      resolved: false,
+      totalDurationSeconds: null,
+    });
     if (!isHls || !masterUri || isOfflineSource) {
       setHlsVariants([]);
       setHlsAudioRenditions([]);
@@ -1856,6 +1868,7 @@ export const PlayerCore = ({
           mediaKey: mediaIdentityKey,
           type: info.playlistType,
           resolved: true,
+          totalDurationSeconds: info.playlistDurationSeconds,
         });
         evaluateAudioMismatch();
       }
@@ -1890,14 +1903,28 @@ export const PlayerCore = ({
     if (!hlsVariants.some((variant) => variant.uri === selectedVariantUri)) return;
     if (hlsClassification.mediaKey !== mediaIdentityKey) return;
     let cancelled = false;
-    fetchHlsPlaylistType(selectedVariantUri, sourceObj?.headers, undefined, {
-      reuseCached: true,
-    }).then((type) => {
+    fetchHlsPlaylistClassification(
+      selectedVariantUri,
+      sourceObj?.headers,
+      undefined,
+      { reuseCached: true },
+    ).then(({ type, totalDurationSeconds }) => {
       if (cancelled) return;
       setHlsClassification((current) => {
         if (current.mediaKey !== mediaIdentityKey) return current;
-        if (current.resolved && current.type === type) return current;
-        return { mediaKey: mediaIdentityKey, type, resolved: true };
+        if (
+          current.resolved &&
+          current.type === type &&
+          current.totalDurationSeconds === totalDurationSeconds
+        ) {
+          return current;
+        }
+        return {
+          mediaKey: mediaIdentityKey,
+          type,
+          resolved: true,
+          totalDurationSeconds,
+        };
       });
     });
     return () => {
@@ -2228,6 +2255,7 @@ export const PlayerCore = ({
   //   * The screen enforces a per-session failover cap via maxTruncatedFailovers.
   // -------------------------------------------------------------------------
   const decidedTruncationIdentityRef = useRef<string | null>(null);
+  const reportedSkippedTruncationRef = useRef<string | null>(null);
   const onTruncatedStreamRef = useRef(onTruncatedStream);
   const onTruncatedDiagnosticsRef = useRef(onTruncatedDiagnostics);
   onTruncatedStreamRef.current = onTruncatedStream;
@@ -2252,14 +2280,20 @@ export const PlayerCore = ({
       durationSeconds: duration,
       expectedRuntimeMinutes,
       expectedRuntimeSettled: expectedRuntimeSettled === true,
+      playlistDurationSeconds: hlsClassification.resolved
+        ? hlsClassification.totalDurationSeconds
+        : undefined,
     });
     // Still waiting for evidence — do NOT consume the one-shot decision.
     if (evaluation.status === 'pending') return;
 
-    // A decision has been made for this playback identity.
-    decidedTruncationIdentityRef.current = playbackIdentityKey;
-
     if (evaluation.status === 'skipped') {
+      // A skip (live/unknown/missing runtime) is not a verdict: do not
+      // consume the one-shot, so a later classification (pinned variant,
+      // settled runtime) can still decide. Diagnostics deduped per reason.
+      const skipKey = `${playbackIdentityKey}:${evaluation.reason}`;
+      if (reportedSkippedTruncationRef.current === skipKey) return;
+      reportedSkippedTruncationRef.current = skipKey;
       onTruncatedDiagnosticsRef.current?.({
         expectedRuntimeMinutes:
           expectedRuntimeMinutes != null && Number.isFinite(expectedRuntimeMinutes)
@@ -2273,6 +2307,8 @@ export const PlayerCore = ({
       return;
     }
 
+    // Only a checked comparison consumes the one-shot decision.
+    decidedTruncationIdentityRef.current = playbackIdentityKey;
     onTruncatedDiagnosticsRef.current?.({
       expectedRuntimeMinutes,
       actualDurationSeconds: duration,

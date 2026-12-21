@@ -46,3 +46,38 @@ export const resolveAnimeIdentity = (
   if (isAnimation === false || isJaKo === false) return false;
   return routeHint;
 };
+
+export interface SeasonEpisodeCount {
+  season_number: number;
+  episode_count?: number | null;
+}
+
+/**
+ * Absolute (continuous) episode number across seasons: anime catalogues
+ * often number a long series 1x{absolute} while TMDB splits it into
+ * seasons. Sums `episode_count` of earlier regular seasons (specials,
+ * season 0, excluded) and adds the episode. Returns undefined when any
+ * earlier season's count is unknown — guessing would point at the wrong
+ * episode.
+ */
+export const computeAbsoluteEpisode = (
+  seasons: readonly SeasonEpisodeCount[] | null | undefined,
+  season: number | null | undefined,
+  episode: number | null | undefined,
+): number | undefined => {
+  if (season == null || episode == null || season < 1 || episode < 1) {
+    return undefined;
+  }
+  if (season === 1) return episode;
+  if (!seasons?.length) return undefined;
+  let total = episode;
+  for (let s = 1; s < season; s += 1) {
+    const entry = seasons.find((x) => x.season_number === s);
+    const count = entry?.episode_count;
+    if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
+      return undefined;
+    }
+    total += count;
+  }
+  return total;
+};

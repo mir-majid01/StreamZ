@@ -373,3 +373,22 @@ export function selectionDeadlineExceeded(
 ): boolean {
   return remainingSelectionBudgetMs(startedAtMs, nowMs, deadlineMs) <= 0;
 }
+
+/**
+ * Pick the unverified fallback to mount when no candidate probed `ok`.
+ * Preference is by probe verdict first (uncertain > timeout > dead — a
+ * "dead" verdict can be a Range/fingerprint rejection the player would not
+ * hit, so the best-ranked dead candidate still gets mounted before server
+ * failover rather than being discarded), and by rank order within a verdict
+ * — never by probe completion order, which is network noise.
+ */
+export function selectProbeFallback<T>(
+  ranked: readonly T[],
+  statusOf: (item: T) => 'ok' | 'uncertain' | 'dead' | 'timeout' | undefined,
+): T | null {
+  for (const wanted of ['uncertain', 'timeout', 'dead'] as const) {
+    const hit = ranked.find((item) => statusOf(item) === wanted);
+    if (hit) return hit;
+  }
+  return null;
+}

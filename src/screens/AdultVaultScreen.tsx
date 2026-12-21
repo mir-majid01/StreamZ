@@ -73,6 +73,7 @@ import {
   loadTelegramFeed,
   loadTeraboxFeed,
   loadVipExtraSources,
+  vipEmptyStateText,
   type VipExtraItem,
 } from '@/src/services/VipExtraSourcesService';
 import type { RootStackScreenProps } from '@/src/navigation/types';
@@ -340,7 +341,9 @@ export const AdultVaultScreen = ({
       const feed = await loadTelegramFeed(allChannels);
       if (!mountedRef.current) return;
       setTelegramItems(feed.items);
-      setTelegramErrors(feed.errors);
+      setTelegramErrors(
+        sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
+      );
     } catch (e) {
       if (!mountedRef.current) return;
       setTelegramItems([]);
@@ -373,7 +376,9 @@ export const AdultVaultScreen = ({
       const feed = await loadTeraboxFeed(allLinks);
       if (!mountedRef.current) return;
       setTeraboxItems(feed.items);
-      setTeraboxErrors(feed.errors);
+      setTeraboxErrors(
+        sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
+      );
     } catch (e) {
       if (!mountedRef.current) return;
       setTeraboxItems([]);
@@ -722,14 +727,28 @@ export const AdultVaultScreen = ({
     );
   }, [mergedVideos, query]);
 
+  const extraById = useMemo(
+    () =>
+      new Map(
+        [...telegramItems, ...teraboxItems].map((x) => [x.id, x] as const),
+      ),
+    [telegramItems, teraboxItems],
+  );
+
   const renderVideoCard = useCallback(
     ({ item }: { item: AdultVideoItem }) => {
       const isBusy = resolvingId === item.id;
       const isSaved = downloadedIds.has(item.id);
       const isFav = favoriteIds.has(item.id);
+      // Merged Telegram/Terabox extras must open the extra detail (which
+      // resolves playback); the catalog detail gets embedUrl '' for Terabox
+      // and the tap fails.
+      const extra = extraById.get(item.id);
+      const openCard = () =>
+        extra ? openExtraDetail(extra) : openVideoDetail(item);
       return (
         <View style={[styles.videoCard, { width: cardWidth }]}>
-          <Pressable onPress={() => openVideoDetail(item)}>
+          <Pressable onPress={openCard}>
             <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
               <Image
                 source={{ uri: item.thumbUrl }}
@@ -737,7 +756,7 @@ export const AdultVaultScreen = ({
                 resizeMode="cover"
               />
               <Pressable
-                onPress={() => void toggleVipFavorite(item)}
+                onPress={() => (extra ? openExtraDetail(extra) : void toggleVipFavorite(item))}
                 hitSlop={8}
                 style={[styles.starBadge, isFav && styles.starBadgeActive]}
               >
@@ -765,7 +784,7 @@ export const AdultVaultScreen = ({
           </Pressable>
 
           <View style={styles.cardBody}>
-            <Pressable onPress={() => openVideoDetail(item)}>
+            <Pressable onPress={openCard}>
               <Text size="xs" bold numberOfLines={2} className="text-white">
                 {item.title}
               </Text>
@@ -779,7 +798,7 @@ export const AdultVaultScreen = ({
               </HStack>
               <HStack space="xs" className="items-center">
                 <Pressable
-                  onPress={() => void toggleVipFavorite(item)}
+                  onPress={() => (extra ? openExtraDetail(extra) : void toggleVipFavorite(item))}
                   hitSlop={6}
                   style={[styles.favBtn, isFav && styles.favBtnActive]}
                 >
@@ -790,7 +809,7 @@ export const AdultVaultScreen = ({
                   />
                 </Pressable>
                 <Pressable
-                  onPress={() => void handleRequestDownload(item)}
+                  onPress={() => (extra ? openExtraDetail(extra) : void handleRequestDownload(item))}
                   disabled={isBusy}
                   style={[styles.dlBtn, isSaved && styles.dlBtnSaved]}
                 >
@@ -814,7 +833,7 @@ export const AdultVaultScreen = ({
         </View>
       );
     },
-    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight, openVideoDetail],
+    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight, openVideoDetail, openExtraDetail, extraById],
   );
 
   const feedHeader = useMemo(
@@ -1173,10 +1192,14 @@ export const AdultVaultScreen = ({
             <View style={styles.emptyBox}>
               <Star size={28} color="#FBBF24" />
               <Text size="sm" bold className="text-white mt-3">
-                No Favorites yet
+                {query.trim() ? 'No favorites matched' : 'No Favorites yet'}
               </Text>
               <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                Tap the star icon on any video to save it to your private Favorites list.
+                {vipEmptyStateText(
+                  'favorites',
+                  query,
+                  'Tap the star icon on any video to save it to your private Favorites list.',
+                )}
               </Text>
             </View>
           }
@@ -1311,9 +1334,13 @@ export const AdultVaultScreen = ({
                     : 'No Telegram videos yet'}
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                  {telegramChannels.length === 0
-                    ? 'Add a public channel above to load its video posts. Admin-configured channels appear automatically.'
-                    : 'Use Refresh to pull fresh posts, or try another public channel.'}
+                  {vipEmptyStateText(
+                    'telegram',
+                    query,
+                    telegramChannels.length === 0
+                      ? 'Add a public channel above to load its video posts. Admin-configured channels appear automatically.'
+                      : 'Use Refresh to pull fresh posts, or try another public channel.',
+                  )}
                 </Text>
               </View>
             )
@@ -1387,7 +1414,11 @@ export const AdultVaultScreen = ({
                   No Terabox videos found
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                  Use Refresh to try the links again.
+                  {vipEmptyStateText(
+                    'terabox',
+                    query,
+                    'Use Refresh to try the links again.',
+                  )}
                 </Text>
               </View>
             )
@@ -1431,7 +1462,11 @@ export const AdultVaultScreen = ({
                 No VIP Downloads yet
               </Text>
               <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                Tap Save on any video to download it privately inside the VIP Vault.
+                {vipEmptyStateText(
+                  'downloads',
+                  query,
+                  'Tap Save on any video to download it privately inside the VIP Vault.',
+                )}
               </Text>
             </View>
           }

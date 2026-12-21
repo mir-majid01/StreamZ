@@ -184,7 +184,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     })) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/truncated.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('treats a 204 response with no content as dead', async () => {
@@ -196,7 +196,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     })) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/empty.mp4', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
   it('treats a JSON error page served as 200 as dead', async () => {
@@ -208,7 +208,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     })) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/api.mp4', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
   it('rejects an HTML child response even when the playlist itself looked valid', async () => {
@@ -230,10 +230,10 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/html-child.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
-  it('does not accept a 403 child segment as a working stream', async () => {
+  it('treats a 403 child segment as uncertain, not dead (Range/fingerprint rejection)', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       if (String(input).endsWith('.m3u8')) {
         return {
@@ -247,7 +247,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/forbidden-child.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'uncertain', stage: 'segment', httpStatus: 403, host: 'cdn.example' });
   });
 
   it('keeps 416 on a child segment as uncertain', async () => {
@@ -268,7 +268,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/range416.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('marks a child variant playlist without #EXTM3U as dead', async () => {
@@ -291,7 +291,7 @@ describe('StreamflixService.probeStreamUrl evidence checks', () => {
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/master.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 });
 

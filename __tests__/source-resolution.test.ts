@@ -284,8 +284,10 @@ describe('StreamflixService resilience and negative caching', () => {
 
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('StreamflixService.isExtractorUnavailable(current.extractor)');
-    expect(player).toContain("} else if (status === 'timeout' && !fallbackTimeoutDirect) {");
-    expect(player).toContain('const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;');
+    // Batch 6: uncertain/timeout/dead fallback retained by rank via
+    // selectProbeFallback, not by probe completion order.
+    expect(player).toContain('probeStatusById.set(candidate.id, probe.status);');
+    expect(player).toContain('const directFallback = selectProbeFallback(');
     expect(player).toContain('StreamflixService.resetTransientCaches();');
 
     const serversHook = readFileSync(resolve(ROOT, 'src/hooks/useServers.tsx'), 'utf8');
@@ -319,7 +321,7 @@ describe('StreamflixService resilience and negative caching', () => {
 
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/ok.mp4', {}),
-    ).resolves.toBe('ok');
+    ).resolves.toMatchObject({ status: 'ok' });
     expect(fetchMock).toHaveBeenCalledWith(
       'https://cdn.example/ok.mp4',
       expect.objectContaining({
@@ -328,16 +330,16 @@ describe('StreamflixService resilience and negative caching', () => {
     );
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/html-trap.mp4', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/tiny.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('treats 403 from the known weak Vidrock proxies as dead, not uncertain', async () => {
@@ -352,18 +354,18 @@ describe('StreamflixService resilience and negative caching', () => {
         'https://planetaryodyssey.xyz/tv/abc/bigtits.m3u8',
         {},
       ),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl(
         'https://cdn.ngcloud.app/tv/abc/master.m3u8',
         {},
       ),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     // A regular CDN's 403 is still only unproven: the player may succeed
     // with different transport/fingerprint than Node's fetch.
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('validates HLS playlist bodies and rejects dead or stalled child segments', async () => {
@@ -405,13 +407,13 @@ describe('StreamflixService resilience and negative caching', () => {
 
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/good.m3u8', {}),
-    ).resolves.toBe('ok');
+    ).resolves.toMatchObject({ status: 'ok' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/not-hls.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/dead-child.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
   it('does not block listSources on stalled Hexa/VidLink once Vidrock has a direct stream', async () => {

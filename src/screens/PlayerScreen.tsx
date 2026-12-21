@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, Pressable, StatusBar } from 'react-native';
+import { Platform, Pressable, Share, StatusBar } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, RefreshCw, VideoOff } from 'lucide-react-native';
 import { useKeepAwake } from 'expo-keep-awake';
@@ -33,7 +33,15 @@ import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
-import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
+import {
+  computeAbsoluteEpisode,
+  resolveAnimeIdentity,
+} from '@/src/utils/animeIdentity';
+import {
+  createPlaybackAttemptLog,
+  formatPlaybackDiagnostics,
+  type PlaybackAttemptInput,
+} from '@/src/utils/playbackDiagnostics';
 import { clearReopenResume } from '@/src/utils/reopenResume';
 import {
   endPlaybackSession,
@@ -71,6 +79,7 @@ import {
   FlixQuestService,
   friendlyScraperError,
   isFlixQuestServer,
+  orderServersForAnime,
 } from '@/src/services/FlixQuestService';
 import {
   getReleaseDate,
@@ -90,6 +99,7 @@ import {
   raceCandidateBatch,
   withinBudget,
   remainingSelectionBudgetMs,
+  selectProbeFallback,
   selectionDeadlineExceeded,
   type BatchCandidateOutcome,
   type FailureReason,
@@ -203,6 +213,8 @@ export const PlayerScreen = ({
     localSourceId,
     privateVault = false,
     isAnime: routeIsAnime,
+    absoluteEpisode: routeAbsoluteEpisode,
+    seasonEpisodeCounts,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
   // Derive from the current item's metadata; route hint only applies
@@ -321,6 +333,29 @@ export const PlayerScreen = ({
   const [episode, setEpisode] = useState<number | undefined>(initialEpisode);
   const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState<string | undefined>(initialSubtitle);
+
+  // Redacted per-attempt log (host only, never URIs/tokens) the user can
+  // share from the loader / no-source screen when playback fails.
+  const attemptLogRef = useRef(createPlaybackAttemptLog());
+  const [diagnosticsCount, setDiagnosticsCount] = useState(0);
+  const recordAttempt = useCallback((input: PlaybackAttemptInput) => {
+    attemptLogRef.current.record(input);
+    setDiagnosticsCount(attemptLogRef.current.size());
+  }, []);
+  const shareDiagnostics = useCallback(() => {
+    void Share.share({
+      message: formatPlaybackDiagnostics(
+        {
+          title: getTitle(itemRef.current),
+          mediaType: type,
+          season,
+          episode,
+          isAnime: isAnime === true,
+        },
+        attemptLogRef.current.entries(),
+      ),
+    }).catch(() => undefined);
+  }, [type, season, episode, isAnime]);
 
   // Automatic issue reports (no video, long buffering, unavailable content,
   // dub failure). Private-vault playback is never auto-reported.
@@ -985,7 +1020,14 @@ export const PlayerScreen = ({
       }
       const updated = new Set(triedServerIds).add(activeServer.id);
       for (const extraId of extraTriedIds) updated.add(extraId);
-      const next = servers.find((s) => !updated.has(s.id));
+      const next = orderServersForAnime(servers, isAnime === true).find(
+        (s) => !updated.has(s.id),
+      );
+      recordAttempt({
+        server: activeServer.name,
+        outcome: next ? 'server-failover' : 'no-servers-left',
+        detail: next ? `next=${next.name}` : undefined,
+      });
       setTriedServerIds(updated);
       if (!next) {
         abandonReplacement(extraTriedIds);
@@ -1003,9 +1045,12 @@ export const PlayerScreen = ({
       smartPlayEnabled,
       servers,
       activeServer.id,
+      activeServer.name,
       triedServerIds,
       switchToServer,
       abandonReplacement,
+      isAnime,
+      recordAttempt,
     ],
   );
 
@@ -1192,7 +1237,12 @@ export const PlayerScreen = ({
       // results from a stale attempt (started by a previous effect run).
       const attemptEpoch = resolutionAttemptEpochRef.current + 1;
       resolutionAttemptEpochRef.current = attemptEpoch;
-      const attemptStartedAt = Date.now();
+      let attemptStartedAt = Date.now();
+      const absoluteEpisode =
+        computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) ??
+        (season === initialSeason && episode === initialEpisode
+          ? routeAbsoluteEpisode
+          : undefined);
       const selectionRemainingMs = () =>
         remainingSelectionBudgetMs(attemptStartedAt, Date.now());
       // No mutex is held during resolution: finish() is gated by the epoch
@@ -1224,6 +1274,7 @@ export const PlayerScreen = ({
                     mediaType: type,
                     season,
                     episode,
+                    content: currentServer.scraperContent,
                   },
                   signal,
                 )
@@ -1237,6 +1288,7 @@ export const PlayerScreen = ({
                     year,
                     imdbId: imdbIdForListingRef.current,
                     isAnime,
+                    absoluteEpisode,
                   },
                   signal,
                 ),
@@ -1284,6 +1336,15 @@ export const PlayerScreen = ({
           }
         }
         if (cancelled || resolvedRef.current) return;
+        // Anime guarantee: listing (5s + 12s retry, movie listers awaited)
+        // must not consume the candidate window — Tooniboy extraction gets
+        // the full selection deadline from listing completion.
+        if (isAnime) attemptStartedAt = Date.now();
+        recordAttempt({
+          server: currentServer.name,
+          outcome: 'listed',
+          detail: `${listed.length} candidates`,
+        });
         markPlayback('listing_done');
         listedCacheRef.current = { key: targetKey, sources: listed };
         // Populate the cross-mount cache only from a fresh, non-empty
@@ -1298,6 +1359,7 @@ export const PlayerScreen = ({
         // source picker walk candidates in the same order the resolver does.
         const ranked = rankSources(listed, {
           platform: Platform.OS,
+          isAnime: isAnime === true,
           preferredAudioLanguages: buildPreferredAudioOrder(
             audioSettings.preferredLanguage,
           ),
@@ -1362,6 +1424,23 @@ export const PlayerScreen = ({
         const order = attempted.filter(
           (s) => !triedStreamflixIdsRef.current.has(s.id),
         );
+        const rankIndexOf = new Map(order.map((c, i) => [c.id, i]));
+        const probeStatusById = new Map<
+          string,
+          'ok' | 'uncertain' | 'dead' | 'timeout'
+        >();
+        // Best-ranked probe-dead resolved candidate (extractor/FlixQuest),
+        // mounted unverified only after everything else is exhausted.
+        let fallbackDead: StreamflixSource | null = null;
+        const retainDead = (candidateId: string, resolved: StreamflixSource) => {
+          if (
+            !fallbackDead ||
+            (rankIndexOf.get(candidateId) ?? 999) <
+              (rankIndexOf.get(fallbackDead.id) ?? 999)
+          ) {
+            fallbackDead = resolved;
+          }
+        };
         /**
          * One candidate's turn. `'retry'` means only our own first-contact
          * deadline stopped it, so it is a candidate worth the patient budget.
@@ -1409,25 +1488,56 @@ export const PlayerScreen = ({
           }
           if (cancelled || resolvedRef.current) return 'stop';
           if (resolved?.uri) {
-            // FlixQuest/extractor URIs used to mount in ExoPlayer unprobed;
-            // a dead CDN then cost a full player failure + toast serially.
-            const probeStatus = await StreamflixService.probeStreamUrl(
-              resolved.uri,
-              mergePlaybackHeaders(
-                playbackHeadersFor(currentServer),
-                resolved.headers,
-              ),
-              effectController.signal,
-            ).catch(() => 'uncertain' as const);
-            if (cancelled || resolvedRef.current) return 'stop';
-            if (probeStatus === 'dead') {
-              markTriedStreamflixRef.current(candidate.id);
-              return 'next';
+            // Probe primary then alternates (e.g. Tooniboy Ruby -> Vidmoly):
+            // a probe-dead primary falls through to its sibling instead of
+            // discarding the whole extraction.
+            for (const variant of StreamflixService.flattenAlternates([
+              resolved,
+            ])) {
+              const probeStartedAt = Date.now();
+              const probe = await StreamflixService.probeStreamUrl(
+                variant.uri,
+                mergePlaybackHeaders(
+                  playbackHeadersFor(currentServer),
+                  variant.headers,
+                ),
+                effectController.signal,
+              ).catch(() => ({
+                status: 'uncertain' as const,
+                stage: 'master' as const,
+                httpStatus: null,
+                host: null,
+              }));
+              recordAttempt({
+                server: currentServer.name,
+                extractor: variant.extractor,
+                sourceName: variant.name,
+                uri: variant.uri,
+                host: probe.host,
+                probeStatus: probe.status,
+                probeStage: probe.stage,
+                httpStatus: probe.httpStatus,
+                outcome: probe.status === 'dead' ? 'probe-dead' : 'mount',
+                durationMs: Date.now() - probeStartedAt,
+              });
+              if (cancelled || resolvedRef.current) return 'stop';
+              if (probe.status === 'dead') {
+                retainDead(candidate.id, variant);
+                continue;
+              }
+              setTryingStreamflixSource(null);
+              playResolvedSourceRef.current(variant, attemptEpoch);
+              return 'stop';
             }
-            setTryingStreamflixSource(null);
-            playResolvedSourceRef.current(resolved, attemptEpoch);
-            return 'stop';
+            markTriedStreamflixRef.current(candidate.id);
+            return 'next';
           }
+          recordAttempt({
+            server: currentServer.name,
+            extractor: candidate.extractor,
+            sourceName: candidate.name,
+            outcome: 'extract-miss',
+          });
           markTriedStreamflixRef.current(candidate.id);
           return 'next';
         };
@@ -1436,8 +1546,6 @@ export const PlayerScreen = ({
         // dead or hanging CDNs fail together instead of blocking one-by-one.
         const owedAPatientTurn: StreamflixSource[] = [];
         const timedOutExtractors = new Set<string>();
-        let fallbackUncertainDirect: StreamflixSource | null = null;
-        let fallbackTimeoutDirect: StreamflixSource | null = null;
         const preferredAudioOrder = buildPreferredAudioOrder(
           audioSettings.preferredLanguage,
         );
@@ -1537,20 +1645,29 @@ export const PlayerScreen = ({
             >(
               batch,
               async (candidate, batchSignal) => {
-                const status = await StreamflixService.probeStreamUrl(
+                const probeStartedAt = Date.now();
+                const probe = await StreamflixService.probeStreamUrl(
                   candidate.uri,
                   candidate.headers,
                   batchSignal,
                 );
                 markPlayback('probe_done');
-                if (status === 'ok') return { status: 'ok', value: candidate };
-                if (status === 'dead') {
-                  deadDirectIds.add(candidate.id);
-                } else if (status === 'uncertain' && !fallbackUncertainDirect) {
-                  fallbackUncertainDirect = candidate;
-                } else if (status === 'timeout' && !fallbackTimeoutDirect) {
-                  fallbackTimeoutDirect = candidate;
-                }
+                probeStatusById.set(candidate.id, probe.status);
+                recordAttempt({
+                  server: currentServer.name,
+                  extractor: candidate.extractor,
+                  sourceName: candidate.name,
+                  uri: candidate.uri,
+                  host: probe.host,
+                  probeStatus: probe.status,
+                  probeStage: probe.stage,
+                  httpStatus: probe.httpStatus,
+                  outcome: probe.status === 'ok' ? 'mount' : 'probe',
+                  durationMs: Date.now() - probeStartedAt,
+                });
+                if (probe.status === 'ok')
+                  return { status: 'ok', value: candidate };
+                if (probe.status === 'dead') deadDirectIds.add(candidate.id);
                 return { status: 'miss' };
               },
               { parentSignal: effectController.signal },
@@ -1670,18 +1787,50 @@ export const PlayerScreen = ({
                   ),
                   batchSignal,
                 );
-                if (!resolved?.uri) return { status: 'miss' };
-                const probeStatus = await StreamflixService.probeStreamUrl(
-                  resolved.uri,
-                  mergePlaybackHeaders(
-                    playbackHeadersFor(currentServer),
-                    resolved.headers,
-                  ),
-                  batchSignal,
-                ).catch(() => 'uncertain' as const);
-                return probeStatus === 'dead'
-                  ? { status: 'miss' }
-                  : { status: 'ok', value: resolved };
+                if (!resolved?.uri) {
+                  recordAttempt({
+                    server: currentServer.name,
+                    extractor: candidate.extractor,
+                    sourceName: candidate.name,
+                    outcome: 'extract-miss',
+                  });
+                  return { status: 'miss' };
+                }
+                for (const variant of StreamflixService.flattenAlternates([
+                  resolved,
+                ])) {
+                  const probeStartedAt = Date.now();
+                  const probe = await StreamflixService.probeStreamUrl(
+                    variant.uri,
+                    mergePlaybackHeaders(
+                      playbackHeadersFor(currentServer),
+                      variant.headers,
+                    ),
+                    batchSignal,
+                  ).catch(() => ({
+                    status: 'uncertain' as const,
+                    stage: 'master' as const,
+                    httpStatus: null,
+                    host: null,
+                  }));
+                  recordAttempt({
+                    server: currentServer.name,
+                    extractor: variant.extractor,
+                    sourceName: variant.name,
+                    uri: variant.uri,
+                    host: probe.host,
+                    probeStatus: probe.status,
+                    probeStage: probe.stage,
+                    httpStatus: probe.httpStatus,
+                    outcome: probe.status === 'dead' ? 'probe-dead' : 'mount',
+                    durationMs: Date.now() - probeStartedAt,
+                  });
+                  if (probe.status !== 'dead') {
+                    return { status: 'ok', value: variant };
+                  }
+                  retainDead(candidate.id, variant);
+                }
+                return { status: 'miss' };
               } catch (error) {
                 if (isBudgetFailure(error)) return { status: 'retry' };
                 return {
@@ -1760,8 +1909,35 @@ export const PlayerScreen = ({
           );
           if (outcome === 'stop') return;
         }
-        const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;
-        if (directFallback && !cancelled && !resolvedRef.current) {
+        const directFallback = selectProbeFallback(
+          order.filter((c) => Boolean(c.uri)),
+          (c) => probeStatusById.get(c.id),
+        );
+        const directStatus = directFallback
+          ? probeStatusById.get(directFallback.id)
+          : undefined;
+        // Uncertain/timeout direct beats dead; among dead candidates the
+        // best-ranked (direct or extractor-resolved) mounts unverified
+        // before server failover — probe-dead can be a false verdict.
+        const chosenFallback =
+          directFallback && directStatus !== 'dead'
+            ? directFallback
+            : ([directFallback, fallbackDead].filter(
+                (x): x is StreamflixSource => x != null,
+              ).sort(
+                (a, b) =>
+                  (rankIndexOf.get(a.id) ?? 999) -
+                  (rankIndexOf.get(b.id) ?? 999),
+              )[0] ?? null);
+        if (chosenFallback && !cancelled && !resolvedRef.current) {
+          recordAttempt({
+            server: currentServer.name,
+            extractor: chosenFallback.extractor,
+            sourceName: chosenFallback.name,
+            uri: chosenFallback.uri,
+            probeStatus: directStatus ?? 'dead',
+            outcome: 'fallback-mount-unverified',
+          });
           if (explicitDubAttemptRef.current) {
             explicitDubAttemptRef.current = null;
             notifySelectedDubUnavailableRef.current(
@@ -1770,7 +1946,7 @@ export const PlayerScreen = ({
             );
           }
           setTryingStreamflixSource(null);
-          playResolvedSourceRef.current(directFallback, attemptEpoch);
+          playResolvedSourceRef.current(chosenFallback, attemptEpoch);
           return;
         }
 
@@ -1831,6 +2007,11 @@ export const PlayerScreen = ({
     // Deliberately not `imdbId` or mutable `activeServer`/`item` refs: an unrelated
     // background server refresh or late IMDb enrichment must not cancel the active attempt.
     preferredStreamflixSourceId,
+    recordAttempt,
+    seasonEpisodeCounts,
+    routeAbsoluteEpisode,
+    initialSeason,
+    initialEpisode,
   ]);
 
   const handleSelectStreamflixSource = useCallback(
@@ -1984,6 +2165,9 @@ export const PlayerScreen = ({
             year,
             imdbId: imdbIdForListingRef.current,
             isAnime,
+            absoluteEpisode:
+              computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) ??
+              routeAbsoluteEpisode,
           };
           const listed = await StreamflixService.listSources(
             req,
@@ -1992,6 +2176,7 @@ export const PlayerScreen = ({
           if (cancelled || controller.signal.aborted) return;
           const ranked = rankSources(listed, {
             platform: Platform.OS,
+            isAnime: isAnime === true,
             preferredAudioLanguages: buildPreferredAudioOrder(
               audioSettings.preferredLanguage,
             ),
@@ -2041,6 +2226,9 @@ export const PlayerScreen = ({
           return Array.from(byId.values()).filter(
             (s) =>
               s.id === activeStreamflixSourceId ||
+              // Tooniboy extraction routinely outlasts the dub-probe
+              // window; a timeout there is not proof of death.
+              s.extractor === 'tooniboy' ||
               !s.language?.trim() ||
               Boolean(s.uri) ||
               verifiedIds.has(s.id),
@@ -2085,6 +2273,8 @@ export const PlayerScreen = ({
     episode,
     year,
     isAnime,
+    seasonEpisodeCounts,
+    routeAbsoluteEpisode,
   ]);
 
   // A stream that DID resolve but then failed to actually play (403,
@@ -2092,6 +2282,7 @@ export const PlayerScreen = ({
   // error handler. Also fails over, preserving how far playback got.
   const handlePlaybackFailed = useCallback(
     (resumeFromSeconds: number, reason: FailureReason = 'error') => {
+      recordAttempt({ outcome: 'player-error', detail: reason });
       recordPlaybackFailover(reason);
       // The committed stream failed in the player: drop this target's
       // cross-mount listing so the next mount re-lists instead of replaying
@@ -2270,8 +2461,8 @@ export const PlayerScreen = ({
           duration: 5000,
           render: ({ id }) => (
             <Toast nativeID={id} action="warning" variant="solid">
-              <ToastTitle>All sources truncated</ToastTitle>
-              <ToastDescription>{`Every source checked carried only about ${minutes} minutes of ${expectedLabel}. Keep this source or try another server.`}</ToastDescription>
+              <ToastTitle>These copies look incomplete</ToastTitle>
+              <ToastDescription>{`Every source checked seems to end after about ${minutes} minutes instead of ${expectedLabel}. Keep this source or try another server.`}</ToastDescription>
             </Toast>
           ),
         });
@@ -2303,8 +2494,8 @@ export const PlayerScreen = ({
             duration: 3600,
             render: ({ id }) => (
               <Toast nativeID={id} action="warning" variant="solid">
-                <ToastTitle>This source was truncated</ToastTitle>
-                <ToastDescription>{`It only carried ${minutes} minutes of ${expectedLabel}. Trying another source.`}</ToastDescription>
+                <ToastTitle>This copy looks incomplete</ToastTitle>
+                <ToastDescription>{`It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Trying another source for the full version.`}</ToastDescription>
               </Toast>
             ),
           });
@@ -2319,12 +2510,12 @@ export const PlayerScreen = ({
         duration: 5000,
         render: ({ id }) => (
           <Toast nativeID={id} action="warning" variant="solid">
-            <ToastTitle>This source was truncated</ToastTitle>
-            <ToastDescription>{`It only carries ${minutes} minutes of ${expectedLabel}. Try another server or source for the full film.`}</ToastDescription>
+            <ToastTitle>This copy looks incomplete</ToastTitle>
+            <ToastDescription>{`It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Try another server or source for the full version.`}</ToastDescription>
           </Toast>
         ),
       });
-      setTruncatedFailoverCount((n) => n + 1);
+      // No switch happened, so the failover cap is not consumed.
     },
     [
       playingDownloaded,
@@ -2342,6 +2533,7 @@ export const PlayerScreen = ({
   );
 
   const handlePlaybackConfirmed = useCallback(() => {
+    recordAttempt({ outcome: 'playing' });
     setPlaybackConfirmed(true);
     setLastFailure(null);
     if (activeStreamflixSourceId) {
@@ -2352,7 +2544,7 @@ export const PlayerScreen = ({
         return next;
       });
     }
-  }, [activeStreamflixSourceId]);
+  }, [activeStreamflixSourceId, recordAttempt]);
 
   const handleLongRebuffer = useCallback(
     (durationMs: number) => {
@@ -2546,6 +2738,8 @@ export const PlayerScreen = ({
    * "a clear error with a retry", not an apology the user has to leave.
    */
   const handleRetry = useCallback(() => {
+    attemptLogRef.current.reset();
+    setDiagnosticsCount(0);
     setSessionServerId(null);
     setTriedServerIds(new Set());
     setTruncatedFailoverCount(0);
@@ -3059,6 +3253,17 @@ export const PlayerScreen = ({
               </Text>
             </HStack>
           </Focusable>
+          {diagnosticsCount > 0 ? (
+            <Focusable
+              onPress={shareDiagnostics}
+              className="mt-3 rounded-full border border-border bg-card/95 px-5 py-3"
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+            >
+              <Text size="sm" className="text-foreground">
+                Share diagnostics
+              </Text>
+            </Focusable>
+          ) : null}
         </Center>
         <Pressable
           onPress={() => navigation.goBack()}
@@ -3143,6 +3348,27 @@ export const PlayerScreen = ({
           rightOffset={devRailVisible ? DEV_NAV_RAIL_WIDTH : 0}
         />
       )}
+      {diagnosticsCount > 0 && !scraperDebugEnabled ? (
+        <Pressable
+          onPress={shareDiagnostics}
+          hitSlop={12}
+          style={{
+            position: 'absolute',
+            bottom: 28,
+            alignSelf: 'center',
+            zIndex: 10,
+            borderWidth: 1,
+            borderColor: 'rgba(255,255,255,0.25)',
+            borderRadius: 999,
+            paddingHorizontal: 16,
+            paddingVertical: 8,
+          }}
+        >
+          <Text size="xs" className="text-muted-foreground">
+            Share diagnostics
+          </Text>
+        </Pressable>
+      ) : null}
       {devRailVisible && (
         <ServerLoadingSideNav
           servers={servers}

@@ -24,6 +24,8 @@ export interface FlixQuestStreamRequest {
   season?: number;
   episode?: number;
   full?: boolean;
+  /** Provider content tag, carried onto sources for anime ranking. */
+  content?: string;
 }
 
 const apiRoot = (): string => {
@@ -34,6 +36,24 @@ const apiRoot = (): string => {
 
 export const flixQuestServerId = (providerId: string): string =>
   `${FLIXQUEST_SERVER_PREFIX}${providerId}`;
+
+export const isAnimeContent = (content?: string | null): boolean =>
+  Boolean(content && /anime/i.test(content));
+
+/** Anime titles try anime-tagged FlixQuest providers first (stable otherwise). */
+export const orderServersForAnime = <
+  T extends { scraperContent?: string; resolver?: string },
+>(
+  servers: readonly T[],
+  isAnime: boolean | undefined,
+): T[] => {
+  if (!isAnime) return [...servers];
+  return [...servers].sort((a, b) => {
+    const rank = (x: T) =>
+      x.resolver === 'flixquest' && isAnimeContent(x.scraperContent) ? 0 : 1;
+    return rank(a) - rank(b);
+  });
+};
 
 export const isFlixQuestServer = (server: {
   resolver?: string;
@@ -179,6 +199,7 @@ const mapLink = (
   link: Record<string, unknown>,
   index: number,
   providerId: string,
+  content?: string,
 ): StreamflixSource | null => {
   const url = typeof link.url === 'string' ? link.url.trim() : '';
   if (!url) return null;
@@ -222,6 +243,7 @@ const mapLink = (
     headers,
     subtitles,
     extractor: 'flixquest',
+    ...(content ? { content } : {}),
   };
 };
 
@@ -246,7 +268,7 @@ const listSources = async (
   return rawLinks
     .map((link, index) =>
       link && typeof link === 'object'
-        ? mapLink(link as Record<string, unknown>, index, req.providerId)
+        ? mapLink(link as Record<string, unknown>, index, req.providerId, req.content)
         : null,
     )
     .filter((s): s is StreamflixSource => s != null);

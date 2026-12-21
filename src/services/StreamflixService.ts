@@ -88,6 +88,8 @@ export interface StreamflixResolveRequest {
   imdbId?: string | null;
   /** True only for anime catalogue items; gates the Hindi dub provider. */
   isAnime?: boolean;
+  /** Continuous episode number across seasons (anime 1x{absolute} fallback). */
+  absoluteEpisode?: number;
 }
 
 export interface StreamflixSubtitle {
@@ -117,6 +119,8 @@ export interface StreamflixSource {
     | 'tooniboy'
     | 'flixquest';
   extractUrl?: string;
+  /** Provider content tag (FlixQuest `content`), preserved for ranking. */
+  content?: string;
   /** Additional dub/quality candidates discovered when extracting this entry. */
   alternateSources?: StreamflixSource[];
 }
@@ -238,178 +242,214 @@ const streamflixFetch = async (
 };
 
 export type StreamProbeStatus = 'ok' | 'uncertain' | 'dead' | 'timeout';
+export type StreamProbeStage = 'master' | 'child' | 'segment' | 'file';
+
+export interface StreamProbeResult {
+  status: StreamProbeStatus;
+  /** Which hop decided the verdict. */
+  stage: StreamProbeStage;
+  /** HTTP status of the deciding response, or null on network/timeout. */
+  httpStatus: number | null;
+  /** Host only (never path/query) of the deciding URL, for diagnostics. */
+  host: string | null;
+}
+
+const probeHost = (url: string): string | null => {
+  try {
+    return new URL(url).host.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+};
+
+const isErrorDocumentType = (contentType: string): boolean =>
+  contentType.includes('text/html') ||
+  contentType.includes('application/xhtml') ||
+  contentType.includes('application/json') ||
+  contentType.includes('text/xml') ||
+  contentType.includes('application/xml');
 
 /**
- * Fast header-only GET probe so Smart Play can skip a 502 or black-holed CDN
- * before mounting ExoPlayer, without downloading the media body.
+ * First non-comment playlist line that is provably complete. A 206 Range
+ * response can cut the last line mid-URL (signed segment URLs are long), and
+ * probing that truncated URL manufactures a false "dead". A line is complete
+ * when a newline follows it, or the response was not a partial (206) body.
+ */
+export const firstCompletePlaylistEntry = (
+  text: string,
+  httpStatus: number,
+): string | null => {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const complete =
+      httpStatus !== 206 || i < lines.length - 1 || /\r?\n$/.test(text);
+    return complete ? trimmed : null;
+  }
+  return null;
+};
+
+/**
+ * Fast probe so Smart Play can skip a 502 or black-holed CDN before mounting
+ * ExoPlayer. Playlists are fetched with a 64KB Range (a 1KB window truncated
+ * signed child/segment URLs); segments/files keep a 1KB Range. A 403/405/416
+ * at ANY hop is only "uncertain": CDNs routinely reject the probe's Range or
+ * fingerprint while the native player succeeds, so it must never be treated
+ * as proof of death. (Known weak Vidrock proxies are the one exception: they
+ * 403 the manifest itself with playback headers and never recover.)
  */
 const probeStreamUrl = async (
   url: string,
   headers: Record<string, string>,
   signal?: AbortSignal,
   timeoutMs = PROBE_TIMEOUT_MS,
-): Promise<StreamProbeStatus> => {
-  if (signal?.aborted) return 'timeout';
+): Promise<StreamProbeResult> => {
+  const result = (
+    status: StreamProbeStatus,
+    stage: StreamProbeStage,
+    httpStatus: number | null,
+    atUrl: string = url,
+  ): StreamProbeResult => ({ status, stage, httpStatus, host: probeHost(atUrl) });
+  if (signal?.aborted) return result('timeout', 'master', null);
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
+  let stage: StreamProbeStage = /\.m3u8(\?|#|$)/i.test(url) ? 'master' : 'file';
+  let stageUrl = url;
+  const fetchProbe = (target: string, range: string) =>
+    fetch(target, {
       headers: {
         'User-Agent': USER_AGENT,
         Accept: '*/*',
-        Range: 'bytes=0-1023',
         ...headers,
+        Range: range,
       },
       signal: controller.signal,
     });
-    if (res.ok) {
-      const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
-      const isErrorDocument =
-        contentType.includes('text/html') ||
-        contentType.includes('application/xhtml') ||
-        contentType.includes('application/json') ||
-        contentType.includes('text/xml') ||
-        contentType.includes('application/xml');
-      if (isErrorDocument) {
-        void res.body?.cancel?.().catch(() => {});
-        controller.abort();
-        return 'dead';
-      }
-      const isHlsProbe =
-        contentType.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(url);
-      if (isHlsProbe && typeof res.text === 'function') {
-        const manifest = await res.text();
-        if (!manifest.includes('#EXTM3U')) {
-          controller.abort();
-          return 'dead';
-        }
-        // Check that the first complete child URI (segment or variant playlist)
-        // also answers within the probe window so proxies that emit 200
-        // headers/manifests quickly and hang on edge delivery don't win.
-        const lines = manifest.split(/\r?\n/);
-        let firstEntry: string | null = null;
-        for (let i = 0; i < lines.length; i += 1) {
-          const trimmed = lines[i].trim();
-          if (!trimmed || trimmed.startsWith('#')) continue;
-          const isCompleteLine =
-            res.status !== 206 || i < lines.length - 1 || /\r?\n$/.test(manifest);
-          if (isCompleteLine) {
-            firstEntry = trimmed;
-          }
-          break;
-        }
-        if (!firstEntry) {
-          // A header-only/truncated manifest carries no URI to validate. It is
-          // not proof of a playable stream; let a caller that needs certainty
-          // treat it as uncertain instead of claiming 'ok'.
-          void res.body?.cancel?.().catch(() => {});
-          controller.abort();
-          return 'uncertain';
-        }
-        let childUrl: string | null = null;
-        try {
-          childUrl = new URL(firstEntry, res.url || url).toString();
-        } catch {
-          childUrl = null;
-        }
-        if (!childUrl || !/^https?:\/\//i.test(childUrl)) {
-          void res.body?.cancel?.().catch(() => {});
-          controller.abort();
-          return 'uncertain';
-        }
-        const childRes = await fetch(childUrl, {
-          headers: {
-            'User-Agent': USER_AGENT,
-            Accept: '*/*',
-            Range: 'bytes=0-1023',
-            ...headers,
-          },
-          signal: controller.signal,
-        });
-        let childContentType = '';
-        try {
-          childContentType =
-            childRes.headers?.get?.('content-type')?.toLowerCase() ?? '';
-        } catch {
-          childContentType = '';
-        }
-        const childIsErrorDocument =
-          childContentType.includes('text/html') ||
-          childContentType.includes('application/xhtml') ||
-          childContentType.includes('application/json') ||
-          childContentType.includes('text/xml') ||
-          childContentType.includes('application/xml');
-        const childLooksLikePlaylist =
-          childContentType.includes('mpegurl') ||
-          /\.m3u8(\?|#|$)/i.test(childUrl);
-        if (childRes.ok && !childIsErrorDocument && childRes.status !== 204) {
-          let playlistBodyOk = true;
-          if (childLooksLikePlaylist && typeof childRes.text === 'function') {
-            try {
-              const childText = await childRes.text();
-              playlistBodyOk = childText.includes('#EXTM3U');
-              // Segment-deep: master+variant answering is not proof of
-              // playback (anime CDNs often serve manifests from a live host
-              // and segments from a dead one -> Exo connection-failed).
-              // Probe the variant's first segment too.
-              if (playlistBodyOk) {
-                const segLine = childText.split(/\r?\n/).map((l)=>l.trim()).find((l)=>l && !l.startsWith('#'));
-                if (segLine) {
-                  let segUrl: string|null = null;
-                  try { segUrl = new URL(segLine, childRes.url || childUrl).toString(); } catch { segUrl = null; }
-                  if (segUrl && /^https?:\/\//i.test(segUrl)) {
-                    const segRes = await fetch(segUrl, { headers: { 'User-Agent': USER_AGENT, Accept: '*/*', Range: 'bytes=0-1023', ...headers }, signal: controller.signal });
-                    void segRes.body?.cancel?.().catch(() => {});
-                    if (!segRes.ok && segRes.status !== 416) playlistBodyOk = false;
-                  }
-                }
-              }
-            } catch {
-              playlistBodyOk = false;
-            }
-          } else {
-            void childRes.body?.cancel?.().catch(() => {});
-          }
-          controller.abort();
-          if (!playlistBodyOk) return 'dead';
-          return 'ok';
-        }
-        void childRes.body?.cancel?.().catch(() => {});
-        controller.abort();
-        // A 403/405/416 on the child is not proof of playback: a rejected or
-        // method-mismatched segment will fail ExoPlayer too. Keep 416 as
-        // uncertain (some CDNs dislike a preflight range) and the rest dead.
-        return childRes.status === 416 ? 'uncertain' : 'dead';
-      }
-      if (res.status === 204) {
-        void res.body?.cancel?.().catch(() => {});
-        controller.abort();
-        return 'dead';
-      }
-      // Headers received on non-HLS file — stop reading the body right away.
+  try {
+    const res = await fetchProbe(
+      url,
+      stage === 'master' ? 'bytes=0-65535' : 'bytes=0-1023',
+    );
+    if (!res.ok) {
       void res.body?.cancel?.().catch(() => {});
-      controller.abort();
-      return 'ok';
-    }
-    void res.body?.cancel?.().catch(() => {});
-    controller.abort();
-    if (res.status === 403 || res.status === 405 || res.status === 416) {
-      // A generic 403 stays uncertain because a CDN can reject the probe's
-      // Range request while the native player still succeeds. The known weak
-      // Vidrock proxies are different: they return 403 for the manifest
-      // itself with the playback headers, and mounting that URL only burns
-      // the player's startup budget before failing over. Skip them now.
       if (res.status === 403 && WEAK_PRIMARY_HOST_RE.test(url)) {
-        return 'dead';
+        return result('dead', stage, res.status);
       }
-      return 'uncertain';
+      if (res.status === 403 || res.status === 405 || res.status === 416) {
+        return result('uncertain', stage, res.status);
+      }
+      return result('dead', stage, res.status);
     }
-    return 'dead';
+    const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+    if (isErrorDocumentType(contentType)) {
+      void res.body?.cancel?.().catch(() => {});
+      return result('dead', stage, res.status);
+    }
+    if (res.status === 204) {
+      void res.body?.cancel?.().catch(() => {});
+      return result('dead', stage, res.status);
+    }
+    const isHlsProbe =
+      contentType.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(url);
+    if (!isHlsProbe || typeof res.text !== 'function') {
+      void res.body?.cancel?.().catch(() => {});
+      return result('ok', 'file', res.status);
+    }
+    stage = 'master';
+    const manifest = await res.text();
+    if (!manifest.includes('#EXTM3U')) return result('dead', 'master', res.status);
+    const firstEntry = firstCompletePlaylistEntry(manifest, res.status);
+    if (!firstEntry) return result('uncertain', 'master', res.status);
+    let childUrl: string | null = null;
+    try {
+      childUrl = new URL(firstEntry, res.url || url).toString();
+    } catch {
+      childUrl = null;
+    }
+    if (!childUrl || !/^https?:\/\//i.test(childUrl)) {
+      return result('uncertain', 'master', res.status);
+    }
+    // Child hop: a variant playlist or (media playlist) the first segment.
+    const childIsPlaylistUrl = /\.m3u8(\?|#|$)/i.test(childUrl);
+    stage = childIsPlaylistUrl ? 'child' : 'segment';
+    stageUrl = childUrl;
+    const childRes = await fetchProbe(
+      childUrl,
+      childIsPlaylistUrl ? 'bytes=0-65535' : 'bytes=0-1023',
+    );
+    if (!childRes.ok) {
+      void childRes.body?.cancel?.().catch(() => {});
+      if (
+        childRes.status === 403 ||
+        childRes.status === 405 ||
+        childRes.status === 416
+      ) {
+        return result('uncertain', stage, childRes.status, childUrl);
+      }
+      return result('dead', stage, childRes.status, childUrl);
+    }
+    if (childRes.status === 204) {
+      void childRes.body?.cancel?.().catch(() => {});
+      return result('dead', stage, childRes.status, childUrl);
+    }
+    let childContentType = '';
+    try {
+      childContentType =
+        childRes.headers?.get?.('content-type')?.toLowerCase() ?? '';
+    } catch {
+      childContentType = '';
+    }
+    if (isErrorDocumentType(childContentType)) {
+      void childRes.body?.cancel?.().catch(() => {});
+      return result('dead', stage, childRes.status, childUrl);
+    }
+    const childLooksLikePlaylist =
+      childContentType.includes('mpegurl') || childIsPlaylistUrl;
+    if (!childLooksLikePlaylist || typeof childRes.text !== 'function') {
+      void childRes.body?.cancel?.().catch(() => {});
+      return result('ok', stage, childRes.status, childUrl);
+    }
+    stage = 'child';
+    const childText = await childRes.text();
+    if (!childText.includes('#EXTM3U')) {
+      return result('dead', 'child', childRes.status, childUrl);
+    }
+    // Segment-deep: master+variant answering is not proof of playback (anime
+    // CDNs often serve manifests from a live host and segments from a dead
+    // one). Probe the variant's first complete segment line too; a truncated
+    // or missing segment line is uncertain, never a false ok/dead.
+    const segLine = firstCompletePlaylistEntry(childText, childRes.status);
+    if (!segLine) return result('uncertain', 'child', childRes.status, childUrl);
+    let segUrl: string | null = null;
+    try {
+      segUrl = new URL(segLine, childRes.url || childUrl).toString();
+    } catch {
+      segUrl = null;
+    }
+    if (!segUrl || !/^https?:\/\//i.test(segUrl)) {
+      return result('uncertain', 'child', childRes.status, childUrl);
+    }
+    stage = 'segment';
+    stageUrl = segUrl;
+    const segRes = await fetchProbe(segUrl, 'bytes=0-1023');
+    void segRes.body?.cancel?.().catch(() => {});
+    if (segRes.ok && segRes.status !== 204) {
+      return result('ok', 'segment', segRes.status, segUrl);
+    }
+    if (segRes.status === 403 || segRes.status === 405 || segRes.status === 416) {
+      return result('uncertain', 'segment', segRes.status, segUrl);
+    }
+    return result('dead', 'segment', segRes.status, segUrl);
   } catch (error) {
-    if (controller.signal.aborted || isAbortError(error)) return 'timeout';
-    return 'dead';
+    // A timeout/abort at any hop (segment included) is "timeout", not proof
+    // the stream is dead; other network failures are dead at that hop.
+    if (controller.signal.aborted || isAbortError(error)) {
+      return result('timeout', stage, null, stageUrl);
+    }
+    return result('dead', stage, null, stageUrl);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
@@ -1514,6 +1554,10 @@ const listTooniboy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   params.set('mediaType', req.mediaType);
   if (req.season != null) params.set('season', String(req.season));
   if (req.episode != null) params.set('episode', String(req.episode));
+  if (req.year) params.set('year', String(req.year));
+  if (req.absoluteEpisode != null) {
+    params.set('absoluteEpisode', String(req.absoluteEpisode));
+  }
   return [
     {
       id: 'tooniboy-hindi',
@@ -1616,12 +1660,30 @@ const extractTooniboy = async (
   const mediaType = params.get('mediaType') === 'movie' ? 'movie' : 'tv';
   const season = Number(params.get('season') ?? 1);
   const episode = Number(params.get('episode') ?? 1);
+  const year = params.get('year')?.trim() || '';
+  const absoluteEpisode = Number(params.get('absoluteEpisode') ?? NaN);
   if (!query) return null;
   if (
     mediaType === 'tv' &&
     (!Number.isFinite(season) || !Number.isFinite(episode))
   ) {
     return null;
+  }
+  // Year disambiguates remakes/same-title series in scoring: a candidate
+  // carrying the same year scores 100, no year 60, a different year 0.
+  const wantedTitle = year ? `${query} (${year})` : query;
+  // TMDB SxE first, then continuous numbering 1x{absolute} — long anime are
+  // often catalogued as one season with absolute episode numbers.
+  const episodeTargets: Array<{ season: number; episode: number }> = [
+    { season, episode },
+  ];
+  if (
+    mediaType === 'tv' &&
+    Number.isFinite(absoluteEpisode) &&
+    absoluteEpisode > 0 &&
+    (season !== 1 || absoluteEpisode !== episode)
+  ) {
+    episodeTargets.push({ season: 1, episode: absoluteEpisode });
   }
 
   log('tooniboy: search', query, mediaType, season, episode);
@@ -1644,11 +1706,16 @@ const extractTooniboy = async (
     return null;
   }
   const wantedType = mediaType === 'movie' ? 'movie' : 'series';
-  const candidates = rows
+  type Candidate = {
+    row: { title?: string; type?: string; url?: string };
+    index: number;
+    score: number;
+  };
+  const candidates: Candidate[] = rows
     .map((row, index) => ({
       row,
       index,
-      score: tooniboyTitleScore(query, row.title || ''),
+      score: tooniboyTitleScore(wantedTitle, row.title || ''),
     }))
     .filter(
       (entry) =>
@@ -1666,21 +1733,17 @@ const extractTooniboy = async (
     })
     .slice(0, 2);
 
-  // Content identity: if multiple candidates score >= 85 (exact or stripped
-  // title match), the search is ambiguous — we cannot confirm which title the
-  // user wants. Refuse to play rather than silently substituting a remake or
-  // similarly-named title.
+  // Content identity: multiple >=85 candidates is ambiguous — refuse rather
+  // than substitute a remake. (Year scoring above already resolves the
+  // common same-title-different-year case before this check.)
   const highScored = candidates.filter((c) => c.score >= 85);
   if (highScored.length > 1) {
     log('tooniboy: ambiguous title match', candidates.map((c) => c.row.title));
     return null;
   }
 
-  if (!candidates.length && mediaType === 'tv') {
-    // Tooniboy's search only lists movies for some series (e.g. Doraemon),
-    // even though their TV episodes exist at /episode/<slug>-SxE/.
-    // Fall back to deriving a slug from the title and trying the direct
-    // episode URL before giving up.
+  const slugCandidate = (): Candidate | null => {
+    if (mediaType !== 'tv') return null;
     const fallbackSlug = query
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
@@ -1690,316 +1753,351 @@ const extractTooniboy = async (
       .replace(/-+/g, '-')
       .replace(/^-|-$/g, '')
       .trim();
-    if (fallbackSlug) {
-      candidates.push({
-        row: { title: query, type: 'series', url: `/episode/${fallbackSlug}/` },
-        index: 0,
-        score: 85,
-      });
-    }
-  }
-  if (!candidates.length) return null;
+    if (!fallbackSlug) return null;
+    return {
+      row: { title: query, type: 'series', url: `/episode/${fallbackSlug}/` },
+      index: 0,
+      score: 85,
+    };
+  };
 
-  for (const candidate of candidates) {
+  const extractRuby = async (
+    rubyUrl: string,
+    episodeUrl: string,
+  ): Promise<StreamflixSource | null> => {
+    let rubyRes: Response;
+    try {
+      rubyRes = await streamflixFetch(
+        rubyUrl,
+        {
+          headers: {
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            Referer: episodeUrl,
+          },
+        },
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return null;
+    }
+    if (!rubyRes.ok) return null;
+    await rubyRes.text().catch(() => '');
+    const rubyFinal = rubyRes.url || rubyUrl;
+    const rubyOrigin = originOfUrl(rubyFinal) || originOfUrl(rubyUrl);
+    if (!rubyOrigin) return null;
+    const code =
+      /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyFinal)?.[1] ??
+      /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyUrl)?.[1] ??
+      '';
+    if (!code) return null;
+    let dlRes: Response;
+    try {
+      dlRes = await streamflixFetch(
+        `${rubyOrigin}/dl`,
+        {
+          method: 'POST',
+          headers: {
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Origin: rubyOrigin,
+            Referer: rubyFinal,
+          },
+          body: `op=embed&file_code=${encodeURIComponent(code)}&auto=1&referer=${encodeURIComponent(`${TOONIBOY_ORIGIN}/`)}`,
+        },
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return null;
+    }
+    if (!dlRes.ok) return null;
+    const dlHtml = (await dlRes.text()).replace(/\\\//g, '/');
+    const fileMatch =
+      /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(dlHtml);
+    const masterUrl =
+      fileMatch?.[1]?.trim() ||
+      /https?:\/\/[^"'\s<>]+master\.m3u8[^"'\s<>]*/.exec(dlHtml)?.[0] ||
+      '';
+    if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) return null;
+    const streamHeaders: Record<string, string> = {
+      Referer: `${rubyOrigin}/`,
+      Origin: rubyOrigin,
+      'User-Agent': USER_AGENT,
+    };
+    let masterRes: Response;
+    try {
+      masterRes = await streamflixFetch(
+        masterUrl,
+        {
+          headers: {
+            Accept: 'application/vnd.apple.mpegurl,*/*',
+            ...streamHeaders,
+          },
+        },
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return null;
+    }
+    if (!masterRes.ok) return null;
+    const manifest = await masterRes.text();
+    if (!manifest.includes('#EXTM3U')) return null;
+    if (!tooniboyManifestHasHindiDefault(manifest)) {
+      log('tooniboy: no default Hindi audio', shortUrl(masterUrl));
+      return null;
+    }
+    let resolution: number | undefined;
+    const resRe = /RESOLUTION=(\d+)x(\d+)/g;
+    let resMatch: RegExpExecArray | null;
+    while ((resMatch = resRe.exec(manifest))) {
+      const height = Number(resMatch[2]);
+      if (
+        Number.isFinite(height) &&
+        height > 0 &&
+        (resolution == null || height > resolution)
+      ) {
+        resolution = height;
+      }
+    }
+    log('tooniboy: ok', query, `${season}x${episode}`, shortUrl(masterUrl));
+    return {
+      ...source,
+      uri: masterUrl,
+      kind: 'hls',
+      language: 'Hindi',
+      headers: streamHeaders,
+      subtitles: parseTooniboySubtitles(dlHtml),
+      ...(resolution ? { resolution, quality: `${resolution}p` } : {}),
+    };
+  };
+
+  const extractVidmoly = async (
+    vidmolyUrl: string,
+    episodeUrl: string,
+  ): Promise<StreamflixSource | null> => {
+    let vmRes: Response;
+    try {
+      vmRes = await streamflixFetch(
+        vidmolyUrl,
+        {
+          headers: {
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            Referer: episodeUrl,
+          },
+        },
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return null;
+    }
+    if (!vmRes.ok) return null;
+    const vmHtml = (await vmRes.text()).replace(/\\\//g, '/');
+    const vmFile =
+      /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(vmHtml)?.[1]?.trim() ||
+      /https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/.exec(vmHtml)?.[0] ||
+      '';
+    if (!vmFile || !/^https?:\/\//i.test(vmFile)) return null;
+    const vmOrigin = originOfUrl(vmRes.url || vidmolyUrl) || 'https://vidmoly.net';
+    const vmHeaders: Record<string, string> = {
+      Referer: vidmolyUrl,
+      Origin: vmOrigin,
+      'User-Agent': USER_AGENT,
+    };
+    let vmMasterRes: Response;
+    try {
+      vmMasterRes = await streamflixFetch(
+        vmFile,
+        {
+          headers: {
+            Accept: 'application/vnd.apple.mpegurl,*/*',
+            ...vmHeaders,
+          },
+        },
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return null;
+    }
+    if (!vmMasterRes.ok) return null;
+    const vmManifest = await vmMasterRes.text();
+    if (!vmManifest.includes('#EXTM3U')) return null;
+    // Vidmoly muxes one untagged audio track; only claim Hindi when the
+    // manifest proves a default Hindi track, else strip the claim/name.
+    const provenHindi = tooniboyManifestHasHindiDefault(vmManifest);
+    let vmResolution: number | undefined;
+    const vmResRe = /RESOLUTION=(\d+)x(\d+)/g;
+    let vmMatch: RegExpExecArray | null;
+    while ((vmMatch = vmResRe.exec(vmManifest))) {
+      const height = Number(vmMatch[2]);
+      if (
+        Number.isFinite(height) &&
+        height > 0 &&
+        (vmResolution == null || height > vmResolution)
+      ) {
+        vmResolution = height;
+      }
+    }
+    log(
+      'tooniboy: vidmoly',
+      provenHindi ? 'verified Hindi' : 'no Hindi track (labelled as non-Hindi)',
+      shortUrl(vmFile),
+    );
+    return {
+      ...source,
+      uri: vmFile,
+      kind: 'hls',
+      headers: vmHeaders,
+      subtitles: parseTooniboySubtitles(vmHtml),
+      ...(provenHindi
+        ? { language: 'Hindi' }
+        : { name: 'Tooniboy (unverified audio)', language: undefined }),
+      ...(vmResolution
+        ? { resolution: vmResolution, quality: `${vmResolution}p` }
+        : {}),
+    };
+  };
+
+  const firstSuccess = async (
+    urls: string[],
+    fn: (url: string, episodeUrl: string) => Promise<StreamflixSource | null>,
+    episodeUrl: string,
+  ): Promise<StreamflixSource | null> => {
+    for (const u of urls) {
+      const hit = await fn(u, episodeUrl);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const tryCandidate = async (
+    candidate: Candidate,
+  ): Promise<StreamflixSource | null> => {
     const relativeUrl = candidate.row.url || '';
     const slug = relativeUrl
       .replace(/^\/?(?:series|movies|episode)\//, '')
       .replace(/\/+$/, '')
       .split(/[?#]/)[0];
-    if (!slug) continue;
-
-    let episodeUrl = '';
-    if (mediaType === 'movie') {
-      episodeUrl = /^https?:\/\//i.test(relativeUrl)
-        ? relativeUrl
-        : `${TOONIBOY_ORIGIN}${relativeUrl.startsWith('/') ? '' : '/'}${relativeUrl}`;
-    } else {
-      const seasonPage = await fetchTooniboyText(
-        `${TOONIBOY_ORIGIN}/series/${slug}/season/${season}`,
-        `${TOONIBOY_ORIGIN}/`,
-        TOONIBOY_PAGE_TIMEOUT_MS,
-        signal,
-      );
-      if (seasonPage) {
-        episodeUrl = findTooniboyEpisodeUrl(
-          seasonPage.text,
-          season,
-          episode,
-        );
-      }
-      if (!episodeUrl) {
-        const seriesPage = await fetchTooniboyText(
-          `${TOONIBOY_ORIGIN}/series/${slug}`,
+    if (!slug) return null;
+    for (const target of episodeTargets) {
+      let episodeUrl = '';
+      if (mediaType === 'movie') {
+        episodeUrl = /^https?:\/\//i.test(relativeUrl)
+          ? relativeUrl
+          : `${TOONIBOY_ORIGIN}${relativeUrl.startsWith('/') ? '' : '/'}${relativeUrl}`;
+      } else {
+        const seasonPage = await fetchTooniboyText(
+          `${TOONIBOY_ORIGIN}/series/${slug}/season/${target.season}`,
           `${TOONIBOY_ORIGIN}/`,
           TOONIBOY_PAGE_TIMEOUT_MS,
           signal,
         );
-        if (seriesPage) {
+        if (seasonPage) {
           episodeUrl = findTooniboyEpisodeUrl(
-            seriesPage.text,
-            season,
-            episode,
+            seasonPage.text,
+            target.season,
+            target.episode,
           );
         }
-      }
-      if (!episodeUrl) {
-        const baseSlug = slug
-          .replace(/-hindi-dub$/i, '')
-          .replace(/-\d+x\d+$/i, '');
-        episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${season}x${episode}/`;
-      }
-    }
-    if (!episodeUrl) continue;
-
-    const episodePage = await fetchTooniboyText(
-      episodeUrl,
-      `${TOONIBOY_ORIGIN}/`,
-      TOONIBOY_PAGE_TIMEOUT_MS,
-      signal,
-    );
-    if (!episodePage) continue;
-    const pageHtml = episodePage.text.replace(/\\\//g, '/');
-    const rubyUrls = Array.from(
-      new Set(
-        pageHtml.match(
-          /https?:\/\/(?:www\.)?(?:rubystm\.com|nuvorel\.top)\/e\/[A-Za-z0-9]+\.html/g,
-        ) ?? [],
-      ),
-    ).slice(0, 2);
-    // Vidmoly serves a plain `sources` list on the same episode page and is
-    // followed only after the StreamRuby chain fails (see below).
-    const vidmolyUrls = Array.from(
-      new Set(
-        pageHtml.match(
-          /https?:\/\/(?:www\.)?vidmoly\.(?:to|net|me)\/embed-[A-Za-z0-9]+\.html/g,
-        ) ?? [],
-      ),
-    ).slice(0, 2);
-    if (!rubyUrls.length && !vidmolyUrls.length) continue;
-
-    for (const rubyUrl of rubyUrls) {
-      let rubyRes: Response;
-      try {
-        rubyRes = await streamflixFetch(
-          rubyUrl,
-          {
-            headers: {
-              Accept:
-                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-              Referer: episodeUrl,
-            },
-          },
-          TOONIBOY_PAGE_TIMEOUT_MS,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error;
-        continue;
-      }
-      if (!rubyRes.ok) continue;
-      await rubyRes.text().catch(() => '');
-      const rubyFinal = rubyRes.url || rubyUrl;
-      const rubyOrigin = originOfUrl(rubyFinal) || originOfUrl(rubyUrl);
-      if (!rubyOrigin) continue;
-      const code =
-        /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyFinal)?.[1] ??
-        /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyUrl)?.[1] ??
-        '';
-      if (!code) continue;
-
-      let dlRes: Response;
-      try {
-        dlRes = await streamflixFetch(
-          `${rubyOrigin}/dl`,
-          {
-            method: 'POST',
-            headers: {
-              Accept:
-                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-              'Content-Type': 'application/x-www-form-urlencoded',
-              Origin: rubyOrigin,
-              Referer: rubyFinal,
-            },
-            body: `op=embed&file_code=${encodeURIComponent(code)}&auto=1&referer=${encodeURIComponent(`${TOONIBOY_ORIGIN}/`)}`,
-          },
-          TOONIBOY_PAGE_TIMEOUT_MS,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error;
-        continue;
-      }
-      if (!dlRes.ok) continue;
-      const dlHtml = (await dlRes.text()).replace(/\\\//g, '/');
-      const fileMatch =
-        /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(dlHtml);
-      const masterUrl =
-        fileMatch?.[1]?.trim() ||
-        /https?:\/\/[^"'\s<>]+master\.m3u8[^"'\s<>]*/.exec(dlHtml)?.[0] ||
-        '';
-      if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) continue;
-
-      const streamHeaders: Record<string, string> = {
-        Referer: `${rubyOrigin}/`,
-        Origin: rubyOrigin,
-        'User-Agent': USER_AGENT,
-      };
-      let masterRes: Response;
-      try {
-        masterRes = await streamflixFetch(
-          masterUrl,
-          {
-            headers: {
-              Accept: 'application/vnd.apple.mpegurl,*/*',
-              ...streamHeaders,
-            },
-          },
-          TOONIBOY_PAGE_TIMEOUT_MS,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error;
-        continue;
-      }
-      if (!masterRes.ok) continue;
-      const manifest = await masterRes.text();
-      if (!manifest.includes('#EXTM3U')) continue;
-      if (!tooniboyManifestHasHindiDefault(manifest)) {
-        log('tooniboy: no default Hindi audio', shortUrl(masterUrl));
-        continue;
-      }
-
-      let resolution: number | undefined;
-      const resRe = /RESOLUTION=(\d+)x(\d+)/g;
-      let resMatch: RegExpExecArray | null;
-      while ((resMatch = resRe.exec(manifest))) {
-        const height = Number(resMatch[2]);
-        if (
-          Number.isFinite(height) &&
-          height > 0 &&
-          (resolution == null || height > resolution)
-        ) {
-          resolution = height;
+        if (!episodeUrl) {
+          const seriesPage = await fetchTooniboyText(
+            `${TOONIBOY_ORIGIN}/series/${slug}`,
+            `${TOONIBOY_ORIGIN}/`,
+            TOONIBOY_PAGE_TIMEOUT_MS,
+            signal,
+          );
+          if (seriesPage) {
+            episodeUrl = findTooniboyEpisodeUrl(
+              seriesPage.text,
+              target.season,
+              target.episode,
+            );
+          }
+        }
+        if (!episodeUrl) {
+          const baseSlug = slug
+            .replace(/-hindi-dub$/i, '')
+            .replace(/-\d+x\d+$/i, '');
+          episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${target.season}x${target.episode}/`;
         }
       }
-      const subtitles = parseTooniboySubtitles(dlHtml);
-      log('tooniboy: ok', query, `${season}x${episode}`, shortUrl(masterUrl));
-      return {
-        ...source,
-        uri: masterUrl,
-        kind: 'hls',
-        language: 'Hindi',
-        headers: streamHeaders,
-        subtitles,
-        ...(resolution
-          ? { resolution, quality: `${resolution}p` }
-          : {}),
-      };
-    }
-
-    // StreamRuby's embed no longer yields a master (the /dl endpoint returns a
-    // share interstitial), and Vidmoly on the same page still does. Vidmoly's
-    // masters usually carry no HLS audio groups, so we must NOT inherit the
-    // source's declared Hindi: the returned language is whatever the manifest
-    // proves. A manifest with a default Hindi track is claimed Hindi; one
-    // without is left unlabelled so it is never advertised as a dub.
-    for (const vidmolyUrl of vidmolyUrls) {
-      let vmRes: Response;
-      try {
-        vmRes = await streamflixFetch(
-          vidmolyUrl,
-          {
-            headers: {
-              Accept:
-                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-              Referer: episodeUrl,
-            },
-          },
-          TOONIBOY_PAGE_TIMEOUT_MS,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error;
-        continue;
-      }
-      if (!vmRes.ok) continue;
-      const vmHtml = (await vmRes.text()).replace(/\\\//g, '/');
-      const vmFile =
-        /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(vmHtml)?.[1]?.trim() ||
-        /https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/.exec(vmHtml)?.[0] ||
-        '';
-      if (!vmFile || !/^https?:\/\//i.test(vmFile)) continue;
-
-      const vmOrigin = originOfUrl(vmRes.url || vidmolyUrl) || 'https://vidmoly.net';
-      const vmHeaders: Record<string, string> = {
-        Referer: vidmolyUrl,
-        Origin: vmOrigin,
-        'User-Agent': USER_AGENT,
-      };
-      let vmMasterRes: Response;
-      try {
-        vmMasterRes = await streamflixFetch(
-          vmFile,
-          {
-            headers: {
-              Accept: 'application/vnd.apple.mpegurl,*/*',
-              ...vmHeaders,
-            },
-          },
-          TOONIBOY_PAGE_TIMEOUT_MS,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error;
-        continue;
-      }
-      if (!vmMasterRes.ok) continue;
-      const vmManifest = await vmMasterRes.text();
-      if (!vmManifest.includes('#EXTM3U')) continue;
-
-      // Vidmoly muxes one untagged audio track into every segment and publishes
-      // no EXT-X-MEDIA group, so a "default Hindi track" can essentially never
-      // be proven here. An unproven master is still returned, but with the
-      // Hindi claim AND the Hindi name stripped, so it can never be presented
-      // as a dub the user did not get.
-      const provenHindi = tooniboyManifestHasHindiDefault(vmManifest);
-
-      let vmResolution: number | undefined;
-      const vmResRe = /RESOLUTION=(\d+)x(\d+)/g;
-      let vmMatch: RegExpExecArray | null;
-      while ((vmMatch = vmResRe.exec(vmManifest))) {
-        const height = Number(vmMatch[2]);
-        if (
-          Number.isFinite(height) &&
-          height > 0 &&
-          (vmResolution == null || height > vmResolution)
-        ) {
-          vmResolution = height;
-        }
-      }
-
-      log(
-        'tooniboy: vidmoly',
-        provenHindi ? 'verified Hindi' : 'no Hindi track (labelled as non-Hindi)',
-        shortUrl(vmFile),
+      if (!episodeUrl) continue;
+      const episodePage = await fetchTooniboyText(
+        episodeUrl,
+        `${TOONIBOY_ORIGIN}/`,
+        TOONIBOY_PAGE_TIMEOUT_MS,
+        signal,
       );
+      if (!episodePage) continue;
+      const pageHtml = episodePage.text.replace(/\\\//g, '/');
+      const rubyUrls = Array.from(
+        new Set(
+          pageHtml.match(
+            /https?:\/\/(?:www\.)?(?:rubystm\.com|nuvorel\.top)\/e\/[A-Za-z0-9]+\.html/g,
+          ) ?? [],
+        ),
+      ).slice(0, 2);
+      const vidmolyUrls = Array.from(
+        new Set(
+          pageHtml.match(
+            /https?:\/\/(?:www\.)?vidmoly\.(?:to|net|me)\/embed-[A-Za-z0-9]+\.html/g,
+          ) ?? [],
+        ),
+      ).slice(0, 2);
+      if (!rubyUrls.length && !vidmolyUrls.length) continue;
+      // Extract both embeds concurrently: the second becomes an
+      // alternateSource so a probe-dead primary falls through to its sibling
+      // instead of discarding it (Ruby dead => Vidmoly never tried before).
+      const [ruby, vidmoly] = await Promise.all([
+        firstSuccess(rubyUrls, extractRuby, episodeUrl),
+        firstSuccess(vidmolyUrls, extractVidmoly, episodeUrl),
+      ]);
+      const found = [ruby, vidmoly].filter(
+        (x): x is StreamflixSource => x != null,
+      );
+      if (!found.length) continue;
+      const [primary, ...rest] = found;
+      if (!rest.length) return primary;
       return {
-        ...source,
-        uri: vmFile,
-        kind: 'hls',
-        headers: vmHeaders,
-        subtitles: parseTooniboySubtitles(vmHtml),
-        ...(provenHindi
-          ? { language: 'Hindi' }
-          : // Drop both the language and the "Hindi" in the name: leaving
-            // either behind would let the ranker or the Audio drawer offer
-            // this stream as a dub it never proved.
-            { name: 'Tooniboy (unverified audio)', language: undefined }),
-        ...(vmResolution
-          ? { resolution: vmResolution, quality: `${vmResolution}p` }
-          : {}),
+        ...primary,
+        alternateSources: rest.map((alt, i) => ({
+          ...alt,
+          id: `${source.id}-alt${i + 1}`,
+          alternateSources: undefined,
+        })),
       };
     }
+    return null;
+  };
+
+  for (const candidate of candidates) {
+    const hit = await tryCandidate(candidate);
+    if (hit) return hit;
+  }
+  // Search lists only movies for some series (e.g. Doraemon) and episode
+  // lookup can miss on a listed candidate: fall back to the title slug.
+  const slug = slugCandidate();
+  const slugOf = (url?: string) =>
+    (url || '')
+      .replace(/^\/?(?:series|movies|episode)\//, '')
+      .replace(/\/+$/, '')
+      .replace(/-hindi-dub$/i, '');
+  if (
+    slug &&
+    !candidates.some((c) => slugOf(c.row.url) === slugOf(slug.row.url))
+  ) {
+    return tryCandidate(slug);
   }
   return null;
 };
@@ -2184,7 +2282,7 @@ const probeLanguageDubs = async (
           const allVariants = flattenAlternates([resolved]);
           const checked = await Promise.all(
             allVariants.map(async (entry) => {
-              const status = await probeStreamUrl(
+              const { status } = await probeStreamUrl(
                 entry.uri,
                 entry.headers,
                 controller.signal,
@@ -2271,7 +2369,20 @@ const resolve = async (
   signal?: AbortSignal,
 ): Promise<StreamflixResolvedStream | null> => {
   const sources = await listSources(req, signal);
-  const ordered = rankSources(sources).map((entry) => entry.source);
+  const ordered = rankSources(sources, { isAnime: req.isAnime === true }).map(
+    (entry) => entry.source,
+  );
+  const toResolved = (winner: StreamflixSource): StreamflixResolvedStream => ({
+    uri: winner.uri,
+    kind: winner.kind,
+    id: winner.id,
+    name: winner.name,
+    headers: winner.headers,
+    subtitles: winner.subtitles,
+  });
+  // Best-ranked probe-dead candidate, mounted unverified only when nothing
+  // better exists — a dead verdict can be a probe-only rejection.
+  let deadFallback: StreamflixSource | null = null;
   for (let i = 0; i < ordered.length; i += CANDIDATE_CONCURRENCY) {
     if (signal?.aborted) return null;
     const batch = ordered.slice(i, i + CANDIDATE_CONCURRENCY);
@@ -2279,46 +2390,38 @@ const resolve = async (
       batch,
       async (candidate, batchSignal) => {
         if (candidate.uri) {
-          const status = await probeStreamUrl(
+          const { status } = await probeStreamUrl(
             candidate.uri,
             candidate.headers,
             batchSignal,
           );
-          return status === 'ok' || status === 'uncertain'
-            ? { status: 'ok', value: candidate }
-            : { status: 'miss' };
+          if (status === 'ok' || status === 'uncertain') {
+            return { status: 'ok', value: candidate };
+          }
+          if (status === 'dead' && !deadFallback) deadFallback = candidate;
+          return { status: 'miss' };
         }
         const resolved = await resolveSource(candidate, batchSignal, req.imdbId);
-        return resolved?.uri
-          ? { status: 'ok', value: resolved }
-          : { status: 'miss' };
+        if (!resolved?.uri) return { status: 'miss' };
+        const variants = flattenAlternates([resolved]);
+        for (const variant of variants) {
+          const { status } = await probeStreamUrl(
+            variant.uri,
+            variant.headers,
+            batchSignal,
+          );
+          if (status !== 'dead') return { status: 'ok', value: variant };
+          if (!deadFallback) deadFallback = variant;
+        }
+        return { status: 'miss' };
       },
       { parentSignal: signal },
     );
-    if (result.winner?.value.uri) {
-      const winner = result.winner.value;
-      return {
-        uri: winner.uri,
-        kind: winner.kind,
-        id: winner.id,
-        name: winner.name,
-        headers: winner.headers,
-        subtitles: winner.subtitles,
-      };
-    }
+    if (result.winner?.value.uri) return toResolved(result.winner.value);
   }
+  if (deadFallback) return toResolved(deadFallback);
   const directFallback = ordered.find((s) => Boolean(s.uri));
-  if (directFallback) {
-    return {
-      uri: directFallback.uri,
-      kind: directFallback.kind,
-      id: directFallback.id,
-      name: directFallback.name,
-      headers: directFallback.headers,
-      subtitles: directFallback.subtitles,
-    };
-  }
-  return null;
+  return directFallback ? toResolved(directFallback) : null;
 };
 
 export const isStreamflixServer = (server: {

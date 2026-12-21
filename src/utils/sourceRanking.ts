@@ -345,6 +345,8 @@ export interface RankableSource {
   readonly language?: string;
   readonly subtitles?: readonly RankableSubtitle[];
   readonly extractUrl?: string;
+  /** Provider content tag (FlixQuest `content`, e.g. "anime"), when known. */
+  readonly content?: string;
 }
 
 export interface ScoreSignal {
@@ -379,6 +381,8 @@ export interface FormatSignal extends ScoreSignal {
 
 export interface ScoreBreakdown {
   readonly total: number;
+  /** Anime-context boost (zero outside anime); see RankingContext.isAnime. */
+  readonly anime: ScoreSignal;
   readonly readiness: ReadinessSignal;
   readonly audio: AudioSignal;
   readonly subtitles: SubtitleSignal;
@@ -412,6 +416,14 @@ export interface RankingContext {
    * playable English stream just by claiming Hindi.
    */
   readonly verifiedSourceIds?: readonly string[];
+  /**
+   * Anime title: Hindi extractor stubs (Tooniboy/MeowTV/Vidzee) and
+   * anime-tagged providers are boosted so extraction starts in the first
+   * batches instead of after every direct batch has burned the selection
+   * deadline. Without this the Tooniboy stub scored lowest (~372) and the
+   * 25s deadline could expire before its turn.
+   */
+  readonly isAnime?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +643,36 @@ const compareStable = (a: string, b: string): number => {
   return a < b ? -1 : 1;
 };
 
+const ANIME_TOONIBOY_BOOST = 240;
+const ANIME_HINDI_EXTRACTOR_BOOST = 200;
+const ANIME_CONTENT_BOOST = 160;
+
+const scoreAnime = (source: RankableSource, isAnime: boolean): ScoreSignal => {
+  if (!isAnime) return { points: 0, reason: 'not an anime title' };
+  if (source.extractor === 'tooniboy') {
+    return {
+      points: ANIME_TOONIBOY_BOOST,
+      reason: 'anime: Hindi catalogue extractor must start early, not after direct batches',
+    };
+  }
+  if (
+    !source.uri.trim() &&
+    normalizeLanguageTag(source.language) === 'hi'
+  ) {
+    return {
+      points: ANIME_HINDI_EXTRACTOR_BOOST,
+      reason: 'anime: Hindi extractor stub boosted so extraction starts early',
+    };
+  }
+  if (source.content && /anime/i.test(source.content)) {
+    return {
+      points: ANIME_CONTENT_BOOST,
+      reason: 'anime: provider tags this content as anime',
+    };
+  }
+  return { points: 0, reason: 'anime: no anime-specific signal' };
+};
+
 /**
  * Score every candidate and return them best-first in a **new** array; the input
  * array and the candidate objects are never touched.
@@ -662,9 +704,16 @@ export const rankSources = <T extends RankableSource>(
       const subtitles = scoreSubtitles(source, preferredSubs);
       const format = scoreFormat(source, readiness, applePlayer);
       const prior = scorePrior(source);
+      const anime = scoreAnime(source, context.isAnime === true);
       const score: ScoreBreakdown = {
         total:
-          readiness.points + audio.points + subtitles.points + format.points + prior.points,
+          readiness.points +
+          audio.points +
+          subtitles.points +
+          format.points +
+          prior.points +
+          anime.points,
+        anime,
         readiness,
         audio,
         subtitles,
@@ -690,6 +739,7 @@ export const formatScoreBreakdown = (score: ScoreBreakdown): string =>
     `subs:${score.subtitles.count}`,
     `fmt:${score.format.container}`,
     `prior:+${score.prior.points}`,
+    ...(score.anime.points ? [`anime:+${score.anime.points}`] : []),
   ].join(' · ');
 
 /**

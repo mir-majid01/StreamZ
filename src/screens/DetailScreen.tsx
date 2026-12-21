@@ -127,7 +127,10 @@ import { partyContentFromItem } from '@/src/party/content';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import { BRAND } from '@/src/config/brand';
-import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
+import {
+  computeAbsoluteEpisode,
+  resolveAnimeIdentity,
+} from '@/src/utils/animeIdentity';
 
 const AnimatedBox = Animated.createAnimatedComponent(Box);
 const RESOLVING_DOWNLOAD_STATE: EpisodeDownloadState = { status: 'resolving' };
@@ -371,9 +374,18 @@ export const DetailScreen = ({
         resumeFrom,
         privateVault,
         isAnime,
+        absoluteEpisode: computeAbsoluteEpisode(
+          seasons,
+          opts?.season,
+          opts?.episode,
+        ),
+        seasonEpisodeCounts: seasons.map((x) => ({
+          season_number: x.season_number,
+          episode_count: x.episode_count,
+        })),
       });
     },
-    [item, navigation, privateVault, isAnime, getWatchHistoryEntry],
+    [item, navigation, privateVault, isAnime, getWatchHistoryEntry, seasons],
   );
 
   const onShare = async () => {
@@ -564,6 +576,11 @@ export const DetailScreen = ({
                       year: year ? String(year) : undefined,
                       imdbId: imdbIdForDownloadRef.current,
                       isAnime,
+                      absoluteEpisode: computeAbsoluteEpisode(
+                        seasons,
+                        target.season,
+                        target.episode,
+                      ),
                     },
                     sig,
                   ),
@@ -575,6 +592,7 @@ export const DetailScreen = ({
             ? listed
             : rankSources(listed, {
                 platform: Platform.OS,
+                isAnime: isAnime === true,
                 preferredAudioLanguages: buildPreferredAudioOrder(
                   audioSettings.preferredLanguage,
                 ),
@@ -615,6 +633,9 @@ export const DetailScreen = ({
                   return Array.from(byId.values()).filter(
                     (s) =>
                       s.id === resolvedDownloadSourceIdRef.current ||
+                      // Tooniboy extraction is slow; a dub-probe timeout is
+                      // not proof it is dead, so never prune its stub.
+                      s.extractor === 'tooniboy' ||
                       !s.language?.trim() ||
                       Boolean(s.uri) ||
                       verifiedIds.has(s.id),
@@ -680,7 +701,7 @@ export const DetailScreen = ({
                       },
                     };
                   }
-                  const status = await StreamflixService.probeStreamUrl(
+                  const { status } = await StreamflixService.probeStreamUrl(
                     resolved.uri,
                     headers,
                     batchSignal,
@@ -796,6 +817,7 @@ export const DetailScreen = ({
     year,
     audioSettings.preferredLanguage,
     isAnime,
+    seasons,
   ]);
 
   useEffect(() => {
