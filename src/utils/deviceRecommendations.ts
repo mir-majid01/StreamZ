@@ -43,3 +43,69 @@ export const formatMemoryGb = (totalMemoryBytes: number | null): string => {
   const gb = totalMemoryBytes / BYTES_PER_GB;
   return `${gb < 10 ? gb.toFixed(1) : Math.round(gb)} GB`;
 };
+
+/**
+ * Hard ceiling on ExoPlayer's in-memory read-ahead, by device RAM.
+ *
+ * `minBufferMs`/`maxBufferMs` are *resident* buffers: everything ExoPlayer has
+ * read ahead sits in RAM until it is played and evicted. The forward-buffer
+ * setting is expressed in seconds, which says nothing about how much memory
+ * those seconds cost — 300 s of a 8 Mbps title is ~300 MB, and the old code
+ * turned a 300 s setting into `maxBufferMs: 600000` with no ceiling at all.
+ * On a 2 GB handset that is a straightforward route to the OS killing the app
+ * mid-film (audit finding B1).
+ *
+ * These ceilings still leave a generous window (a 2 GB device keeps 1 minute of
+ * read-ahead; 4 GB+ keeps 4 minutes) while bounding the resident cost.
+ */
+const maxBufferMsForDevice = (totalMemoryBytes: number | null): number => {
+  if (!totalMemoryBytes || totalMemoryBytes <= 0) return 120_000;
+  const gb = totalMemoryBytes / BYTES_PER_GB;
+  if (gb < 2) return 60_000;
+  if (gb < 3) return 120_000;
+  if (gb < 6) return 240_000;
+  return 480_000;
+};
+
+export interface AndroidBufferConfigValues {
+  minBufferMs: number;
+  maxBufferMs: number;
+  bufferForPlaybackMs: number;
+  bufferForPlaybackAfterRebufferMs: number;
+  cacheSizeMB: number;
+}
+
+/**
+ * Map the forward-buffer window (seconds) onto ExoPlayer's `bufferConfig`.
+ *
+ * Both bounds are clamped to a RAM-derived ceiling so a large user setting
+ * cannot ask for more resident media than the device can hold, and
+ * `maxBufferMs` is always >= `minBufferMs` because ExoPlayer rejects the
+ * inverse. `cacheSizeMB` is the on-disk media cache, so it is sized by storage
+ * expectations rather than RAM, and scaled down on small devices to keep the
+ * download/streaming budget predictable.
+ */
+export const getAndroidBufferConfigValues = (
+  forwardBufferSeconds: number,
+  totalMemoryBytes: number | null,
+): AndroidBufferConfigValues => {
+  const ceiling = maxBufferMsForDevice(totalMemoryBytes);
+  const requested = Math.round(Math.max(1, forwardBufferSeconds) * 1000);
+  const minBufferMs = Math.min(requested, ceiling);
+  const maxBufferMs = Math.min(Math.max(minBufferMs * 2, 50_000), ceiling);
+  const gb =
+    totalMemoryBytes && totalMemoryBytes > 0
+      ? totalMemoryBytes / BYTES_PER_GB
+      : null;
+  const cacheSizeMB = gb == null ? 120 : gb < 2 ? 80 : gb < 4 ? 150 : 200;
+  return {
+    minBufferMs,
+    maxBufferMs,
+    // A 1.2 s start threshold keeps the first frame quick; the rebuffer
+    // threshold is the one that decides how big a hiccup must be to stall
+    // playback and is deliberately left at the measured default (B3).
+    bufferForPlaybackMs: 1200,
+    bufferForPlaybackAfterRebufferMs: 2500,
+    cacheSizeMB,
+  };
+};

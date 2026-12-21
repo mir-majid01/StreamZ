@@ -145,6 +145,9 @@ import {
   useNextEpisode,
 } from '@/src/hooks/useNextEpisode';
 import { useWatchNextRecommendation } from '@/src/hooks/useWatchNextRecommendation';
+import {
+  getAndroidBufferConfigValues,
+} from '@/src/utils/deviceRecommendations';
 import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitles } from '@/src/hooks/useSubtitles';
@@ -308,17 +311,16 @@ const isPipSupported = (): boolean =>
  * `cacheSizeMB` approximates the old `useCaching: true` — expo-video's
  * persistent cache only ever worked for HLS on Android anyway (iOS/
  * AVFoundation never supported HLS caching), so this preserves that half
- * of the behavior without needing a per-request opt-in. */
-const toAndroidBufferConfig = (forwardBufferSeconds: number): BufferConfig => {
-  const minBufferMs = Math.round(forwardBufferSeconds * 1000);
-  return {
-    minBufferMs,
-    maxBufferMs: Math.max(minBufferMs * 2, 50000),
-    bufferForPlaybackMs: 1200,
-    bufferForPlaybackAfterRebufferMs: 2500,
-    cacheSizeMB: 200,
-  };
-};
+ * of the behavior without needing a per-request opt-in.
+ *
+ * The ms bounds are clamped to a RAM-derived ceiling in
+ * `getAndroidBufferConfigValues`: `minBufferMs`/`maxBufferMs` are resident
+ * buffers, so a long forward-buffer setting on a small device used to ask for
+ * more memory than the handset had (audit finding B1). */
+const toAndroidBufferConfig = (
+  forwardBufferSeconds: number,
+  totalMemoryBytes: number | null,
+): BufferConfig => getAndroidBufferConfigValues(forwardBufferSeconds, totalMemoryBytes);
 
 type PlaybackStatus = 'loading' | 'ready' | 'error';
 
@@ -998,11 +1000,15 @@ export const PlayerCore = ({
   // and the other options below, this only applies at player-creation time
   // (the player is never recreated mid-playback — see the class doc
   // comment above).
-  const { effectiveForwardBufferSeconds } = usePlaybackSettings();
+  const { effectiveForwardBufferSeconds, deviceTotalMemory } =
+    usePlaybackSettings();
   const initialForwardBufferSecondsRef = useRef(effectiveForwardBufferSeconds);
   const androidBufferConfigRef = useRef<BufferConfig | undefined>(
     Platform.OS === 'android'
-      ? toAndroidBufferConfig(initialForwardBufferSecondsRef.current)
+      ? toAndroidBufferConfig(
+          initialForwardBufferSecondsRef.current,
+          deviceTotalMemory,
+        )
       : undefined,
   );
 
