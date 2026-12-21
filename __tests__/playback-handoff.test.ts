@@ -224,8 +224,13 @@ describe('PlayerScreen wiring', () => {
     expect(abandon).toContain('Kept the stream that was playing');
   });
 
-  it('normalises the resolution mutex so failover is not blocked by the attempt it replaces', () => {
-    expect(source).toContain('resolutionInFlightRef.current = false;');
+  it('holds no resolution mutex that would block the commit it guards', () => {
+    // Regression: the REST resolver set resolutionInFlightRef=true at attempt
+    // start and finish() rejected while it was set, so Streamflix/FlixQuest
+    // sources never committed. Epoch + resolvedRef are the only gates.
+    expect(source).not.toContain('resolutionInFlightRef');
+    expect(source).toContain('const committed = finish(');
+    expect(source).toContain('if (!committed) return;');
   });
 
   it('keys the player on committed sources, not on the in-flight switch', () => {

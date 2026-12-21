@@ -124,6 +124,10 @@ export const SearchScreen = () => {
     if (!term) {
       setResults([]);
       setError(null);
+      // Clearing the query cancels the in-flight search (its cleanup flips
+      // `cancelled`, so its `finally` never clears this) — without this the
+      // spinner would stick over the trending grid forever.
+      setLoading(false);
       return;
     }
     let cancelled = false;

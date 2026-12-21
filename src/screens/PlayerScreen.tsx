@@ -424,12 +424,6 @@ export const PlayerScreen = ({
    */
   const resolutionAttemptEpochRef = useRef(0);
   /**
-   * Resolution-in-flight mutex: only one resolution attempt may commit a source
-   * at a time. Prevents duplicate init and racing between failover, quality
-   * retry, and manual source switching.
-   */
-  const resolutionInFlightRef = useRef(false);
-  /**
    * Playback handoff tracking (audit finding A3).
    *
    * `beginHandoff`/`abandonHandoff`/`commitHandoff` record which server is
@@ -570,10 +564,8 @@ export const PlayerScreen = ({
     (s: ReactVideoSource, epoch?: number) => {
       // Reject results from a stale resolution epoch — a slow earlier attempt
       // must not commit a source after a newer attempt has started.
-      if (epoch !== undefined && epoch !== resolutionAttemptEpochRef.current) return;
-      if (resolvedRef.current) return;
-      if (resolutionInFlightRef.current) return;
-      resolutionInFlightRef.current = true;
+      if (epoch !== undefined && epoch !== resolutionAttemptEpochRef.current) return false;
+      if (resolvedRef.current) return false;
       resolvedRef.current = true;
       markPlayback('resolution_done');
       // A resolved source is only now safe to mount; until this point the
@@ -588,6 +580,7 @@ export const PlayerScreen = ({
         retainedServerIdRef.current = target;
         setHandoff((prev) => commitHandoff(prev, target));
       }
+      return true;
     },
     [],
   );
@@ -1093,7 +1086,7 @@ export const PlayerScreen = ({
         !/\.(mp4|mkv|webm|mov|avi|flv|m4v|mpd)(\?|#|$)/i.test(resolved.uri)
           ? 'm3u8'
           : undefined);
-      finish(
+      const committed = finish(
         {
           uri: resolved.uri,
           type: inferredType,
@@ -1101,6 +1094,7 @@ export const PlayerScreen = ({
         },
         epoch,
       );
+      if (!committed) return;
       setActiveStreamflixSourceId(resolved.id);
       setExtractorSubtitles(resolved.subtitles ?? []);
       publishHostSource(resolved.uri, resolved.kind, resolved.id);
@@ -1164,10 +1158,8 @@ export const PlayerScreen = ({
       // results from a stale attempt (started by a previous effect run).
       const attemptEpoch = resolutionAttemptEpochRef.current + 1;
       resolutionAttemptEpochRef.current = attemptEpoch;
-      // A new attempt supersedes any epoch the mutex was holding for a previous
-      // one; failing over must not be blocked by the attempt it replaces.
-      resolutionInFlightRef.current = false;
-      resolutionInFlightRef.current = true;
+      // No mutex is held during resolution: finish() is gated by the epoch
+      // check above plus resolvedRef, so a resolved candidate can commit.
 
       // Bounded wait for the IMDb enrichment the listing call can use. The
       // lookup settles itself at IMDB_LOOKUP_BUDGET_MS, so a black-holed TMDB

@@ -253,16 +253,56 @@ const assertPlausibleSegment = async (
 
 const IOS_UNSUPPORTED_EXTS = new Set(['webm', 'mkv', 'avi']);
 
-const jobIdFor = (
-  item: MediaItem,
+/**
+ * Audio language as it appears in a job id: `hi`/`hin`/`Hindi` all become
+ * `hi`, so the same dub requested under different labels de-dupes to one
+ * job. Languages `normalizeAudioLanguageCode` does not know keep a
+ * sanitized form of their label instead of collapsing to '' — otherwise a
+ * Bengali and a Punjabi download would share an id. Empty/und/default/
+ * original means "no language chosen" and yields '', which keeps the id
+ * byte-identical to the pre-language format.
+ */
+const audioLanguageForJobId = (raw?: string | null): string => {
+  const normalized = normalizeAudioLanguageCode(raw);
+  if (normalized) return normalized;
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  if (
+    !cleaned ||
+    cleaned === 'und' ||
+    cleaned === 'unknown' ||
+    cleaned === 'default' ||
+    cleaned === 'original'
+  ) {
+    return '';
+  }
+  return cleaned
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24)
+    .replace(/-+$/, '');
+};
+
+/**
+ * Identity of a download job. The audio language is part of it: a Hindi and
+ * an English download of the same title at the same quality are different
+ * files, and without the language in the id the second enqueue de-duped
+ * onto the first job and silently returned the wrong dub. Jobs persisted
+ * by older builds have no `-a<lang>` suffix; `enqueue` still recognises
+ * those (see there), and a job with no language chosen keeps the old id.
+ */
+export const jobIdFor = (
+  item: Pick<MediaItem, 'id' | 'media_type'>,
   season: number | undefined,
   episode: number | undefined,
   qualityHeight: number,
+  audioLanguage?: string,
 ): string => {
   const media = item.media_type ?? 'movie';
   const suffix =
     season != null && episode != null ? `-s${season}e${episode}` : '';
-  return `${media}-${item.id}${suffix}-q${qualityHeight}`;
+  const language = audioLanguageForJobId(audioLanguage);
+  const languageSuffix = language ? `-a${language}` : '';
+  return `${media}-${item.id}${suffix}-q${qualityHeight}${languageSuffix}`;
 };
 
 const buildHeaders = (
@@ -403,14 +443,21 @@ class DownloadServiceImpl {
     item: Pick<MediaItem, 'id' | 'media_type'>,
     season?: number,
     episode?: number,
+    audioLanguage?: string,
   ): DownloadJob | undefined {
     const media = item.media_type ?? 'movie';
+    // When a language is named, only a job for that dub matches — a job
+    // with no recorded language is not evidence of Hindi. Callers that do
+    // not pass a language keep the old any-language behaviour.
+    const wantedLanguage = audioLanguageForJobId(audioLanguage);
     for (const j of this.jobs.values()) {
       if (
         (j.item.media_type ?? 'movie') === media &&
         j.item.id === item.id &&
         j.season === season &&
-        j.episode === episode
+        j.episode === episode &&
+        (!wantedLanguage ||
+          audioLanguageForJobId(j.audioLanguage) === wantedLanguage)
       ) {
         return j;
       }
@@ -518,21 +565,47 @@ class DownloadServiceImpl {
       );
     }
 
-    const id = jobIdFor(item, opts.season, opts.episode, opts.qualityHeight);
+    const id = jobIdFor(
+      item,
+      opts.season,
+      opts.episode,
+      opts.qualityHeight,
+      opts.audioLanguage,
+    );
     const kind =
       opts.kind ?? (opts.streamUri ? inferKind(opts.streamUri) : 'hls');
 
+    // Backward compat: jobs persisted before the language entered the id
+    // sit under the language-less id. If that job is for the same dub being
+    // requested now, it *is* this download — adopt it (keeping its id and
+    // on-disk directory) instead of starting a duplicate. A legacy job for
+    // a different (or unrecorded) language is not adopted.
+    const legacyId = jobIdFor(
+      item,
+      opts.season,
+      opts.episode,
+      opts.qualityHeight,
+    );
+    const legacyJob = legacyId !== id ? this.jobs.get(legacyId) : undefined;
+    const existing =
+      this.jobs.get(id) ??
+      (legacyJob &&
+      audioLanguageForJobId(legacyJob.audioLanguage) ===
+        audioLanguageForJobId(opts.audioLanguage)
+        ? legacyJob
+        : undefined);
+
     // Restart a hung queued / paused / failed job instead of returning it
     // forever. In-flight and completed jobs still de-dupe.
-    const existing = this.jobs.get(id);
     if (existing) {
+      const existingId = existing.id;
       if (
         existing.status === 'queued' ||
         existing.status === 'paused' ||
         existing.status === 'failed'
       ) {
-        this.cancelled.delete(id);
-        this.updateJob(id, {
+        this.cancelled.delete(existingId);
+        this.updateJob(existingId, {
           streamUri: opts.streamUri ?? existing.streamUri,
           kind,
           headers: opts.headers ?? existing.headers,
@@ -548,10 +621,10 @@ class DownloadServiceImpl {
           error: undefined,
           status: 'queued',
         });
-        void this.process(id, opts).catch((e) => {
-          log('unhandled process error for', id, e);
+        void this.process(existingId, opts).catch((e) => {
+          log('unhandled process error for', existingId, e);
         });
-        return this.jobs.get(id)!;
+        return this.jobs.get(existingId)!;
       }
       return existing;
     }

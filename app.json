@@ -2,7 +2,7 @@
   "expo": {
     "name": "StreamZ",
     "slug": "streamz",
-    "version": "0.0.0",
+    "version": "2.3.30",
     "orientation": "default",
     "icon": "./assets/applogo/ic_launcher.png",
     "userInterfaceStyle": "dark",
@@ -40,7 +40,7 @@
       ],
       "predictiveBackGestureEnabled": true,
       "package": "stream.z",
-      "versionCode": 1
+      "versionCode": 20330
     },
     "web": {
       "favicon": "./assets/favicon.png"

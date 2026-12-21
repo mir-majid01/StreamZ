@@ -84,52 +84,93 @@ const splitAssFields = (line: string, fieldCount: number): string[] => {
   return fields;
 };
 
+/**
+ * Plain caption text from an ASS Dialogue `Text` field.
+ *
+ * Override blocks (`{...}`) are dropped, and so is everything between a
+ * drawing-mode tag (`\p1`, `\p2`, …) and the `\p0` that ends it: that
+ * payload is vector drawing commands (`m 0 0 l 100 0 …`) for signs and
+ * shapes, not words. Stripping only the braces — the old behaviour — left
+ * the commands on screen as caption text. `\pbo` (baseline offset) is not
+ * drawing mode, hence the required digit.
+ */
+const assTextToPlain = (rawText: string): string => {
+  let drawing = false;
+  let out = '';
+  let i = 0;
+  while (i < rawText.length) {
+    if (rawText[i] === '{') {
+      const close = rawText.indexOf('}', i);
+      if (close < 0) break; // unterminated override block: drop the rest
+      const block = rawText.slice(i + 1, close);
+      for (const match of block.matchAll(/\\p(\d+)/g)) {
+        drawing = Number(match[1]) > 0;
+      }
+      i = close + 1;
+      continue;
+    }
+    const nextBrace = rawText.indexOf('{', i);
+    const end = nextBrace < 0 ? rawText.length : nextBrace;
+    if (!drawing) out += rawText.slice(i, end);
+    i = end;
+  }
+  return stripTags(
+    out
+      .replace(/\\N/gi, '\n')
+      .replace(/\\h/gi, ' ')
+      .replace(/[^\S\n]+/g, ' '),
+  );
+};
+
 const parseAssText = (normalized: string): SubtitleCue[] => {
   const cues: SubtitleCue[] = [];
-  let inEvents = false;
+  // Default ASS event layout, used when the file has no usable Format line.
   let fieldIndex: Record<string, number> = {
-    Start: 1,
-    End: 2,
-    Text: 9,
+    start: 1,
+    end: 2,
+    text: 9,
   };
   let fieldCount = 10;
 
   for (const rawLine of normalized.split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
-    const section = line.match(/^\[(.+)\]$/);
-    if (section) {
-      inEvents = section[1].trim().toLowerCase() === 'events';
-      continue;
-    }
-    if (!inEvents) continue;
+    if (/^\[.+\]$/.test(line)) continue;
     if (/^Format:/i.test(line)) {
       const names = line
         .slice(line.indexOf(':') + 1)
         .split(',')
-        .map((name) => name.trim());
-      fieldIndex = {};
-      names.forEach((name, index) => {
-        fieldIndex[name] = index;
-      });
-      fieldCount = names.length;
+        .map((name) => name.trim().toLowerCase());
+      // Only an events Format names Start/End/Text. The styles section has
+      // its own `Format: Name, Fontname, …` line; honouring that one would
+      // clobber the event layout. Field names are matched case-insensitively
+      // because real-world files write `start`, `START`, etc.
+      if (
+        names.includes('start') &&
+        names.includes('end') &&
+        names.includes('text')
+      ) {
+        fieldIndex = {};
+        names.forEach((name, index) => {
+          fieldIndex[name] = index;
+        });
+        fieldCount = names.length;
+      }
       continue;
     }
+    // Accept Dialogue lines even without an `[Events]` header — some
+    // exporters omit it, and a `Dialogue:` line means an event wherever it
+    // appears. Gating on the section silently dropped every cue in such
+    // files.
     if (!/^Dialogue:/i.test(line)) continue;
     const fields = splitAssFields(
       line.slice(line.indexOf(':') + 1).trimStart(),
       fieldCount,
     );
-    const start = parseAssTimestamp(fields[fieldIndex.Start] ?? '');
-    const end = parseAssTimestamp(fields[fieldIndex.End] ?? '');
+    const start = parseAssTimestamp(fields[fieldIndex.start] ?? '');
+    const end = parseAssTimestamp(fields[fieldIndex.end] ?? '');
     if (!(end > start)) continue;
-    const rawText = fields[fieldIndex.Text] ?? '';
-    const text = stripTags(
-      rawText
-        .replace(/\\N/gi, '\n')
-        .replace(/\\h/gi, ' ')
-        .replace(/\{[\s\S]*?\}/g, ''),
-    );
+    const text = assTextToPlain(fields[fieldIndex.text] ?? '');
     if (!text) continue;
     cues.push({ start, end, text });
   }
@@ -247,8 +288,8 @@ export const toWebVtt = (raw: string): string => {
   if (/^WEBVTT(?:[\s\t]|$)/i.test(normalized)) return normalized;
   const cues = parseSubtitleText(normalized);
   if (cues.length > 0) return cuesToWebVtt(cues);
-  // An ASS/SSA file that parsed to nothing is malformed (no `[Events]`
-  // section, a `Format:` line whose field order we could not honour, timings
+  // An ASS/SSA file that parsed to nothing is malformed (a `Format:` line
+  // whose field order we could not honour, timings
   // that never increase). Wrapping its raw body in a WEBVTT header — the old
   // fallback — hands ExoPlayer `Dialogue: 0,0:00:01.00,...` lines as caption
   // text, so the viewer sees control data instead of subtitles. Emit an empty

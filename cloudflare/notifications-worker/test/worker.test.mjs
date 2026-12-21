@@ -1696,6 +1696,10 @@ test('accountDeletion sends email via Brevo, safely renders confirmation form on
         store.delete(docPath);
         return new Response('{}', { status: 200 });
       }
+      if (docPath.endsWith('/aiConversations') || docPath.endsWith('/messages')) {
+        // Firestore LIST of an empty (sub)collection.
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
       const doc = store.get(docPath);
       if (!doc) return new Response('{}', { status: 404 });
       return new Response(JSON.stringify(doc), { status: 200 });
@@ -1777,6 +1781,203 @@ test('accountDeletion sends email via Brevo, safely renders confirmation form on
   );
   assert.equal(autoReq.status, 200);
   assert.equal(discoveredSenderPayload?.sender?.email, 'owner@gmail.com');
+});
+
+test('accountDeletion failure reverts processing to pending, deletes AI subcollections paginated, and same link retries to completion', async () => {
+  resetAccountDeletionStateForTest();
+  const uid = 'uid-retry-1';
+  const token = 'retry-token-123';
+  const tokenHash = await sha256Hex(token);
+  const deletionPath = `accountDeletionRequests/${tokenHash}`;
+  const deletionDoc = {
+    tokenHash,
+    uid,
+    email: 'retry@example.com',
+    reason: '',
+    keepDownloads: false,
+    status: 'processing',
+    createdAt: Date.now() - 1000,
+    expiresAt: Date.now() + 10 * 60_000,
+    completedAt: null,
+  };
+  let version = 0;
+  let updateTime = `t${version}`;
+  const statusPatches = [];
+  const deletedPaths = [];
+  const listUrls = [];
+  let authAttempts = 0;
+  let failUserDocDelete = true;
+  let failAuthDelete = true;
+  let userDocExists = true;
+  const conversations = new Map([
+    ['conv-1', new Set(['msg-1', 'msg-2'])],
+    ['conv-2', new Set(['msg-3'])],
+  ]);
+
+  const encodeFields = (obj) =>
+    Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, encodeValue(v)]));
+  // Server page size of 1 forces the client pagination loop to run.
+  const listResponse = (collectionPath, ids, pageToken) => {
+    const offset = pageToken ? Number(pageToken) : 0;
+    const body = {
+      documents: ids.slice(offset, offset + 1).map((id) => ({
+        name: `projects/streamz-c98b9/databases/(default)/documents/${collectionPath}/${id}`,
+      })),
+    };
+    if (offset + 1 < ids.length) body.nextPageToken = String(offset + 1);
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'mock-sa', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes(':runQuery')) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (s.includes('identitytoolkit.googleapis.com') && s.endsWith('/accounts:delete')) {
+      authAttempts += 1;
+      if (failAuthDelete) {
+        failAuthDelete = false;
+        return new Response(JSON.stringify({ error: { message: 'INTERNAL_ERROR' } }), { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+    if (s.includes('/databases/(default)/documents/')) {
+      const parsed = new URL(s);
+      const docPath = decodeURIComponent(parsed.pathname.split('/documents/')[1]);
+      const method = init.method || 'GET';
+      if (method === 'GET' && docPath === `users/${uid}/aiConversations`) {
+        listUrls.push(s);
+        return listResponse(docPath, [...conversations.keys()], parsed.searchParams.get('pageToken'));
+      }
+      const messagesMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)/messages$`));
+      if (method === 'GET' && messagesMatch) {
+        listUrls.push(s);
+        return listResponse(
+          docPath,
+          [...(conversations.get(messagesMatch[1]) ?? [])],
+          parsed.searchParams.get('pageToken'),
+        );
+      }
+      if (method === 'GET' && docPath === deletionPath) {
+        return new Response(
+          JSON.stringify({ name: docPath, fields: encodeFields(deletionDoc), updateTime }),
+          { status: 200 },
+        );
+      }
+      if (method === 'PATCH' && docPath === deletionPath) {
+        const precondition = parsed.searchParams.get('currentDocument.updateTime');
+        if (precondition && precondition !== updateTime) {
+          return new Response(JSON.stringify({ error: { status: 'FAILED_PRECONDITION' } }), { status: 412 });
+        }
+        const incoming = {};
+        for (const [k, v] of Object.entries(JSON.parse(init.body).fields)) incoming[k] = decodeValue(v);
+        Object.assign(deletionDoc, incoming);
+        if (incoming.status) statusPatches.push(incoming.status);
+        updateTime = `t${++version}`;
+        return new Response(
+          JSON.stringify({ name: docPath, fields: encodeFields(deletionDoc), updateTime }),
+          { status: 200 },
+        );
+      }
+      if (method === 'DELETE') {
+        if (docPath === `users/${uid}` && failUserDocDelete) {
+          failUserDocDelete = false;
+          return new Response(JSON.stringify({ error: { status: 'INTERNAL' } }), { status: 500 });
+        }
+        deletedPaths.push(docPath);
+        if (docPath === `users/${uid}`) userDocExists = false;
+        const convMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)$`));
+        if (convMatch) conversations.delete(convMatch[1]);
+        const msgMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)/messages/([^/]+)$`));
+        if (msgMatch) conversations.get(msgMatch[1])?.delete(msgMatch[2]);
+        return new Response('{}', { status: 200 });
+      }
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const confirmUrl = new URL(`https://worker.example/account/delete/confirm?token=${token}`);
+  const execute = () =>
+    handleDeleteConfirmExecute(
+      new Request('https://worker.example/account/delete/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token }).toString(),
+      }),
+      baseEnv,
+      mockFetch,
+    );
+
+  // A request already being processed is neither re-executed nor reported deleted.
+  const processingPage = await handleDeleteConfirmPage(confirmUrl, baseEnv, mockFetch);
+  assert.equal(processingPage.status, 409);
+  assert.match(processingPage.html, /in progress/i);
+  assert.equal((await execute()).status, 409);
+  assert.equal(authAttempts, 0);
+  assert.deepEqual(statusPatches, []);
+
+  deletionDoc.status = 'pending';
+
+  // Attempt 1: Firestore users/{uid} delete fails after AI subcollections are
+  // gone. Status must revert to pending (not completed), Auth untouched.
+  const failFirestore = await execute();
+  assert.equal(failFirestore.status, 502);
+  assert.ok(!failFirestore.html.includes('Account permanently deleted'));
+  assert.ok(failFirestore.html.includes('form method="POST"'), 'failure page should offer same-link retry');
+  assert.equal(deletionDoc.status, 'pending');
+  assert.equal(deletionDoc.completedAt, null);
+  assert.ok(deletionDoc.expiresAt > Date.now(), 'retry window should be refreshed');
+  assert.equal(authAttempts, 0);
+  assert.deepEqual(
+    deletedPaths.filter((path) => path.includes('/aiConversations/')).sort(),
+    [
+      `users/${uid}/aiConversations/conv-1`,
+      `users/${uid}/aiConversations/conv-1/messages/msg-1`,
+      `users/${uid}/aiConversations/conv-1/messages/msg-2`,
+      `users/${uid}/aiConversations/conv-2`,
+      `users/${uid}/aiConversations/conv-2/messages/msg-3`,
+    ],
+  );
+  assert.equal(conversations.size, 0);
+  assert.ok(listUrls.some((u) => u.includes('/aiConversations?') && u.includes('showMissing=true')));
+  assert.ok(listUrls.some((u) => u.includes('pageToken=1')), 'subcollection listing should paginate');
+
+  // The same link renders the confirmation form again.
+  const retryPage = await handleDeleteConfirmPage(confirmUrl, baseEnv, mockFetch);
+  assert.equal(retryPage.status, 200);
+  assert.ok(retryPage.html.includes('form method="POST"'));
+
+  // Attempt 2: Auth delete fails. Still pending, still not completed.
+  const failAuth = await execute();
+  assert.equal(failAuth.status, 502);
+  assert.equal(deletionDoc.status, 'pending');
+  assert.equal(deletionDoc.completedAt, null);
+  assert.equal(authAttempts, 1);
+  assert.equal(userDocExists, false);
+
+  // Attempt 3: everything succeeds, only now completed.
+  const succeeded = await execute();
+  assert.equal(succeeded.status, 200);
+  assert.ok(succeeded.html.includes('permanently deleted'));
+  assert.equal(deletionDoc.status, 'completed');
+  assert.equal(typeof deletionDoc.completedAt, 'number');
+  assert.equal(authAttempts, 2);
+  assert.deepEqual(statusPatches, [
+    'processing',
+    'pending',
+    'processing',
+    'pending',
+    'processing',
+    'completed',
+  ]);
+
+  // Replaying a completed link reports already deleted without re-deleting Auth.
+  const replay = await execute();
+  assert.equal(replay.status, 200);
+  assert.equal(authAttempts, 2);
 });
 
 test('mangaRelay allows only verified CDN images, falls back from MangaDex to MangaPill, and relays chapters/pages safely', async () => {

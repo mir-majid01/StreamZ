@@ -8,10 +8,36 @@ import {
 
 const CACHE_DIR_NAME = 'flick-native-subs';
 
-/** Sanitize a track id so it is safe as a single path segment. */
+/**
+ * Deterministic hash of the *full* track id (FNV-1a + djb2, 32 bits each,
+ * hex). No new dependency and stable across launches, so the same track
+ * always maps to the same cache file.
+ */
+const hashTrackId = (trackId: string): string => {
+  let fnv = 0x811c9dc5;
+  let djb = 5381;
+  for (let i = 0; i < trackId.length; i += 1) {
+    const code = trackId.charCodeAt(i);
+    fnv = Math.imul(fnv ^ code, 0x01000193);
+    djb = Math.imul(djb, 33) ^ code;
+  }
+  const hex = (n: number): string =>
+    (n >>> 0).toString(16).padStart(8, '0');
+  return `${hex(fnv)}${hex(djb)}`;
+};
+
+/**
+ * Sanitize a track id so it is safe as a single path segment.
+ *
+ * The readable prefix is truncated to 80 chars, so ids that only differ
+ * after that point (long CDN URLs used as ids) used to collide onto one
+ * cache file and serve each other's captions. Appending a hash of the
+ * full, unsanitized id keeps those apart — including ids that differ only
+ * in characters sanitization would erase (`a/b` vs `a:b`).
+ */
 const safeTrackFileName = (trackId: string): string => {
   const cleaned = trackId.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80);
-  return cleaned || 'track';
+  return `${cleaned || 'track'}_${hashTrackId(trackId)}`;
 };
 
 /** Encode offset into the filename so a new URI forces ExoPlayer to reload. */

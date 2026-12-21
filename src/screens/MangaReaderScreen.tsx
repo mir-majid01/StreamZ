@@ -143,26 +143,45 @@ export const MangaReaderScreen = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const listRef = useRef<FlatList<string>>(null);
+  // Sequence token for loadPages: jumping chapters (or toggling data-saver, or
+  // tapping Retry) starts a new load while the previous fetch may still be in
+  // flight. Only the latest load may write pages/error/loading — otherwise a
+  // slow earlier chapter overwrites the chapter the reader is now on, and its
+  // `finally` clears the spinner for a load that has not finished.
+  const loadSeqRef = useRef(0);
 
   const loadPages = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const isCurrent = () => loadSeqRef.current === seq;
     setLoading(true);
     setError(null);
     setCurrentPage(0);
     try {
       const res = await fetchChapterPages(activeChapterId, { dataSaver });
+      if (!isCurrent()) return;
       setPages(res.pages);
       if (res.pages.length === 0) {
         setError('This chapter has no readable pages.');
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setError(
         err instanceof Error ? err.message : 'Unable to load chapter pages.',
       );
       setPages([]);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [activeChapterId, dataSaver]);
+
+  // Invalidate any in-flight load on unmount so it cannot write state after
+  // the reader is gone.
+  useEffect(
+    () => () => {
+      loadSeqRef.current += 1;
+    },
+    [],
+  );
 
   useEffect(() => {
     void loadPages();

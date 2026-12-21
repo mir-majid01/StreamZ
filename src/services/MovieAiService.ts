@@ -382,15 +382,62 @@ export async function fetchImageAsDataUrl(rawUrl: string): Promise<string> {
   }
 }
 
+/**
+ * Normalizes a title for exact-match comparison: case- and
+ * punctuation-insensitive, with Latin diacritics folded ("Amélie" ~ "Amelie",
+ * "Spider-Man: No Way Home" ~ "spider man no way home", "Ocean's" ~ "Oceans").
+ * Letters/numbers from any script are kept, so non-Latin titles still compare
+ * as themselves instead of collapsing to an empty string.
+ */
+export function normalizeRecommendedTitle(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/['’`]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/**
+ * True when any title field TMDB returns for a result — localized
+ * `title`/`name` or `original_title`/`original_name` — normalized-matches the
+ * title the AI recommended. The `original_*` fields are not on the `MediaItem`
+ * type but are present on raw TMDB search results, hence the widened read.
+ */
+const hasRecommendedTitleMatch = (result: MediaItem, normalizedTitle: string): boolean => {
+  const fields = result as MediaItem & {
+    title?: unknown;
+    name?: unknown;
+    original_title?: unknown;
+    original_name?: unknown;
+  };
+  return [fields.title, fields.name, fields.original_title, fields.original_name].some(
+    (field) => typeof field === 'string' && normalizeRecommendedTitle(field) === normalizedTitle,
+  );
+};
+
 async function resolveRecommendedMedia(
   items: Array<{ title: string; type: 'movie' | 'tv' }>,
 ): Promise<MediaItem[]> {
   if (items.length === 0) return [];
   const settled = await Promise.allSettled(
     items.map(async ({ title, type }) => {
+      const normalizedTitle = normalizeRecommendedTitle(title);
+      if (!normalizedTitle) return null;
       const res = await TMDBService.searchMulti(title, 1);
-      const exactType = res.results.find((r) => r.media_type === type);
-      return exactType ?? res.results[0] ?? null;
+      // A card is only shown for a result whose title actually matches the
+      // recommendation. There is deliberately no `results[0]` / first-of-type
+      // fallback: TMDB search happily returns a different title first, and a
+      // wrong card is worse than no card, so an unmatched recommendation is
+      // dropped. The AI's movie/tv tag only disambiguates same-title entries
+      // (prefer the tagged type); it does not veto a verified title match,
+      // since the tag itself is model-generated and can be wrong.
+      const titleMatches = res.results.filter((r) =>
+        hasRecommendedTitleMatch(r, normalizedTitle),
+      );
+      return titleMatches.find((r) => r.media_type === type) ?? titleMatches[0] ?? null;
     }),
   );
   const resolved: MediaItem[] = [];
@@ -792,8 +839,16 @@ export async function streamMovieAi(
     }
 
     // Bounded retry for the *initial connection* only — the same budget and
-    // backoff the personal-key path above already uses (429/502/503/504,
-    // 400ms doubling).
+    // backoff the personal-key path above already uses, but only for the
+    // transient gateway statuses (502/503/504, 400ms doubling).
+    //
+    // A 429 here is the shared Worker's own rate limiter, not a transient
+    // blip: retrying immediately just spends more of the same limited quota
+    // and delays the answer the limiter already gave. So 429 is never
+    // retried on this path — it falls through to the `!res.ok` handling
+    // below, which surfaces the Worker's error message/code/status as-is.
+    // (The personal-key path above keeps retrying its own NVIDIA 429s;
+    // that quota is the user's own.)
     //
     // The boundary matters more than the retry: once the NDJSON body starts
     // streaming, tokens have already been handed to `callbacks.onDelta`, so a
@@ -828,8 +883,9 @@ export async function streamMovieAi(
           body: requestBody,
           signal,
         });
+        // 429 excluded on purpose: shared-Worker rate limit — surface it,
+        // don't retry into the limiter (see the note above this loop).
         const retryable =
-          candidate.status === 429 ||
           candidate.status === 502 ||
           candidate.status === 503 ||
           candidate.status === 504;

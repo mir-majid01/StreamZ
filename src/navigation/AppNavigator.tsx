@@ -222,6 +222,17 @@ export const AppNavigator = () => {
           name="Detail"
           component={DetailScreen}
           options={{ animation: 'slide_from_bottom' }}
+          // Identity is media_type:id (TMDB ids collide across movie/TV), so
+          // navigating to a different title mounts a fresh Detail instead of
+          // reusing the previous title's screen state, while re-opening the
+          // same title reuses its screen. Items that arrive without
+          // media_type fall back to the same title/name discriminant
+          // `isMovie` uses, so they still get a stable, type-scoped id.
+          getId={({ params }) =>
+            params?.item
+              ? `${params.item.media_type ?? ('title' in params.item ? 'movie' : 'tv')}:${params.item.id}`
+              : undefined
+          }
         />
         <Stack.Screen name="ViewMore" component={ViewMoreScreen} />
         <Stack.Screen name="ExplorePlatforms" component={ExplorePlatformsScreen} />

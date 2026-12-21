@@ -928,7 +928,7 @@ export const PlayerCore = ({
   // otherwise a still-loading result gets misread as a confirmed finale.
   const [pendingAdvance, setPendingAdvance] = useState(false);
   const watchNextEnabled =
-    !isTV && !partyRoom && !!onPlayRecommendation;
+    !privateVault && !isTV && !partyRoom && !!onPlayRecommendation;
   const { recommendation, loading: recommendationLoading } =
     useWatchNextRecommendation(item, watchNextEnabled);
   const [showWatchNext, setShowWatchNext] = useState(false);
@@ -1738,6 +1738,10 @@ export const PlayerCore = ({
       ...(sourceObj ?? {}),
       uri,
       bufferConfig: androidBufferConfigRef.current,
+      // Chunkless preparation (RNV default) never registers subtitle/audio
+      // renditions whose codec is absent from the master CODECS attribute,
+      // so embedded HLS subtitles never list. Force chunkful preparation.
+      textTracksAllowChunklessPreparation: false,
       textTracks,
     }),
     [sourceObj],

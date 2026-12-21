@@ -123,6 +123,7 @@ import {
   fetchImageAsDataUrl,
   getSavedNvidiaApiKey,
   isValidNvidiaKeyFormat,
+  normalizeRecommendedTitle,
   saveNvidiaApiKey,
   streamMovieAi,
   stripAiTags,
@@ -139,6 +140,7 @@ import {
   upsertAiMessage,
 } from '@/src/services/AiConversationStore';
 import { getTitle } from '@/src/types';
+import { TMDBService } from '@/src/services/TMDBService';
 
 describe('StreamZ AI overhaul', () => {
   beforeEach(() => {
@@ -389,5 +391,157 @@ describe('StreamZ AI overhaul', () => {
     expect(screen).toContain('stopGeneration');
     expect(screen).toContain('handleEditMessage');
     expect(screen).toContain('handleRegenerate');
+  });
+});
+
+describe('AI recommended-media title matching', () => {
+  const searchMultiMock = TMDBService.searchMulti as jest.Mock;
+
+  // The factory default from the TMDBService mock above; restored after each
+  // test so a per-test override cannot leak into other tests.
+  const defaultSearchMulti = async (title: string) => ({
+    results: [
+      {
+        id: 95557,
+        media_type: 'tv',
+        title,
+        name: title,
+        poster_path: '/reacher.jpg',
+        vote_average: 8.1,
+        first_air_date: '2022-02-04',
+      },
+    ],
+  });
+
+  const tmdbResult = (overrides: Record<string, unknown>) => ({
+    id: 1,
+    media_type: 'movie',
+    poster_path: null,
+    backdrop_path: null,
+    overview: '',
+    vote_average: 7,
+    ...overrides,
+  });
+
+  /** Runs the shared-worker path with an AI reply carrying [[Title|type]] tags. */
+  const runSharedReply = async (delta: string) => {
+    const ndjson = [
+      JSON.stringify({ type: 'delta', delta, requestId: 'r-match' }),
+      JSON.stringify({
+        type: 'done',
+        usedModel: 'minimaxai/minimax-m3.1-flash',
+        finishReason: 'stop',
+        requestId: 'r-match',
+      }),
+    ].join('\n');
+    const origFetch = global.fetch;
+    global.fetch = jest.fn(async () =>
+      new Response(ndjson, {
+        status: 200,
+        headers: { 'content-type': 'application/x-ndjson' },
+      }),
+    ) as unknown as typeof fetch;
+    try {
+      return await streamMovieAi(
+        [{ role: 'user', content: 'Recommend something' }],
+        { ...DEFAULT_AI_PREFS, enableResearch: false },
+      );
+    } finally {
+      global.fetch = origFetch;
+    }
+  };
+
+  beforeEach(() => {
+    (AsyncStorage as unknown as { __store: Map<string, string> }).__store.clear();
+    (SecureStore as unknown as { __store: Map<string, string> }).__store.clear();
+  });
+
+  afterEach(() => {
+    searchMultiMock.mockImplementation(defaultSearchMulti);
+  });
+
+  it('normalizes case, punctuation, diacritics and ampersands', () => {
+    expect(normalizeRecommendedTitle('Spider-Man: No Way Home')).toBe(
+      normalizeRecommendedTitle('spider man no way home'),
+    );
+    expect(normalizeRecommendedTitle('Amélie')).toBe(normalizeRecommendedTitle('AMELIE'));
+    expect(normalizeRecommendedTitle("Ocean's Eleven")).toBe(
+      normalizeRecommendedTitle('Oceans Eleven'),
+    );
+    expect(normalizeRecommendedTitle('Tom & Jerry')).toBe(
+      normalizeRecommendedTitle('Tom and Jerry'),
+    );
+    // Non-Latin titles keep their letters instead of collapsing to ''.
+    expect(normalizeRecommendedTitle('मिर्ज़ापुर!')).not.toBe('');
+    expect(normalizeRecommendedTitle('!!!')).toBe('');
+  });
+
+  it('drops the card when no TMDB result title matches (no results[0] fallback)', async () => {
+    searchMultiMock.mockImplementation(async () => ({
+      results: [
+        // Same media_type as the tag, and first — the old code showed this.
+        tmdbResult({ id: 101, media_type: 'movie', title: 'Something Else Entirely' }),
+        tmdbResult({ id: 102, media_type: 'movie', title: 'Nonexistent Film Returns' }),
+      ],
+    }));
+    const res = await runSharedReply('Try [[Nonexistent Film|movie]].');
+    expect(res.reply).toBe('Try Nonexistent Film.');
+    expect(res.matches).toEqual([]);
+  });
+
+  it('accepts a case/punctuation-insensitive title match that is not the first result', async () => {
+    searchMultiMock.mockImplementation(async () => ({
+      results: [
+        tmdbResult({ id: 201, media_type: 'movie', title: 'Spider-Man: Homecoming' }),
+        tmdbResult({ id: 202, media_type: 'movie', title: 'spider man no way home' }),
+      ],
+    }));
+    const res = await runSharedReply('Try [[Spider-Man: No Way Home|movie]].');
+    expect(res.matches.map((m) => m.id)).toEqual([202]);
+  });
+
+  it('matches against original_title and original_name', async () => {
+    searchMultiMock.mockImplementation(async (title: string) => ({
+      results:
+        title === 'Amelie'
+          ? [
+              tmdbResult({
+                id: 301,
+                media_type: 'movie',
+                title: "Le Fabuleux Destin d'Amélie Poulain",
+                original_title: 'Amélie',
+              }),
+            ]
+          : [
+              tmdbResult({
+                id: 302,
+                media_type: 'tv',
+                name: 'Money Heist',
+                original_name: 'La casa de papel',
+              }),
+            ],
+    }));
+    const res = await runSharedReply('Try [[Amelie|movie]] or [[La Casa de Papel|tv]].');
+    expect(res.matches.map((m) => m.id)).toEqual([301, 302]);
+  });
+
+  it('prefers the tagged media type among same-title matches', async () => {
+    searchMultiMock.mockImplementation(async () => ({
+      results: [
+        tmdbResult({ id: 401, media_type: 'tv', name: 'Dune' }),
+        tmdbResult({ id: 402, media_type: 'movie', title: 'Dune' }),
+      ],
+    }));
+    const res = await runSharedReply('Try [[Dune|movie]].');
+    expect(res.matches.map((m) => m.id)).toEqual([402]);
+    expect(res.matches[0].media_type).toBe('movie');
+  });
+
+  it('still shows a verified title match when the AI type tag is wrong', async () => {
+    searchMultiMock.mockImplementation(async () => ({
+      results: [tmdbResult({ id: 501, media_type: 'tv', name: 'Reacher' })],
+    }));
+    const res = await runSharedReply('Try [[Reacher|movie]].');
+    expect(res.matches.map((m) => m.id)).toEqual([501]);
   });
 });
