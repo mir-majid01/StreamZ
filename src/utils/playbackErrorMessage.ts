@@ -26,6 +26,7 @@ export type PlaybackErrorKind =
   | 'connection'
   | 'timeout'
   | 'http'
+  | 'parsing'
   | 'decoder'
   | 'io'
   | 'generic';
@@ -36,6 +37,11 @@ const MESSAGES: Record<PlaybackErrorKind, string> = {
   timeout:
     'The stream took too long to respond. Check your connection and try another server.',
   http: 'This stream is unavailable right now. Try another server.',
+  // Same user copy as `decoder`: the distinction matters to recovery
+  // policy (a parsing failure may just be the wrong container hint and
+  // earns an alternate-type retry), not to the person reading the card.
+  parsing:
+    "This stream's format isn't supported on this device. Try another server.",
   decoder:
     "This stream's format isn't supported on this device. Try another server.",
   io: "Couldn't load this stream. Check your connection and try another server.",
@@ -98,8 +104,21 @@ export const classifyPlaybackError = (
   ) {
     return 'connection';
   }
+  // Parsing before decoder: the bytes were not what the container hint
+  // claimed (a file handed to the HLS parser, a playlist handed to the
+  // progressive reader). `ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED` also
+  // contains "unsupported", so this order is what keeps it out of the
+  // decoder bucket — the recovery for parsing is an alternate-type retry,
+  // which cannot help a stream the device genuinely cannot decode.
   if (
-    /decoder|decoding_|mediacodec|parsing_|unrecognizedinputformat|parserexception|unsupported|format_not_supported|cannot open|code:-11828\b|code:-11800\b|code:-1010\b/.test(
+    /parsing_|parserexception|unrecognizedinputformat|malformed|not a playlist|invalid playlist/.test(
+      haystack,
+    )
+  ) {
+    return 'parsing';
+  }
+  if (
+    /decoder|decoding_|mediacodec|unsupported|format_not_supported|cannot open|code:-11828\b|code:-11800\b|code:-1010\b/.test(
       haystack,
     )
   ) {
@@ -129,5 +148,13 @@ export const shouldRetryPinnedQuality = (
   err: PlaybackErrorLike | null | undefined,
 ): boolean => {
   const kind = classifyPlaybackError(err);
-  return kind !== 'connection' && kind !== 'timeout' && kind !== 'io';
+  // `parsing` is excluded too: remounting the same container hint at
+  // adaptive quality re-parses the same bytes the same way. The
+  // alternate-type retry owns that failure instead.
+  return (
+    kind !== 'connection' &&
+    kind !== 'timeout' &&
+    kind !== 'io' &&
+    kind !== 'parsing'
+  );
 };

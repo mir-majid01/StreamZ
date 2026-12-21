@@ -8,13 +8,22 @@
 /** Stream URLs (signed m3u8s) are often far longer than a typical page link. */
 export const PARTY_URI_MAX = 8192;
 
-const STREAM_URI_RE = /\.(m3u8|mp4|webm|mkv)(\?|#|$)/i;
+const STREAM_PATH_RE = /\.(m3u8|mp4|webm|mkv)$/i;
+
+/** Pathname only: a `.m3u8` in the query or host names no container. */
+const pathnameOf = (uri: string): string => {
+  try {
+    return new URL(uri).pathname.toLowerCase();
+  } catch {
+    return uri.split(/[?#]/, 1)[0]?.toLowerCase() ?? '';
+  }
+};
 
 export const isPartyStreamUri = (uri: string): boolean =>
-  /^https?:\/\//i.test(uri) && STREAM_URI_RE.test(uri);
+  /^https?:\/\//i.test(uri) && STREAM_PATH_RE.test(pathnameOf(uri));
 
 export const partySourceKind = (uri: string): 'hls' | 'file' =>
-  /\.m3u8(\?|#|$)/i.test(uri) ? 'hls' : 'file';
+  /\.m3u8$/.test(pathnameOf(uri)) ? 'hls' : 'file';
 
 export const PARTY_CODE_LENGTH = 5;
 export const PARTY_MAX_MEMBERS = 8;

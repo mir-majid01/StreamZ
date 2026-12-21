@@ -1,5 +1,9 @@
 import { FLIXQUEST_CONFIG } from '@/src/config/env';
 import type { StreamflixSource, StreamflixSubtitle } from '@/src/services/StreamflixService';
+import {
+  containerFromExtension,
+  isHlsPathname,
+} from '@/src/utils/sourceFormat';
 
 const TAG = '[FlixQuest]';
 // eslint-disable-next-line no-console
@@ -166,7 +170,7 @@ const listProviders = async (): Promise<FlixQuestProvider[]> => {
 
 const kindOf = (link: Record<string, unknown>, url: string): 'hls' | 'file' => {
   if (link.isM3U8 === true || link.isDASH === true) return 'hls';
-  if (/\.m3u8(\?|#|$)/i.test(url) || /\.mpd(\?|#|$)/i.test(url)) return 'hls';
+  if (isHlsPathname(url) || containerFromExtension(url) === 'dash') return 'hls';
   return 'file';
 };
 

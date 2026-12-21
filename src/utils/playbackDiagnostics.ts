@@ -24,6 +24,12 @@ export interface PlaybackAttemptInput {
   host?: string | null;
   probeStatus?: string | null;
   probeStage?: string | null;
+  /** Container the probe/extension named: hls/dash/progressive/unknown. */
+  format?: string | null;
+  /** Codec claim tags joined with '+', e.g. `x265+10bit+dts`. */
+  codec?: string | null;
+  /** Player type hint actually used: m3u8/mpd/progressive. */
+  sourceType?: string | null;
   httpStatus?: number | null;
   outcome: string;
   durationMs?: number | null;
@@ -76,6 +82,9 @@ export const createPlaybackAttemptLog = (
         host: safeHost(input),
         probeStatus: safeText(input.probeStatus, 16),
         probeStage: safeText(input.probeStage, 16),
+        format: safeText(input.format, 16),
+        codec: safeText(input.codec, 32),
+        sourceType: safeText(input.sourceType, 16),
         httpStatus:
           typeof input.httpStatus === 'number' &&
           Number.isFinite(input.httpStatus)
@@ -144,6 +153,9 @@ export const formatPlaybackDiagnostics = (
         : a.httpStatus != null
           ? `http=${a.httpStatus}`
           : null,
+      a.format ? `format=${a.format}` : null,
+      a.codec ? `codec=${a.codec}` : null,
+      a.sourceType ? `type=${a.sourceType}` : null,
       `outcome=${a.outcome}`,
       a.durationMs != null ? `${a.durationMs}ms` : null,
       a.detail ? `(${a.detail})` : null,

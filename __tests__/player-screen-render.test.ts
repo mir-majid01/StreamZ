@@ -25,6 +25,15 @@
 
 import * as React from 'react';
 
+// PlayerScreen reads the last-successful source memory from AsyncStorage.
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  __esModule: true,
+  default: {
+    getItem: jest.fn(async () => null),
+    setItem: jest.fn(async () => undefined),
+  },
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const TestRenderer: any = require('react-test-renderer');
 const act: (fn: () => void | Promise<void>) => Promise<void> =
@@ -158,7 +167,12 @@ jest.mock('@/src/hooks/useWatchParty', () => {
 });
 
 jest.mock('@/src/hooks/useAudioSettings', () => {
-  const value = { settings: { preferredLanguage: 'en' }, loaded: true };
+  const value = {
+    settings: { preferredLanguage: 'en' },
+    loaded: true,
+    getTitleLanguage: () => null,
+    rememberTitleLanguage: () => {},
+  };
   return { useAudioSettings: () => value };
 });
 

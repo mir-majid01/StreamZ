@@ -104,9 +104,23 @@ import {
   subtitleMediaKey,
 } from '@/src/utils/subtitleSearch';
 import {
+  classifyPlaybackError,
   playbackErrorMessage,
   shouldRetryPinnedQuality,
 } from '@/src/utils/playbackErrorMessage';
+import {
+  decideSeekErrorRecovery,
+  isRecoveryDuplicateError,
+  seekRecoveryDiagnosticDetail,
+  SEEK_RECOVERY_WATCHDOG_MS,
+  type LastSeek,
+} from '@/src/utils/seekErrorRecovery';
+import {
+  alternateSourceType,
+  isHlsPathname,
+  sourceTypeLabel,
+  type OnDemandSourceType,
+} from '@/src/utils/sourceFormat';
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
   sleepTimerDeadlineMs,
@@ -154,6 +168,8 @@ import {
 } from '@/src/utils/stallPolicy';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
+import { hasProvenDub } from '@/src/utils/dubEvidence';
+import { hindiSubtitleFallbackOrder } from '@/src/utils/subtitleSearch';
 import { useSubtitleSync } from '@/src/hooks/useSubtitleSync';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
 import { useWatchHistory } from '@/src/hooks/useWatchHistory';
@@ -240,8 +256,15 @@ interface PlayerCoreProps {
   onSelectServer?: (serverId: string, resumeFrom: number) => void;
   streamflixSources?: StreamflixSource[];
   activeStreamflixSourceId?: string | null;
-  onSelectStreamflixSource?: (id: string, resumeFrom: number) => void;
+  onSelectStreamflixSource?: (
+    id: string,
+    resumeFrom: number,
+    opts?: { languageCode?: string },
+  ) => void;
+  /** Alive (probe ok/uncertain) dub source ids. Not language proof. */
   verifiedDubIds?: ReadonlySet<string>;
+  /** Source ids whose claimed language the stream itself declared. */
+  languageProvenDubIds?: ReadonlySet<string>;
   dubsLoading?: boolean;
   extractorSubtitles?: StreamflixSubtitle[];
   /**
@@ -249,7 +272,15 @@ interface PlayerCoreProps {
    * `<Video>` error) with the current playhead, so `PlayerScreen` can fail
    * over to another server instead of leaving the inline error card up.
    */
-  onPlaybackFailed?: (resumeFrom: number) => void;
+  onPlaybackFailed?: (resumeFrom: number, detail?: string) => void;
+  /**
+   * Fired when the player recovers IN PLACE instead of failing over: a
+   * seek-shaped error rebuilt at the seek target, or a parsing error
+   * retried once with the alternate container type. Carries a redacted
+   * diagnostics detail (error kind / types only) so the screen can log
+   * the attempt and re-arm its startup watchdog for the rebuild.
+   */
+  onPlaybackRetry?: (detail: string) => void;
   /**
    * Fired the first time the native player reports a real load (`onLoad`) for
    * the source it was mounted with. This is the only signal that distinguishes
@@ -383,9 +414,11 @@ export const PlayerCore = ({
   activeStreamflixSourceId,
   onSelectStreamflixSource,
   verifiedDubIds,
+  languageProvenDubIds,
   dubsLoading = false,
   extractorSubtitles = [],
   onPlaybackFailed,
+  onPlaybackRetry,
   onPlaybackConfirmed,
   localSubtitles,
   isLocalDownload = false,
@@ -572,13 +605,13 @@ export const PlayerCore = ({
   );
 
   const handleSelectStreamflixSource = useCallback(
-    (id: string) => {
+    (id: string, languageCode?: string) => {
       const resumeAt = currentTimeRef.current;
       setSettingsOpen(false);
       if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
       switchTimerRef.current = setTimeout(() => {
         switchTimerRef.current = null;
-        onSelectStreamflixSource?.(id, resumeAt);
+        onSelectStreamflixSource?.(id, resumeAt, { languageCode });
       }, 90);
     },
     [onSelectStreamflixSource],
@@ -993,9 +1026,18 @@ export const PlayerCore = ({
         id: s.id,
         name: s.name,
         language: s.language,
-        verified: Boolean(verifiedDubIds?.has(s.id)),
+        // Alive only. Language proof travels separately so the drawer
+        // can label claim-only rows "(claimed)".
+        verified: Boolean(verifiedDubIds?.has(s.id) || s.alive),
+        alive: Boolean(verifiedDubIds?.has(s.id) || s.alive),
+        languageProven: Boolean(
+          languageProvenDubIds?.has(s.id) || s.languageProven,
+        ),
+        provenLanguageCodes: s.provenLanguageCodes,
+        dubOptions: s.dubOptions,
+        languageContradicted: s.languageContradicted,
       })),
-    [streamflixSources, verifiedDubIds],
+    [streamflixSources, verifiedDubIds, languageProvenDubIds],
   );
 
   // Subtitle tracks the *stream itself* carries (embedded HLS/MP4 subtitle
@@ -1075,7 +1117,7 @@ export const PlayerCore = ({
   const sourceObj = typeof source === 'object' && source ? source : null;
   const masterUri = typeof sourceObj?.uri === 'string' ? sourceObj.uri : null;
   const isHls =
-    !!masterUri && (sourceObj?.type === 'm3u8' || masterUri.includes('.m3u8'));
+    !!masterUri && (sourceObj?.type === 'm3u8' || isHlsPathname(masterUri));
   const [hlsVariants, setHlsVariants] = useState<Variant[]>([]);
   /**
    * Playlist classification for the manifest we probed.
@@ -1234,6 +1276,17 @@ export const PlayerCore = ({
     warning: wyzieWarning,
     cueError: wyzieCueError,
   } = useSubtitles({
+    fallbackLanguages: hindiSubtitleFallbackOrder({
+      wantedAudioLanguage,
+      hasProvenHindiDub:
+        hasProvenDub(streamflixSources, 'hi') ||
+        audioTrackOptions.some((t) => t.languageCode === 'hi') ||
+        hlsAudioRenditions.some(
+          (r) => normalizeAudioLanguageCode(r.language ?? r.name) === 'hi',
+        ) ||
+        // Discovery still running: "no proven Hindi yet" is not "none".
+        dubsLoading,
+    }),
     tmdbId: item.id,
     mediaType: item.media_type === 'tv' ? 'tv' : 'movie',
     season,
@@ -1635,6 +1688,26 @@ export const PlayerCore = ({
   // succeeds (`onLoad`) or the playback identity changes without a remount,
   // so a later, genuinely new failure is still handled.
   const playbackErrorLatchedRef = useRef(false);
+  // Seek-error recovery (see `seekErrorRecovery`): the last committed seek,
+  // whether real progress has ever been observed on this mount, and the
+  // in-flight in-place rebuild (seek recovery or alternate-type retry).
+  const lastSeekRef = useRef<LastSeek | null>(null);
+  const hasProgressRef = useRef(false);
+  const inPlaceRetryRef = useRef<{
+    kind: 'seek-recovery' | 'alternate-type';
+    startedAtMs: number;
+    targetSeconds: number;
+    sawProgress: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const alternateTypeRetriedRef = useRef(false);
+  const clearInPlaceRetry = useCallback(() => {
+    if (inPlaceRetryRef.current?.timer) {
+      clearTimeout(inPlaceRetryRef.current.timer);
+    }
+    inPlaceRetryRef.current = null;
+  }, []);
+  useEffect(() => clearInPlaceRetry, [clearInPlaceRetry]);
   useEffect(() => {
     playbackErrorLatchedRef.current = false;
   }, [playbackIdentityKey]);
@@ -1960,8 +2033,15 @@ export const PlayerCore = ({
       uri: string,
       textTracks: TextTracks | undefined,
       startPositionSec?: number,
+      typeOverride?: { type: OnDemandSourceType },
     ): ReactVideoSource => ({
       ...(sourceObj ?? {}),
+      // Alternate-type retry: the override replaces (or removes) the
+      // container hint the source was mounted with. `undefined` must
+      // DELETE the key — spreading `type: undefined` over `type: 'm3u8'`
+      // is exactly the progressive retry, and RNV reads absence and
+      // undefined the same way.
+      ...(typeOverride ? { type: typeOverride.type } : {}),
       uri,
       // Start buffering at the resume point instead of buffering from 0 and
       // seeking after load (which rebuffers and clears the startup watchdog
@@ -2330,18 +2410,141 @@ export const PlayerCore = ({
 
   const onError = useCallback(
     (e: OnVideoErrorData) => {
+      const nowMs = Date.now();
+      const errorKind = classifyPlaybackError(e.error);
+      // An in-place rebuild is already running: repeat emissions inside
+      // the grace window are the original failure echoing (ExoPlayer
+      // emits onError repeatedly for one failure), not a second failure.
+      // A genuine second error after the grace falls through to failover.
+      const inFlight = inPlaceRetryRef.current;
+      if (inFlight && isRecoveryDuplicateError(inFlight.startedAtMs, nowMs)) {
+        return;
+      }
       // Once per mount (see `playbackErrorLatchedRef`): repeat emissions for
       // the same failure must not re-fire failover or re-toast.
       if (playbackErrorLatchedRef.current) return;
       playbackErrorLatchedRef.current = true;
       recordPlaybackError(e);
       if (isLocalDownload) {
+        clearInPlaceRetry();
         setStatus('error');
         setErrorMessage(
           "This download can't be decoded on this device — delete it and re-download.",
         );
         return;
       }
+
+      const activeUri = activeUriRef.current ?? masterUri;
+      const startInPlaceRetry = (
+        kind: 'seek-recovery' | 'alternate-type',
+        targetSeconds: number,
+        detail: string,
+        typeOverride?: { type: OnDemandSourceType },
+      ): boolean => {
+        if (!activeUri) return false;
+        clearInPlaceRetry();
+        const retry = {
+          kind,
+          startedAtMs: nowMs,
+          targetSeconds,
+          sawProgress: false,
+          timer: null as ReturnType<typeof setTimeout> | null,
+        };
+        inPlaceRetryRef.current = retry;
+        // No toast, no error status: from the user's seat this is a
+        // brief rebuffer at the place they already were.
+        setStatus('loading');
+        setErrorMessage(null);
+        // Reset the error latch so a genuine second error is handled
+        // (and fails over) instead of being swallowed as a repeat.
+        playbackErrorLatchedRef.current = false;
+        pendingSeekRef.current = targetSeconds > 0 ? targetSeconds : null;
+        // A bare seek() does not recover an ExoPlayer that has already
+        // errored; rebuilding the source at the target does.
+        videoRef.current?.setSource(
+          buildSource(
+            activeUri,
+            activeTextTracksRef.current,
+            targetSeconds > 0 ? targetSeconds : undefined,
+            typeOverride,
+          ),
+        );
+        onPlaybackRetry?.(detail);
+        if (kind === 'seek-recovery') {
+          retry.timer = setTimeout(() => {
+            // Zero progress inside the watchdog window: the rebuild did
+            // not take, so the existing failover owns the stream now.
+            if (inPlaceRetryRef.current !== retry || retry.sawProgress) return;
+            if (pausedRef.current) return;
+            clearInPlaceRetry();
+            playbackErrorLatchedRef.current = true;
+            setStatus('error');
+            setErrorMessage(playbackErrorMessage(e.error));
+            onPlaybackFailed?.(
+              targetSeconds,
+              `seek-recovery-watchdog kind=${errorKind}`,
+            );
+          }, SEEK_RECOVERY_WATCHDOG_MS);
+        }
+        return true;
+      };
+
+      // Seek-shaped error on a stream that was already playing: recover
+      // in place at the seek target instead of killing the stream and
+      // failing over to another server. Policy (window, exclusions) is
+      // pure in `seekErrorRecovery`.
+      const seekDecision = decideSeekErrorRecovery({
+        nowMs,
+        lastSeek: lastSeekRef.current,
+        paused: pausedRef.current,
+        isLocalDownload,
+        partyRole,
+        alreadyRecovering: inFlight != null,
+      });
+      if (seekDecision.recover) {
+        const started = startInPlaceRetry(
+          'seek-recovery',
+          seekDecision.targetSeconds,
+          seekRecoveryDiagnosticDetail(errorKind, seekDecision.targetSeconds),
+        );
+        if (started) return;
+      }
+
+      // Parsing error: the bytes are not what the container hint claimed
+      // (extensionless file typed HLS, or playlist typed progressive).
+      // Retry the SAME candidate once with the alternate type before
+      // burning it — the candidate may be perfectly playable.
+      if (
+        errorKind === 'parsing' &&
+        !alternateTypeRetriedRef.current &&
+        inFlight == null
+      ) {
+        const currentType = (sourceObj?.type ?? undefined) as
+          | OnDemandSourceType
+          | string;
+        const alternate =
+          currentType === 'm3u8' || currentType === undefined
+            ? alternateSourceType(currentType)
+            : null;
+        if (alternate) {
+          alternateTypeRetriedRef.current = true;
+          const targetSeconds =
+            currentTimeRef.current > 0
+              ? currentTimeRef.current
+              : (resumeFrom ?? 0);
+          const started = startInPlaceRetry(
+            'alternate-type',
+            targetSeconds,
+            `alternate-type-retry from=${sourceTypeLabel(
+              currentType as OnDemandSourceType,
+            )} to=${sourceTypeLabel(alternate.type)} kind=${errorKind}`,
+            alternate,
+          );
+          if (started) return;
+        }
+      }
+
+      clearInPlaceRetry();
       // A pinned rendition can be broken while the rest of the stream plays
       // fine (1080p segments 404 while 480/720 are healthy). Failing the
       // whole source over here is how "switched to 1080p, ended up watching
@@ -2368,20 +2571,41 @@ export const PlayerCore = ({
       // Let `PlayerScreen` fail over to another server — this inline error
       // card gets unmounted anyway once it nulls `source` and remounts a
       // fresh `PlayerCore` against the next one.
-      onPlaybackFailed?.(currentTimeRef.current);
+      onPlaybackFailed?.(
+        currentTimeRef.current,
+        `player-error kind=${errorKind} type=${sourceTypeLabel(
+          (sourceObj?.type ?? undefined) as OnDemandSourceType,
+        )}`,
+      );
     },
     [
       onPlaybackFailed,
+      onPlaybackRetry,
       isLocalDownload,
       selectedVariantUri,
       selectedVariant,
       onPinnedQualityFailed,
+      buildSource,
+      clearInPlaceRetry,
+      masterUri,
+      partyRole,
+      resumeFrom,
+      sourceObj?.type,
     ],
   );
 
   const onProgress = useCallback(
     (e: OnProgressData) => {
-      if (e.currentTime > 0) markPlayback('first_progress');
+      if (e.currentTime > 0) {
+        markPlayback('first_progress');
+        hasProgressRef.current = true;
+        // Progress after an in-place rebuild means it took: cancel the
+        // watchdog and let later errors be judged fresh.
+        if (inPlaceRetryRef.current) {
+          inPlaceRetryRef.current.sawProgress = true;
+          clearInPlaceRetry();
+        }
+      }
       setPlayableDuration(e.playableDuration);
       if (sidecarReloadInFlightRef.current) {
         const resumeAt = sidecarResumeSecRef.current;
@@ -2410,7 +2634,7 @@ export const PlayerCore = ({
       }
       setCurrentTime(e.currentTime);
     },
-    [finishSidecarResume],
+    [finishSidecarResume, clearInPlaceRetry],
   );
 
   const onPipStatusChanged = useCallback(
@@ -2495,6 +2719,13 @@ export const PlayerCore = ({
       const dur = durationRef.current;
       const clamped = dur > 0 ? Math.min(dur, Math.max(0, rawSeconds)) : Math.max(0, rawSeconds);
       optimisticSeekRef.current = { target: clamped, expiresAt: Date.now() + 1800 };
+      // Remember the seek so an error landing right after it can be
+      // recognised as seek-shaped and recovered in place (see onError).
+      lastSeekRef.current = {
+        targetSeconds: clamped,
+        atMs: Date.now(),
+        hadPriorProgress: hasProgressRef.current,
+      };
       currentTimeRef.current = clamped;
       setCurrentTime(clamped);
       videoRef.current?.seek(clamped);

@@ -54,9 +54,18 @@ describe('playback error message mapping', () => {
     expect(
       classifyPlaybackError({ errorString: 'ERROR_CODE_DECODER_INIT_FAILED: MediaCodec' }),
     ).toBe('decoder');
+    // Parsing is its own kind (Batch 7): the bytes were not what the
+    // container hint claimed, so recovery is an alternate-type retry,
+    // not a decoder verdict. User copy stays the format sentence.
     expect(
       classifyPlaybackError({ errorString: 'ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED' }),
-    ).toBe('decoder');
+    ).toBe('parsing');
+    expect(
+      classifyPlaybackError({ errorString: 'ERROR_CODE_PARSING_MANIFEST_MALFORMED' }),
+    ).toBe('parsing');
+    expect(
+      playbackErrorMessage({ errorString: 'ERROR_CODE_PARSING_CONTAINER_MALFORMED' }),
+    ).toContain("format isn't supported");
     expect(playbackErrorMessage({ localizedDescription: 'Cannot Open' })).toContain(
       "format isn't supported",
     );
@@ -89,6 +98,13 @@ describe('playback error message mapping', () => {
     expect(
       shouldRetryPinnedQuality({ errorString: 'ERROR_CODE_DECODER_INIT_FAILED' }),
     ).toBe(true);
+    // Parsing remounts at adaptive quality would re-parse the same bytes
+    // with the same hint; the alternate-type retry owns it instead.
+    expect(
+      shouldRetryPinnedQuality({
+        errorString: 'ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED',
+      }),
+    ).toBe(false);
   });
 });
 

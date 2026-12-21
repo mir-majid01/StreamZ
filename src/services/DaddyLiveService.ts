@@ -13,6 +13,7 @@ import {
   toLiveChannel,
 } from '@/src/services/liveTv/liveChannelMapper';
 import { appendUniqueChannels } from '@/src/services/liveTv/channelIndex';
+import { isHlsPathname } from '@/src/utils/sourceFormat';
 
 const TAG = '[LiveTV]';
 // eslint-disable-next-line no-console
@@ -329,7 +330,7 @@ const extractM3u8Urls = (html: string, pageUrl: string): string[] => {
       /* ignore */
     }
   }
-  return [...new Set(resolved.filter((url) => url.includes('.m3u8')))];
+  return [...new Set(resolved.filter((url) => isHlsPathname(url)))];
 };
 
 const isPlayable = async (

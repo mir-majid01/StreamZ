@@ -98,10 +98,14 @@ export interface HlsMasterInfo {
  * Score a variant for decode/quality preference. Higher is better.
  *
  * Design principles:
- *   * Do NOT assume AVC is always preferable to HEVC — a 1080p HEVC Main10
- *     rendition can be a better choice than a 480p AVC Baseline rendition.
- *   * Account for HDR / Dolby Vision presence (bonus, since they require
- *     specific decoder support but offer higher fidelity).
+ *   * Resolution band dominates: a 1080p HEVC rendition still beats a 480p
+ *     AVC one. Codec adjustments only reorder WITHIN a band.
+ *   * Within a band, prefer what cheap Android boxes and mid-range phones
+ *     actually decode: AVC over HEVC, and AAC (`mp4a`) audio over
+ *     AC-3/E-AC-3/DTS. Dolby Vision and HEVC Main10 (10-bit) used to earn
+ *     BONUSES here; on hardware without those decoders that steered ABR
+ *     pinning at renditions that error or fall back to software decode, so
+ *     they are now gated with penalties instead.
  *   * Account for codec profile hints from the codec string where parseable
  *     (e.g. avc1.640028 = AVC High; hev1.2.4.L153 = HEVC Main10).
  *   * Use resolution and bitrate as the dominant tiebreakers — these correlate
@@ -128,15 +132,20 @@ export const variantScore = (variant: Variant): number => {
   // Scale down so a small bitrate difference never overrides a resolution band.
   score += Math.round(variant.bandwidth / 20_000);
 
-  // --- Codec family (no AVC > HEVC assumption) ---
+  // --- Codec family (decodeability within the resolution band) ---
   const isAvc = /avc1|avc3/.test(c);
   const isHevc = /hev1|hvc1/.test(c);
   const isDolbyVision = /dvh1|dvhe|dvav/.test(c);
 
-  if (isDolbyVision) score += 200; // HDR container, worth preferring when decodeable
-  else if (isHevc) score += 100;   // HEVC is efficient at high resolutions
+  if (isDolbyVision) score -= 150; // DV decoders are rare; do not steer pins at it
   else if (isAvc) score += 100;    // AVC is widely decodeable
+  else if (isHevc) score += 25;    // HEVC: efficient, but decoder support varies
   // Unknown codecs get no codec bonus — fall through to resolution/bitrate.
+
+  // --- Audio codec: AAC everywhere, surround codecs are the failure mode ---
+  if (/mp4a/.test(c)) score += 60;
+  else if (/ac-3|ec-3/.test(c)) score -= 40;
+  else if (/dtsc|dtse|dtsh|dtsl/.test(c)) score -= 60;
 
   // --- Codec profile hints from the codec string ---
   // AVC: avc1.PPPLLLL where PPP is hex profile (64=High, 4d=Main, 42=Baseline)
@@ -148,10 +157,12 @@ export const variantScore = (variant: Variant): number => {
     else if (profile >= 0x4d) score += 25; // Main profile
     // Baseline and below get no bonus
   }
-  const hevcProfileMatch = c.match(/hev1\.([0-9]+)\./);
+  const hevcProfileMatch = c.match(/(?:hev1|hvc1)\.([0-9]+)\./);
   if (hevcProfileMatch) {
     const profile = parseInt(hevcProfileMatch[1], 10);
-    if (profile >= 2) score += 75; // Main10 / 10-bit — better for HDR content
+    // Main10 / 10-bit needs a 10-bit decoder path many devices lack; gate
+    // it below 8-bit HEVC instead of bonusing the HDR fidelity.
+    if (profile >= 2) score -= 40;
     else if (profile === 1) score += 25; // Main profile
   }
 

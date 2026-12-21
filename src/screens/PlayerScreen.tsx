@@ -3,6 +3,7 @@ import { Platform, Pressable, Share, StatusBar } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, RefreshCw, VideoOff } from 'lucide-react-native';
 import { useKeepAwake } from 'expo-keep-awake';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ReactVideoSource } from 'react-native-video';
 import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
@@ -32,7 +33,10 @@ import { useDownloads } from '@/src/hooks/useDownloads';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
-import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
+import {
+  buildPreferredAudioOrder,
+  normalizeAudioLanguageCode,
+} from '@/src/utils/audioTracks';
 import {
   computeAbsoluteEpisode,
   resolveAnimeIdentity,
@@ -111,10 +115,25 @@ import {
 import {
   formatScoreBreakdown,
   normalizeLanguageTag,
-  onDemandSourceType,
   rankSources,
   type RankedSource,
 } from '@/src/utils/sourceRanking';
+import {
+  codecSignalForSource,
+  hostOfSourceUri,
+  onDemandSourceType,
+  sourceContainerOf,
+  sourceTypeLabel,
+  type SourceContainer,
+} from '@/src/utils/sourceFormat';
+import {
+  getTitleSourceMemory,
+  parseSourceMemoryStore,
+  serializeSourceMemoryStore,
+  setTitleSourceMemory,
+  SOURCE_MEMORY_STORAGE_KEY,
+  type SourceMemoryStore,
+} from '@/src/utils/sourceMemory';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
@@ -270,7 +289,19 @@ export const PlayerScreen = ({
   // what the embed page is doing. Toggled from Settings > Playback
   // ("Resolver view"); off is the normal path.
   const { scraperDebugEnabled, smartPlayEnabled } = usePlayerDebugSettings();
-  const { settings: audioSettings } = useAudioSettings();
+  const {
+    settings: audioSettings,
+    getTitleLanguage,
+    rememberTitleLanguage,
+  } = useAudioSettings();
+  // Wanted audio = per-title memory ?? global preference. Ranking and
+  // selection read this, never the global alone: a title the user switched
+  // to Hindi must keep leading with Hindi on the next episode.
+  const wantedAudioLanguage =
+    getTitleLanguage(item.media_type, item.id) ??
+    audioSettings.preferredLanguage;
+  const wantedAudioLanguageRef = useRef(wantedAudioLanguage);
+  wantedAudioLanguageRef.current = wantedAudioLanguage;
   const { decision, integrityTampered } = useSession();
   const gateAuthorized =
     !integrityTampered && (decision === 'ready' || decision === 'offlineCached');
@@ -337,6 +368,76 @@ export const PlayerScreen = ({
   // Redacted per-attempt log (host only, never URIs/tokens) the user can
   // share from the loader / no-source screen when playback fails.
   const attemptLogRef = useRef(createPlaybackAttemptLog());
+  // Probe-observed container evidence per candidate (`id|uri`), so the
+  // player typing can use what the probe actually saw instead of guessing
+  // from the extension/kind. Content-Type/container only — never stored
+  // beyond this screen, never logged with a URI.
+  const probeHintsRef = useRef(
+    new Map<
+      string,
+      { contentType: string | null; container: SourceContainer | null }
+    >(),
+  );
+  const rememberProbeHint = useCallback(
+    (
+      candidate: StreamflixSource,
+      probe: { contentType?: string | null; container?: SourceContainer | null },
+    ) => {
+      if (!probe.contentType && !probe.container) return;
+      probeHintsRef.current.set(`${candidate.id}|${candidate.uri}`, {
+        contentType: probe.contentType ?? null,
+        container: probe.container ?? null,
+      });
+    },
+    [],
+  );
+  // Redacted format/codec/source-type fields for the attempt log.
+  const formatDiagnosticsFor = useCallback(
+    (
+      candidate: StreamflixSource,
+      probe?: {
+        contentType?: string | null;
+        container?: SourceContainer | null;
+      },
+    ) => {
+      const hint =
+        probe ??
+        probeHintsRef.current.get(`${candidate.id}|${candidate.uri}`);
+      const hints = {
+        contentType: hint?.contentType ?? null,
+        container: hint?.container ?? null,
+        kind: candidate.kind,
+      };
+      const codec = codecSignalForSource(candidate);
+      return {
+        format: sourceContainerOf(candidate.uri, hints),
+        codec: codec.tags.length ? codec.tags.join('+') : null,
+        sourceType: sourceTypeLabel(onDemandSourceType(candidate.uri, hints)),
+      };
+    },
+    [],
+  );
+  // Last-successful {serverId, extractor, host} per series (sourceMemory).
+  // Loaded once; read through the ref at ranking/episode-switch time so a
+  // late load never restarts resolution.
+  const sourceMemoryRef = useRef<SourceMemoryStore>({});
+  useEffect(() => {
+    let cancelled = false;
+    AsyncStorage.getItem(SOURCE_MEMORY_STORAGE_KEY)
+      .then((raw) => {
+        if (!cancelled) sourceMemoryRef.current = parseSourceMemoryStore(raw);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // True once the user explicitly picks a server this session; memory must
+  // never override that pick on an episode switch.
+  const explicitServerPickRef = useRef(false);
+  // Bumped when PlayerCore recovers in place, to re-arm the startup
+  // watchdog for the rebuilt source instead of burning the candidate.
+  const [playbackRetryNonce, setPlaybackRetryNonce] = useState(0);
   const [diagnosticsCount, setDiagnosticsCount] = useState(0);
   const recordAttempt = useCallback((input: PlaybackAttemptInput) => {
     attemptLogRef.current.record(input);
@@ -790,6 +891,10 @@ export const PlayerScreen = ({
     if (!directPlayback || !directVideoUrl || resolvedRef.current) return;
     finish({
       uri: directVideoUrl,
+      // Type direct playback too: a `.m3u8` pathname needs the HLS hint
+      // (media3 will not sniff it), an extensionless/unknown URL gets the
+      // progressive default instead of a forced `m3u8`.
+      type: onDemandSourceType(directVideoUrl),
       ...(directCustomHeaders ? { headers: directCustomHeaders } : {}),
     });
   }, [directPlayback, directVideoUrl, directCustomHeaders, finish]);
@@ -872,12 +977,13 @@ export const PlayerScreen = ({
       }
       finish({
         uri: url,
-        // Explicit MIME hint for HLS; react-native-video otherwise infers
-        // from the URL/response, matching expo-video's 'auto' for anything
-        // else. Persistent caching is handled separately, per-platform, via
-        // `source.bufferConfig.cacheSizeMB` inside `PlayerCore` (Android
-        // only — iOS/AVFoundation never cached HLS anyway).
-        type: url.includes('.m3u8') ? 'm3u8' : undefined,
+        // Container hint from the pathname only (a `.m3u8` in the query
+        // or host is not evidence): HLS/DASH named, anything else gets
+        // the progressive default. Persistent caching is handled
+        // separately, per-platform, via `source.bufferConfig.cacheSizeMB`
+        // inside `PlayerCore` (Android only — iOS/AVFoundation never
+        // cached HLS anyway).
+        type: onDemandSourceType(url),
         // Default the request origin to the selected server, which many
         // stream hosts require (403 otherwise).
         headers: playbackHeadersFor(winningServer),
@@ -946,6 +1052,7 @@ export const PlayerScreen = ({
   const handleSelectServer = useCallback(
     (id: string, resumeFromSeconds: number) => {
       if (id === activeServer.id) return;
+      explicitServerPickRef.current = true;
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       setLastFailure(null);
@@ -1078,9 +1185,17 @@ export const PlayerScreen = ({
   const [fallbackDubSources, setFallbackDubSources] = useState<
     StreamflixSource[]
   >([]);
+  // Alive (probe ok/uncertain) — tappable, not language proof.
   const [verifiedDubIds, setVerifiedDubIds] = useState<Set<string>>(
     () => new Set(),
   );
+  // Language-proven (stream-declared renditions/tracks) — the only set
+  // ranking may award the primary-preference bonus to.
+  const [languageProvenDubIds, setLanguageProvenDubIds] = useState<
+    Set<string>
+  >(() => new Set());
+  const languageProvenDubIdsRef = useRef(languageProvenDubIds);
+  languageProvenDubIdsRef.current = languageProvenDubIds;
   const [dubsLoading, setDubsLoading] = useState(false);
   const explicitDubAttemptRef = useRef<string | null>(null);
   const dubValidationRef = useRef<{ id: string; token: number } | null>(null);
@@ -1159,12 +1274,18 @@ export const PlayerScreen = ({
           };
         }
       }
-      const inferredType =
-        onDemandSourceType(resolved.uri) ??
-        (resolved.kind === 'hls' &&
-        !/\.(mp4|mkv|webm|mov|avi|flv|m4v|mpd)(\?|#|$)/i.test(resolved.uri)
-          ? 'm3u8'
-          : undefined);
+      // Probe > pathname extension > extractor kind > unknown-as-
+      // progressive. The old rule borrowed the live HLS default, so an
+      // extensionless VOD file the probe had seen as `video/mp4` still
+      // reached the player typed `m3u8` and died in the HLS parser.
+      const probeHint = probeHintsRef.current.get(
+        `${resolved.id}|${resolved.uri}`,
+      );
+      const inferredType = onDemandSourceType(resolved.uri, {
+        contentType: probeHint?.contentType ?? null,
+        container: probeHint?.container ?? null,
+        kind: resolved.kind,
+      });
       const committed = finish(
         {
           uri: resolved.uri,
@@ -1361,12 +1482,20 @@ export const PlayerScreen = ({
           platform: Platform.OS,
           isAnime: isAnime === true,
           preferredAudioLanguages: buildPreferredAudioOrder(
-            audioSettings.preferredLanguage,
+            wantedAudioLanguageRef.current,
           ),
-          verifiedSourceIds: [
-            ...verifiedDubIds,
-            ...(activeStreamflixSourceId ? [activeStreamflixSourceId] : []),
-          ],
+          // Language-proven only. The active source is NOT injected:
+          // playing a claim does not prove it.
+          verifiedSourceIds: [...languageProvenDubIdsRef.current],
+          aliveSourceIds: [...verifiedDubIds],
+          // What last played this series gets a bounded boost; explicit
+          // picks are ordered ahead of ranking below, and the boost is
+          // sized under the language tiers.
+          lastSuccessful: getTitleSourceMemory(
+            sourceMemoryRef.current,
+            currentItem.media_type,
+            currentItem.id,
+          ),
         });
         setSourceRanking(ranked);
         markPlayback('ranking_done');
@@ -1507,7 +1636,10 @@ export const PlayerScreen = ({
                 stage: 'master' as const,
                 httpStatus: null,
                 host: null,
+                contentType: null,
+                container: null,
               }));
+              rememberProbeHint(variant, probe);
               recordAttempt({
                 server: currentServer.name,
                 extractor: variant.extractor,
@@ -1517,6 +1649,7 @@ export const PlayerScreen = ({
                 probeStatus: probe.status,
                 probeStage: probe.stage,
                 httpStatus: probe.httpStatus,
+                ...formatDiagnosticsFor(variant, probe),
                 outcome: probe.status === 'dead' ? 'probe-dead' : 'mount',
                 durationMs: Date.now() - probeStartedAt,
               });
@@ -1547,7 +1680,7 @@ export const PlayerScreen = ({
         const owedAPatientTurn: StreamflixSource[] = [];
         const timedOutExtractors = new Set<string>();
         const preferredAudioOrder = buildPreferredAudioOrder(
-          audioSettings.preferredLanguage,
+          wantedAudioLanguageRef.current,
         );
         const primaryPreferredLanguage = preferredAudioOrder[0];
         const preferPrimaryAudio =
@@ -1565,15 +1698,15 @@ export const PlayerScreen = ({
           }
           const current = order[cursor];
 
-          // A user who explicitly picked a non-English language (Hindi, Tamil…)
-          // wants that audio, not just any stream that starts fastest. When the
-          // top-ranked candidate is an extractor that claims that language, give
-          // it the full patient budget before falling back: extraction on a
-          // multi-hop Hindi provider (Tooniboy: search → episode → Ruby → /dl →
-          // master playlist) routinely takes longer than the 5s first-contact
-          // probe. Anything else keeps the fast-first schedule.
+          // A user who wants a non-English language (per-title memory or
+          // global Hindi, Tamil…) wants that audio, not just any stream
+          // that starts fastest. Claim-only candidates earn no ranking
+          // bonus, but they DO earn the patient budget: extraction on a
+          // multi-hop Hindi provider (Tooniboy: search → episode → Ruby →
+          // /dl → master playlist) routinely takes longer than the 5s
+          // first-contact probe, wherever in the order it sits. The
+          // selection deadline still caps the total.
           if (
-            cursor === 0 &&
             preferPrimaryAudio &&
             !current.uri &&
             normalizeLanguageTag(current.language) ===
@@ -1653,6 +1786,7 @@ export const PlayerScreen = ({
                 );
                 markPlayback('probe_done');
                 probeStatusById.set(candidate.id, probe.status);
+                rememberProbeHint(candidate, probe);
                 recordAttempt({
                   server: currentServer.name,
                   extractor: candidate.extractor,
@@ -1662,6 +1796,7 @@ export const PlayerScreen = ({
                   probeStatus: probe.status,
                   probeStage: probe.stage,
                   httpStatus: probe.httpStatus,
+                  ...formatDiagnosticsFor(candidate, probe),
                   outcome: probe.status === 'ok' ? 'mount' : 'probe',
                   durationMs: Date.now() - probeStartedAt,
                 });
@@ -1812,7 +1947,10 @@ export const PlayerScreen = ({
                     stage: 'master' as const,
                     httpStatus: null,
                     host: null,
+                    contentType: null,
+                    container: null,
                   }));
+                  rememberProbeHint(variant, probe);
                   recordAttempt({
                     server: currentServer.name,
                     extractor: variant.extractor,
@@ -1822,6 +1960,7 @@ export const PlayerScreen = ({
                     probeStatus: probe.status,
                     probeStage: probe.stage,
                     httpStatus: probe.httpStatus,
+                    ...formatDiagnosticsFor(variant, probe),
                     outcome: probe.status === 'dead' ? 'probe-dead' : 'mount',
                     durationMs: Date.now() - probeStartedAt,
                   });
@@ -1936,6 +2075,7 @@ export const PlayerScreen = ({
             sourceName: chosenFallback.name,
             uri: chosenFallback.uri,
             probeStatus: directStatus ?? 'dead',
+            ...formatDiagnosticsFor(chosenFallback),
             outcome: 'fallback-mount-unverified',
           });
           if (explicitDubAttemptRef.current) {
@@ -2008,6 +2148,8 @@ export const PlayerScreen = ({
     // background server refresh or late IMDb enrichment must not cancel the active attempt.
     preferredStreamflixSourceId,
     recordAttempt,
+    rememberProbeHint,
+    formatDiagnosticsFor,
     seasonEpisodeCounts,
     routeAbsoluteEpisode,
     initialSeason,
@@ -2015,7 +2157,11 @@ export const PlayerScreen = ({
   ]);
 
   const handleSelectStreamflixSource = useCallback(
-    (id: string, resumeFromSeconds: number, opts?: { failover?: boolean }) => {
+    (
+      id: string,
+      resumeFromSeconds: number,
+      opts?: { failover?: boolean; languageCode?: string },
+    ) => {
       if (usingRestResolver && id === activeStreamflixSourceId) return;
 
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
@@ -2058,7 +2204,20 @@ export const PlayerScreen = ({
       const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
       const candidate = pool.find((s) => s.id === id);
       const isExplicitDub =
-        !opts?.failover && Boolean(candidate?.language?.trim());
+        !opts?.failover &&
+        Boolean(candidate?.language?.trim() || opts?.languageCode);
+      if (isExplicitDub && !privateVault) {
+        // Explicit dub pick remembers user INTENT for this title. It is
+        // never displayed as proof the language is in the stream — the
+        // drawer header/rows read evidence, not memory. Auto-played
+        // untagged sources remember nothing (no write on that path).
+        rememberTitleLanguage(
+          item.media_type,
+          item.id,
+          opts?.languageCode ??
+            normalizeAudioLanguageCode(candidate?.language),
+        );
+      }
       if (isExplicitDub && candidate && !verifiedDubIds.has(id)) {
         // Validate the announced dub before unmounting the current playback:
         // a dead or unverified entry must not turn into a full-screen loader
@@ -2078,7 +2237,9 @@ export const PlayerScreen = ({
             );
             if (dubValidationTokenRef.current !== token) return;
             const hit = verified.find((v) => v.id === id);
-            if (!hit?.uri) {
+            // Alive is enough for an explicit pick (intent), unless the
+            // stream's own renditions contradict the claimed language.
+            if (!hit?.uri || hit.languageContradicted) {
               notifySelectedDubUnavailableRef.current('Kept the current audio.');
               return;
             }
@@ -2086,6 +2247,13 @@ export const PlayerScreen = ({
             setVerifiedDubIds((prev) => {
               const next = new Set(prev);
               for (const v of verified) next.add(v.id);
+              return next;
+            });
+            setLanguageProvenDubIds((prev) => {
+              const next = new Set(prev);
+              for (const v of verified) {
+                if (v.languageProven) next.add(v.id);
+              }
               return next;
             });
             const merge = (prev: StreamflixSource[]) =>
@@ -2138,6 +2306,9 @@ export const PlayerScreen = ({
       fallbackDubSources,
       streamflixSources,
       verifiedDubIds,
+      privateVault,
+      rememberTitleLanguage,
+      item.media_type,
     ],
   );
 
@@ -2145,7 +2316,7 @@ export const PlayerScreen = ({
   // running — including when playback started on a WebView server so Audio
   // settings can still surface real Hindi/English/other dubs.
   useEffect(() => {
-    if (!gateAuthorized || playingDownloaded || !source || usingFlixquest) {
+    if (!gateAuthorized || playingDownloaded || !source) {
       setDubsLoading(false);
       return;
     }
@@ -2155,7 +2326,10 @@ export const PlayerScreen = ({
       setDubsLoading(true);
       try {
         let baseCandidates = streamflixSources;
-        if (!usingStreamflix || baseCandidates.length === 0) {
+        // FlixQuest sources are dub-discovery candidates too: their HLS
+        // masters may declare Hindi+English renditions. Only a non-REST
+        // (WebView) start needs the Streamflix listing fetched here.
+        if (!usingRestResolver || baseCandidates.length === 0) {
           const req = {
             tmdbId: item.id,
             mediaType: type,
@@ -2169,26 +2343,30 @@ export const PlayerScreen = ({
               computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) ??
               routeAbsoluteEpisode,
           };
-          const listed = await StreamflixService.listSources(
-            req,
-            controller.signal,
-          );
+          const listed = usingFlixquest
+            ? []
+            : await StreamflixService.listSources(req, controller.signal);
           if (cancelled || controller.signal.aborted) return;
           const ranked = rankSources(listed, {
             platform: Platform.OS,
             isAnime: isAnime === true,
             preferredAudioLanguages: buildPreferredAudioOrder(
-              audioSettings.preferredLanguage,
+              wantedAudioLanguageRef.current,
             ),
-            verifiedSourceIds: [
-              ...verifiedDubIds,
-              ...(activeStreamflixSourceId ? [activeStreamflixSourceId] : []),
-            ],
+            verifiedSourceIds: [...languageProvenDubIdsRef.current],
+            aliveSourceIds: [...verifiedDubIds],
+            lastSuccessful: getTitleSourceMemory(
+              sourceMemoryRef.current,
+              item.media_type,
+              item.id,
+            ),
           }).map((r) => r.source);
           baseCandidates = ranked;
-          if (!usingStreamflix) {
+          if (!usingRestResolver) {
             setFallbackDubSources(
-              ranked.filter((s) => Boolean(s.language?.trim())),
+              ranked.filter(
+                (s) => Boolean(s.language?.trim()) || s.dubOptions?.length,
+              ),
             );
           }
         }
@@ -2209,6 +2387,13 @@ export const PlayerScreen = ({
           setVerifiedDubIds((prev) => {
             const next = new Set(prev);
             for (const v of verified) next.add(v.id);
+            return next;
+          });
+          setLanguageProvenDubIds((prev) => {
+            const next = new Set(prev);
+            for (const v of verified) {
+              if (v.languageProven) next.add(v.id);
+            }
             return next;
           });
         }
@@ -2234,7 +2419,7 @@ export const PlayerScreen = ({
               verifiedIds.has(s.id),
           );
         };
-        if (usingStreamflix) {
+        if (usingRestResolver) {
           setStreamflixSources((prev) => mergeInto(prev));
           if (listedCacheRef.current) {
             listedCacheRef.current = {
@@ -2244,7 +2429,9 @@ export const PlayerScreen = ({
           }
         } else {
           setFallbackDubSources((prev) =>
-            mergeInto(prev).filter((s) => Boolean(s.language?.trim())),
+            mergeInto(prev).filter(
+              (s) => Boolean(s.language?.trim()) || s.dubOptions?.length,
+            ),
           );
         }
       } catch {
@@ -2281,8 +2468,12 @@ export const PlayerScreen = ({
   // decoder/DRM issue, etc.) — reported by `PlayerCore`'s native `<Video>`
   // error handler. Also fails over, preserving how far playback got.
   const handlePlaybackFailed = useCallback(
-    (resumeFromSeconds: number, reason: FailureReason = 'error') => {
-      recordAttempt({ outcome: 'player-error', detail: reason });
+    (
+      resumeFromSeconds: number,
+      reason: FailureReason = 'error',
+      detail?: string,
+    ) => {
+      recordAttempt({ outcome: 'player-error', detail: detail ?? reason });
       recordPlaybackFailover(reason);
       // The committed stream failed in the player: drop this target's
       // cross-mount listing so the next mount re-lists instead of replaying
@@ -2302,6 +2493,12 @@ export const PlayerScreen = ({
         // It failed in the player, so its dub is no longer probe-verified;
         // a later pick gets re-validated before tearing down playback again.
         setVerifiedDubIds((prev) => {
+          if (!prev.has(activeStreamflixSourceId)) return prev;
+          const next = new Set(prev);
+          next.delete(activeStreamflixSourceId);
+          return next;
+        });
+        setLanguageProvenDubIds((prev) => {
           if (!prev.has(activeStreamflixSourceId)) return prev;
           const next = new Set(prev);
           next.delete(activeStreamflixSourceId);
@@ -2532,8 +2729,51 @@ export const PlayerScreen = ({
     ],
   );
 
+  const handlePlaybackRetry = useCallback(
+    (detail: string) => {
+      // In-place recovery (seek rebuild / alternate-type retry): log it
+      // and re-arm the startup watchdog for the rebuilt source.
+      recordAttempt({ outcome: 'in-place-retry', detail });
+      setPlaybackRetryNonce((n) => n + 1);
+    },
+    [recordAttempt],
+  );
+
   const handlePlaybackConfirmed = useCallback(() => {
     recordAttempt({ outcome: 'playing' });
+    // Remember what actually played this series so the next episode can
+    // start from it (ranking boost + session server). Identity only:
+    // server/extractor/host, never a URI.
+    if (!playingDownloaded && !directPlayback) {
+      const active = streamflixSources.find(
+        (src) => src.id === activeStreamflixSourceId,
+      );
+      const next = setTitleSourceMemory(
+        sourceMemoryRef.current,
+        item.media_type,
+        item.id,
+        {
+          serverId: activeServer.id,
+          extractor: active?.extractor ?? '',
+          host:
+            hostOfSourceUri(active?.uri) ??
+            hostOfSourceUri(
+              typeof source === 'object' &&
+                source &&
+                typeof source.uri === 'string'
+                ? source.uri
+                : null,
+            ),
+        },
+      );
+      if (next !== sourceMemoryRef.current) {
+        sourceMemoryRef.current = next;
+        AsyncStorage.setItem(
+          SOURCE_MEMORY_STORAGE_KEY,
+          serializeSourceMemoryStore(next),
+        ).catch(() => undefined);
+      }
+    }
     setPlaybackConfirmed(true);
     setLastFailure(null);
     if (activeStreamflixSourceId) {
@@ -2544,7 +2784,17 @@ export const PlayerScreen = ({
         return next;
       });
     }
-  }, [activeStreamflixSourceId, recordAttempt]);
+  }, [
+    activeStreamflixSourceId,
+    recordAttempt,
+    playingDownloaded,
+    directPlayback,
+    streamflixSources,
+    item.media_type,
+    item.id,
+    activeServer.id,
+    source,
+  ]);
 
   const handleLongRebuffer = useCallback(
     (durationMs: number) => {
@@ -2691,6 +2941,9 @@ export const PlayerScreen = ({
     waitingForHost,
     effectiveResumeFrom,
     handlePlaybackFailed,
+    // An in-place rebuild (seek recovery / alternate-type) restarts the
+    // startup window instead of inheriting the original mount's deadline.
+    playbackRetryNonce,
   ]);
 
   /**
@@ -2740,6 +2993,7 @@ export const PlayerScreen = ({
   const handleRetry = useCallback(() => {
     attemptLogRef.current.reset();
     setDiagnosticsCount(0);
+    explicitServerPickRef.current = false;
     setSessionServerId(null);
     setTriedServerIds(new Set());
     setTruncatedFailoverCount(0);
@@ -2775,7 +3029,22 @@ export const PlayerScreen = ({
     (nextSeason: number, ep: Episode) => {
       const nextEpisode = ep.episode_number;
       if (season === nextSeason && episode === nextEpisode) return;
-      setSessionServerId(null);
+      // Next episode starts on the server that last played this series,
+      // unless the user explicitly picked a server this session — an
+      // explicit pick (and preferred-language ranking within the listing)
+      // stays above memory.
+      const remembered = explicitServerPickRef.current
+        ? null
+        : getTitleSourceMemory(
+            sourceMemoryRef.current,
+            item.media_type,
+            item.id,
+          );
+      setSessionServerId(
+        remembered && servers.some((srv) => srv.id === remembered.serverId)
+          ? remembered.serverId
+          : null,
+      );
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
@@ -2806,7 +3075,7 @@ export const PlayerScreen = ({
         send({ type: 'episode', season: nextSeason, episode: nextEpisode });
       }
     },
-    [item, season, episode, role, send, resetTriedStreamflix],
+    [item, season, episode, role, send, resetTriedStreamflix, servers],
   );
 
   const applyPartyEpisode = useCallback(
@@ -3168,9 +3437,16 @@ export const PlayerScreen = ({
           playingDownloaded || directPlayback ? undefined : handleSelectStreamflixSource
         }
         verifiedDubIds={verifiedDubIds}
+        languageProvenDubIds={languageProvenDubIds}
         dubsLoading={dubsLoading}
         extractorSubtitles={extractorSubtitles}
-        onPlaybackFailed={playingDownloaded || directPlayback ? undefined : handlePlaybackFailed}
+        onPlaybackFailed={
+          playingDownloaded || directPlayback
+            ? undefined
+            : (resumeFromSeconds, detail) =>
+                handlePlaybackFailed(resumeFromSeconds, 'error', detail)
+        }
+        onPlaybackRetry={handlePlaybackRetry}
         onPlaybackConfirmed={handlePlaybackConfirmed}
         onAudioLanguageMismatch={handleAudioLanguageMismatch}
         onLongRebuffer={handleLongRebuffer}

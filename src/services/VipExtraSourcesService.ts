@@ -38,9 +38,117 @@ export interface VipResolvedExtraStreams {
   headers: Record<string, string>;
 }
 
+export type VipSourceOrigin = 'builtin' | 'admin' | 'stored' | 'unknown';
+
+export type VipConfigState =
+  | 'ok'
+  | 'doc-missing'
+  | 'permission-denied'
+  | 'timeout'
+  | 'firebase-off'
+  | 'error';
+
+export interface VipConfigSourceCounts {
+  /** Entries present in the admin config list before validation. */
+  raw: number;
+  /** Entries that parsed as a usable channel / share link. */
+  valid: number;
+  /** raw - valid (bad format, non-string, duplicates dropped upstream). */
+  invalid: number;
+}
+
+export interface VipConfigDiagnostics {
+  state: VipConfigState;
+  telegram: VipConfigSourceCounts;
+  terabox: VipConfigSourceCounts;
+  storedTelegram: number;
+  storedTerabox: number;
+}
+
+export type TelegramErrorClass =
+  | 'ok'
+  | 'restricted-or-join-page'
+  | 'no-posts'
+  | 'posts-no-inline-video'
+  | 'http'
+  | 'timeout'
+  | 'network';
+
+export interface TelegramSourceDiagnostic {
+  kind: 'telegram';
+  channel: string;
+  origin: VipSourceOrigin;
+  httpStatus: number | null;
+  /** Host only (no path/query) of the final URL after redirects. */
+  finalHost: string | null;
+  postCount: number;
+  /** <video> tags seen in the preview markup. */
+  videoCount: number;
+  /** Document attachments that look like videos but have no inline player. */
+  documentVideoCount: number;
+  parsedCount: number;
+  errorClass: TelegramErrorClass;
+  ms: number;
+}
+
+export type TeraboxErrorClass =
+  | 'ok'
+  | 'folder-only'
+  | 'private-expired'
+  | 'captcha'
+  | 'http'
+  | 'timeout'
+  | 'network'
+  | 'no-videos'
+  | `errno-${number}`;
+
+export interface TeraboxAttemptDiagnostic {
+  host: string;
+  via: 'share-page' | 'shorturlinfo';
+  status: number | null;
+  errno: number | null;
+  errorClass: TeraboxErrorClass | 'unparseable';
+  ms: number;
+}
+
+export interface TeraboxSourceDiagnostic {
+  kind: 'terabox';
+  /** Masked share code, e.g. "LN…yQ" — never the full code or URL. */
+  maskedSurl: string;
+  origin: VipSourceOrigin;
+  attempts: TeraboxAttemptDiagnostic[];
+  rowCount: number;
+  folderCount: number;
+  videoCount: number;
+  droppedCount: number;
+  parsedCount: number;
+  errorClass: TeraboxErrorClass;
+  budgetExhausted: boolean;
+  ms: number;
+}
+
+export type VipSourceDiagnostic = TelegramSourceDiagnostic | TeraboxSourceDiagnostic;
+
+export interface VipExtraDiagnostics {
+  kind: 'telegram' | 'terabox';
+  config: VipConfigDiagnostics | null;
+  sources: VipSourceDiagnostic[];
+  /** One-line human summary for the tab header / empty state. */
+  summary: string;
+}
+
 export interface VipExtraFeedResult {
   items: VipExtraItem[];
   errors: string[];
+  diagnostics: VipExtraDiagnostics;
+}
+
+export interface VipFeedLoadOptions {
+  config?: VipConfigDiagnostics | null;
+  /** Origin per channel name (telegram) or surl (terabox). */
+  origins?: Record<string, VipSourceOrigin>;
+  /** Terabox only: total per-link budget across all attempts. */
+  budgetMs?: number;
 }
 
 export interface TeraboxLinkInfo {
@@ -158,20 +266,42 @@ const formatBytesCompact = (bytes: number): string | undefined => {
  * Fetch + body read under one abort deadline. The old Promise.race timeout
  * left the underlying request running and the body read unbounded.
  */
+export interface VipFetchTimeoutError extends Error {
+  vipTimeout: true;
+}
+
+const isVipTimeoutError = (err: unknown): boolean =>
+  Boolean(err && typeof err === 'object' && (err as { vipTimeout?: unknown }).vipTimeout);
+
+const hostOfUrl = (raw: string | undefined | null): string | null => {
+  if (!raw) return null;
+  try {
+    return new URL(raw).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+};
+
 const fetchTextWithTimeout = async (
   url: string,
   init: RequestInit,
   ms: number,
   message: string,
-): Promise<{ ok: boolean; status: number; text: string }> => {
+): Promise<{ ok: boolean; status: number; text: string; finalUrl: string }> => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
     const res = await fetch(url, { ...init, signal: controller.signal });
-    const text = res.ok ? await res.text() : '';
-    return { ok: res.ok, status: res.status, text };
+    // Read the body even on HTTP errors: Terabox captcha / verification
+    // pages arrive as HTML bodies that diagnostics need to classify.
+    const text = await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, text, finalUrl: res.url ?? '' };
   } catch (err) {
-    if (controller.signal.aborted) throw new Error(message);
+    if (controller.signal.aborted) {
+      const timeout = new Error(message) as VipFetchTimeoutError;
+      timeout.vipTimeout = true;
+      throw timeout;
+    }
     throw err;
   } finally {
     clearTimeout(timer);
@@ -197,10 +327,37 @@ export function normalizeTelegramChannel(input: string): string | null {
  * Extracts video posts from Telegram's public channel preview page (`t.me/s/<channel>`).
  * Exported separately so the parser can be tested against stored page markup.
  */
-export function parseTelegramChannelHtml(
+export interface TelegramPreviewStats {
+  postCount: number;
+  videoCount: number;
+  documentVideoCount: number;
+  parsedCount: number;
+  restrictedOrJoin: boolean;
+}
+
+/**
+ * Markers of Telegram's join / restricted placeholder instead of a post
+ * list: the tg://join deep link, the "Join Channel" / "View in Telegram"
+ * action buttons, and the sensitive-content notice. Only meaningful when
+ * the page carries no posts at all.
+ */
+const TELEGRAM_RESTRICTED_RE =
+  /tg:\/\/join|join channel|view in telegram|sensitive content|can(?:'|’)t be displayed|cannot be displayed|channel is private|this channel is unavailable/i;
+
+export function classifyTelegramPreview(
+  stats: Pick<TelegramPreviewStats, 'postCount' | 'parsedCount' | 'restrictedOrJoin'>,
+): TelegramErrorClass {
+  if (stats.parsedCount > 0) return 'ok';
+  if (stats.postCount === 0) {
+    return stats.restrictedOrJoin ? 'restricted-or-join-page' : 'no-posts';
+  }
+  return 'posts-no-inline-video';
+}
+
+export function parseTelegramChannelHtmlWithStats(
   html: string,
   channelInput: string,
-): VipExtraItem[] {
+): { items: VipExtraItem[]; stats: TelegramPreviewStats } {
   const channel = normalizeTelegramChannel(channelInput) ?? channelInput.replace(/^@/, '');
   const postMarkers: Array<{ post: string; index: number }> = [];
   const markerRe = /data-post="([^"]+)"/g;
@@ -219,9 +376,11 @@ export function parseTelegramChannelHtml(
       i + 1 < postMarkers.length ? postMarkers[i + 1].index : html.length,
     );
 
+    // Inline player shapes seen in preview markup: <video src>, nested
+    // <source src>, and lazy data-src variants of both. https-only below.
     const videoSrcMatch =
-      block.match(/<video[^>]*\bsrc="([^"]+)"/i) ??
-      block.match(/<(?:video|source)[^>]*\bsrc="([^"]+)"/i);
+      block.match(/<video[^>]*\b(?:src|data-src)=["']([^"']+)["']/i) ??
+      block.match(/<(?:video|source)[^>]*\b(?:src|data-src)=["']([^"']+)["']/i);
     const rawVideoSrc = videoSrcMatch?.[1];
     if (!rawVideoSrc) continue;
     const streamUrl = safeHttpsUrl(decodeHtmlEntities(rawVideoSrc));
@@ -290,36 +449,150 @@ export function parseTelegramChannelHtml(
     });
   }
 
+  // Document attachments (tgme_widget_message_document) carrying a video
+  // file have no inline player in the preview — count them so an empty tab
+  // can say "videos exist but need the Telegram app" instead of "no videos".
+  let documentVideoCount = 0;
+  for (let i = 0; i < postMarkers.length; i += 1) {
+    const block = html.slice(
+      postMarkers[i].index,
+      i + 1 < postMarkers.length ? postMarkers[i + 1].index : html.length,
+    );
+    if (
+      /tgme_widget_message_document/i.test(block) &&
+      !/<video[\s>]/i.test(block) &&
+      /(?:video\/|\.(?:mp4|mkv|mov|webm|m4v)\b)/i.test(block)
+    ) {
+      documentVideoCount += 1;
+    }
+  }
+
   // The preview page lists posts oldest -> newest; surface the newest first.
-  return items.reverse();
+  const ordered = items.reverse();
+  return {
+    items: ordered,
+    stats: {
+      postCount: postMarkers.length,
+      videoCount: (html.match(/<video[\s>]/gi) ?? []).length,
+      documentVideoCount,
+      parsedCount: ordered.length,
+      restrictedOrJoin: postMarkers.length === 0 && TELEGRAM_RESTRICTED_RE.test(html),
+    },
+  };
+}
+
+export function parseTelegramChannelHtml(
+  html: string,
+  channelInput: string,
+): VipExtraItem[] {
+  return parseTelegramChannelHtmlWithStats(html, channelInput).items;
+}
+
+export async function fetchTelegramChannelWithDiagnostic(
+  channelInput: string,
+  origin: VipSourceOrigin = 'unknown',
+): Promise<{ items: VipExtraItem[]; diagnostic: TelegramSourceDiagnostic }> {
+  const started = Date.now();
+  const channel = normalizeTelegramChannel(channelInput) ?? channelInput.replace(/^@/, '');
+  const base: TelegramSourceDiagnostic = {
+    kind: 'telegram',
+    channel,
+    origin,
+    httpStatus: null,
+    finalHost: null,
+    postCount: 0,
+    videoCount: 0,
+    documentVideoCount: 0,
+    parsedCount: 0,
+    errorClass: 'network',
+    ms: 0,
+  };
+  const finish = (
+    items: VipExtraItem[],
+    patch: Partial<TelegramSourceDiagnostic>,
+  ): { items: VipExtraItem[]; diagnostic: TelegramSourceDiagnostic } => ({
+    items,
+    diagnostic: { ...base, ...patch, ms: Date.now() - started },
+  });
+
+  if (!normalizeTelegramChannel(channelInput)) {
+    return finish([], { errorClass: 'network' });
+  }
+  try {
+    const res = await fetchTextWithTimeout(
+      `https://t.me/s/${encodeURIComponent(channel)}`,
+      {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      },
+      15_000,
+      'Telegram channel request timed out.',
+    );
+    const finalHost = hostOfUrl(res.finalUrl) ?? 't.me';
+    if (!res.ok) {
+      return finish([], { httpStatus: res.status, finalHost, errorClass: 'http' });
+    }
+    const { items, stats } = parseTelegramChannelHtmlWithStats(res.text, channel);
+    return finish(items, {
+      httpStatus: res.status,
+      finalHost,
+      postCount: stats.postCount,
+      videoCount: stats.videoCount,
+      documentVideoCount: stats.documentVideoCount,
+      parsedCount: stats.parsedCount,
+      errorClass: classifyTelegramPreview(stats),
+    });
+  } catch (err) {
+    return finish([], {
+      errorClass: isVipTimeoutError(err) ? 'timeout' : 'network',
+    });
+  }
 }
 
 export async function fetchTelegramChannelVideos(
   channelInput: string,
 ): Promise<VipExtraItem[]> {
-  const channel = normalizeTelegramChannel(channelInput);
-  if (!channel) {
+  if (!normalizeTelegramChannel(channelInput)) {
     throw new Error('Enter a public channel like @channelname or t.me/channelname.');
   }
-  const res = await fetchTextWithTimeout(
-    `https://t.me/s/${encodeURIComponent(channel)}`,
-    {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: 'text/html,application/xhtml+xml',
-      },
-    },
-    15_000,
-    'Telegram channel request timed out.',
-  );
-  if (!res.ok) {
-    throw new Error(`Telegram responded HTTP ${res.status}.`);
+  const { items, diagnostic } = await fetchTelegramChannelWithDiagnostic(channelInput);
+  if (diagnostic.errorClass === 'http') {
+    throw new Error(`Telegram responded HTTP ${diagnostic.httpStatus}.`);
   }
-  const html = res.text;
-  return parseTelegramChannelHtml(html, channel);
+  if (diagnostic.errorClass === 'timeout') {
+    throw new Error('Telegram channel request timed out.');
+  }
+  if (diagnostic.errorClass === 'network') {
+    throw new Error('Telegram channel request failed.');
+  }
+  return items;
 }
 
-export async function loadTelegramFeed(channels: string[]): Promise<VipExtraFeedResult> {
+const telegramDiagnosticErrorText = (d: TelegramSourceDiagnostic): string | null => {
+  switch (d.errorClass) {
+    case 'ok':
+      return null;
+    case 'restricted-or-join-page':
+      return `@${d.channel}: preview is a restricted/join page — no playable video posts in the public preview (channel may be private, age-restricted, or app-only).`;
+    case 'no-posts':
+      return `@${d.channel}: preview returned no posts — no playable video posts in the public preview.`;
+    case 'posts-no-inline-video':
+      return `@${d.channel}: no playable video posts in the public preview (${d.postCount} posts, ${d.videoCount} inline videos${d.documentVideoCount > 0 ? `, ${d.documentVideoCount} video documents` : ''}; posts may be text/photo only, or videos need the Telegram app).`;
+    case 'http':
+      return `@${d.channel}: Telegram responded HTTP ${d.httpStatus}.`;
+    case 'timeout':
+      return `@${d.channel}: Telegram channel request timed out.`;
+    case 'network':
+      return `@${d.channel}: Telegram channel request failed.`;
+  }
+};
+
+export async function loadTelegramFeed(
+  channels: string[],
+  opts: VipFeedLoadOptions = {},
+): Promise<VipExtraFeedResult> {
   const unique: string[] = [];
   for (const raw of channels) {
     const channel = normalizeTelegramChannel(raw);
@@ -327,29 +600,21 @@ export async function loadTelegramFeed(channels: string[]): Promise<VipExtraFeed
       unique.push(channel);
     }
   }
-  if (unique.length === 0) return { items: [], errors: [] };
-
-  const settled = await Promise.allSettled(
-    unique.map((channel) => fetchTelegramChannelVideos(channel)),
+  const results = await Promise.all(
+    unique.map((channel) =>
+      fetchTelegramChannelWithDiagnostic(
+        channel,
+        opts.origins?.[channel] ?? opts.origins?.[channel.toLowerCase()] ?? 'unknown',
+      ),
+    ),
   );
   const errors: string[] = [];
   const all: VipExtraItem[] = [];
-  settled.forEach((result, index) => {
-    if (result.status === 'fulfilled') {
-      if (result.value.length === 0) {
-        // 200 with no inline video posts used to vanish silently, leaving an
-        // empty tab with no explanation.
-        errors.push(
-          `@${unique[index]}: no playable video posts in the public preview (posts may be text/photo only, or videos need the Telegram app).`,
-        );
-      }
-      all.push(...result.value);
-    } else {
-      const message =
-        result.reason instanceof Error ? result.reason.message : 'Channel could not be loaded.';
-      errors.push(`@${unique[index]}: ${message}`);
-    }
-  });
+  for (const { items, diagnostic } of results) {
+    const text = telegramDiagnosticErrorText(diagnostic);
+    if (text) errors.push(text);
+    all.push(...items);
+  }
 
   const seen = new Set<string>();
   const deduped = all.filter((item) => {
@@ -362,7 +627,14 @@ export async function loadTelegramFeed(channels: string[]): Promise<VipExtraFeed
     const tb = b.publishedAt ? Date.parse(b.publishedAt) : 0;
     return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
   });
-  return { items: deduped, errors };
+  const diagnostics: VipExtraDiagnostics = {
+    kind: 'telegram',
+    config: opts.config ?? null,
+    sources: results.map((r) => r.diagnostic),
+    summary: '',
+  };
+  diagnostics.summary = vipDiagnosticsSummaryLine(diagnostics, deduped.length);
+  return { items: deduped, errors, diagnostics };
 }
 
 // ---------------------------------------------------------------------------
@@ -504,12 +776,84 @@ export function parseTeraboxSharePageHtml(
   return { shareId, uk, raw, list };
 }
 
-async function fetchTeraboxSharePage(surl: string): Promise<TeraboxShortInfo | null> {
+/** Total per-link budget across share-page + API attempts (was ~120s sequential worst case). */
+export const TERABOX_TOTAL_BUDGET_MS = 20_000;
+const TERABOX_ATTEMPT_TIMEOUT_MS = 12_000;
+
+export function maskTeraboxSurl(surl: string): string {
+  const clean = surl.trim();
+  if (clean.length <= 4) return '••••';
+  return `${clean.slice(0, 2)}…${clean.slice(-2)}`;
+}
+
+const TERABOX_CAPTCHA_RE = /captcha|verify you are human|security verification|滑动验证|验证码/i;
+const TERABOX_PRIVATE_RE = /private|expired|not exist|deleted|invalid (?:share|link)|分享.*(?:失效|过期|不存在)/i;
+
+export function classifyTeraboxErrno(
+  errno: number,
+  errmsg: string | undefined,
+  bodyText?: string,
+): TeraboxErrorClass {
+  if (TERABOX_CAPTCHA_RE.test(`${errmsg ?? ''} ${bodyText ?? ''}`)) return 'captcha';
+  if (errmsg && TERABOX_PRIVATE_RE.test(errmsg)) return 'private-expired';
+  return `errno-${errno}`;
+}
+
+interface TeraboxAttemptContext {
+  attempts: TeraboxAttemptDiagnostic[];
+  deadline: number;
+  budgetExhausted: boolean;
+}
+
+const newTeraboxContext = (budgetMs: number): TeraboxAttemptContext => ({
+  attempts: [],
+  deadline: Date.now() + Math.max(1_000, budgetMs),
+  budgetExhausted: false,
+});
+
+/** Per-attempt timeout bounded by the remaining total budget; null = budget spent. */
+const teraboxAttemptTimeout = (ctx: TeraboxAttemptContext): number | null => {
+  const remaining = ctx.deadline - Date.now();
+  if (remaining <= 250) {
+    ctx.budgetExhausted = true;
+    return null;
+  }
+  return Math.min(TERABOX_ATTEMPT_TIMEOUT_MS, remaining);
+};
+
+const pickTeraboxErrorClass = (
+  attempts: TeraboxAttemptDiagnostic[],
+): TeraboxErrorClass => {
+  const classes = attempts.map((a) => a.errorClass).filter((c) => c !== 'ok');
+  if (classes.includes('captcha')) return 'captcha';
+  const errnoClass = classes.find(
+    (c) => c === 'private-expired' || c.startsWith('errno-'),
+  );
+  if (errnoClass) return errnoClass as TeraboxErrorClass;
+  if (classes.includes('http')) return 'http';
+  if (classes.includes('timeout')) return 'timeout';
+  return 'network';
+};
+
+interface TeraboxLoadFailure extends Error {
+  teraboxAttempts?: TeraboxAttemptDiagnostic[];
+  teraboxErrorClass?: TeraboxErrorClass;
+  teraboxBudgetExhausted?: boolean;
+}
+
+async function fetchTeraboxSharePage(
+  surl: string,
+  ctx: TeraboxAttemptContext,
+): Promise<TeraboxShortInfo | null> {
   const urls = [
     `https://www.terabox.com/s/1${encodeURIComponent(surl)}`,
     `https://www.1024terabox.com/s/1${encodeURIComponent(surl)}`,
   ];
   for (const url of urls) {
+    const timeout = teraboxAttemptTimeout(ctx);
+    if (timeout === null) return null;
+    const started = Date.now();
+    const host = hostOfUrl(url) ?? 'terabox.com';
     try {
       const res = await fetchTextWithTimeout(
         url,
@@ -519,73 +863,162 @@ async function fetchTeraboxSharePage(surl: string): Promise<TeraboxShortInfo | n
             Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           },
         },
-        12_000,
+        timeout,
         'Terabox request timed out.',
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        ctx.attempts.push({
+          host,
+          via: 'share-page',
+          status: res.status,
+          errno: null,
+          errorClass: TERABOX_CAPTCHA_RE.test(res.text) ? 'captcha' : 'http',
+          ms: Date.now() - started,
+        });
+        continue;
+      }
       const parsed = parseTeraboxSharePageHtml(res.text);
-      if (!parsed) continue;
+      if (!parsed) {
+        ctx.attempts.push({
+          host,
+          via: 'share-page',
+          status: res.status,
+          errno: null,
+          errorClass: TERABOX_CAPTCHA_RE.test(res.text) ? 'captcha' : 'unparseable',
+          ms: Date.now() - started,
+        });
+        continue;
+      }
+      ctx.attempts.push({
+        host,
+        via: 'share-page',
+        status: res.status,
+        errno: null,
+        errorClass: 'ok',
+        ms: Date.now() - started,
+      });
       const raw: Record<string, unknown> = {
         ...parsed.raw,
         shareid: parsed.shareId,
         uk: parsed.uk,
       };
       return { host: 'https://www.terabox.com', raw, list: parsed.list };
-    } catch {
+    } catch (err) {
+      ctx.attempts.push({
+        host,
+        via: 'share-page',
+        status: null,
+        errno: null,
+        errorClass: isVipTimeoutError(err) ? 'timeout' : 'network',
+        ms: Date.now() - started,
+      });
       /* try the next host / API fallback */
     }
   }
   return null;
 }
 
-async function fetchTeraboxShortInfo(surl: string): Promise<TeraboxShortInfo> {
-  const fromPage = await fetchTeraboxSharePage(surl);
+async function fetchTeraboxShortInfo(
+  surl: string,
+  ctx: TeraboxAttemptContext = newTeraboxContext(TERABOX_TOTAL_BUDGET_MS),
+): Promise<TeraboxShortInfo> {
+  const fromPage = await fetchTeraboxSharePage(surl, ctx);
   if (fromPage) return fromPage;
 
   let lastError: string | null = null;
   const candidates = Array.from(new Set([surl, `1${surl}`]));
-  for (const host of TERABOX_HOSTS) {
-    for (const candidate of candidates) {
-      try {
-        const url = `${host}/api/shorturlinfo?app_id=250528&web=1&channel=dubox&clienttype=0&shorturl=${encodeURIComponent(candidate)}&root=1`;
-        const res = await fetchTextWithTimeout(
-          url,
-          { headers: TERABOX_API_HEADERS },
-          12_000,
-          'Terabox request timed out.',
-        );
-        if (!res.ok) {
-          lastError = `Terabox responded HTTP ${res.status}.`;
-          continue;
+  for (const candidate of candidates) {
+    if (teraboxAttemptTimeout(ctx) === null) break;
+    // Hosts are independent mirrors of the same API: race them in parallel
+    // (bounded by the shared budget) instead of 4 sequential 12s waits.
+    // Every attempt is recorded; the first success in host order wins.
+    const settled = await Promise.all(
+      TERABOX_HOSTS.map(async (host): Promise<TeraboxShortInfo | null> => {
+        const timeout = teraboxAttemptTimeout(ctx);
+        if (timeout === null) return null;
+        const started = Date.now();
+        const hostName = hostOfUrl(host) ?? host;
+        const record = (
+          patch: Partial<TeraboxAttemptDiagnostic>,
+        ): void => {
+          ctx.attempts.push({
+            host: hostName,
+            via: 'shorturlinfo',
+            status: null,
+            errno: null,
+            errorClass: 'network',
+            ms: Date.now() - started,
+            ...patch,
+          });
+        };
+        try {
+          const url = `${host}/api/shorturlinfo?app_id=250528&web=1&channel=dubox&clienttype=0&shorturl=${encodeURIComponent(candidate)}&root=1`;
+          const res = await fetchTextWithTimeout(
+            url,
+            { headers: TERABOX_API_HEADERS },
+            timeout,
+            'Terabox request timed out.',
+          );
+          if (!res.ok) {
+            record({
+              status: res.status,
+              errorClass: TERABOX_CAPTCHA_RE.test(res.text) ? 'captcha' : 'http',
+            });
+            lastError = `Terabox responded HTTP ${res.status}.`;
+            return null;
+          }
+          const data = parseJsonObject(res.text);
+          if (!data) {
+            record({
+              status: res.status,
+              errorClass: TERABOX_CAPTCHA_RE.test(res.text) ? 'captcha' : 'unparseable',
+            });
+            lastError = 'Terabox returned an unreadable response.';
+            return null;
+          }
+          const errno = typeof data.errno === 'number' ? data.errno : null;
+          if (errno !== null && errno !== 0) {
+            const errmsg = typeof data.errmsg === 'string' ? data.errmsg : undefined;
+            record({
+              status: res.status,
+              errno,
+              errorClass: classifyTeraboxErrno(errno, errmsg, res.text),
+            });
+            lastError = errmsg ? `Terabox: ${errmsg}` : `Terabox error ${errno}.`;
+            return null;
+          }
+          const list = Array.isArray(data.list)
+            ? (data.list.filter(
+                (row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object',
+              ) as Array<Record<string, unknown>>)
+            : [];
+          if (list.length === 0) {
+            record({ status: res.status, errno, errorClass: 'private-expired' });
+            lastError =
+              'Terabox share has no accessible files (it may be private or expired).';
+            return null;
+          }
+          record({ status: res.status, errno, errorClass: 'ok' });
+          return { host, raw: data, list };
+        } catch (err) {
+          record({ errorClass: isVipTimeoutError(err) ? 'timeout' : 'network' });
+          lastError = err instanceof Error ? err.message : 'Terabox request failed.';
+          return null;
         }
-        const data = parseJsonObject(res.text);
-        if (!data) {
-          lastError = 'Terabox returned an unreadable response.';
-          continue;
-        }
-        if (typeof data.errno === 'number' && data.errno !== 0) {
-          lastError =
-            typeof data.errmsg === 'string' && data.errmsg
-              ? `Terabox: ${data.errmsg}`
-              : `Terabox error ${data.errno}.`;
-          continue;
-        }
-        const list = Array.isArray(data.list)
-          ? (data.list.filter(
-              (row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object',
-            ) as Array<Record<string, unknown>>)
-          : [];
-        if (list.length === 0) {
-          lastError = 'Terabox share has no accessible files (it may be private or expired).';
-          continue;
-        }
-        return { host, raw: data, list };
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : 'Terabox request failed.';
-      }
-    }
+      }),
+    );
+    const winner = settled.find((entry) => entry !== null);
+    if (winner) return winner;
   }
-  throw new Error(lastError ?? 'Could not load this Terabox link.');
+  const failure = new Error(
+    ctx.budgetExhausted
+      ? `Terabox did not answer within ${Math.round(TERABOX_TOTAL_BUDGET_MS / 1000)}s (${lastError ?? 'no host responded'}).`
+      : (lastError ?? 'Could not load this Terabox link.'),
+  ) as TeraboxLoadFailure;
+  failure.teraboxAttempts = ctx.attempts;
+  failure.teraboxErrorClass = pickTeraboxErrorClass(ctx.attempts);
+  failure.teraboxBudgetExhausted = ctx.budgetExhausted;
+  throw failure;
 }
 
 const pickThumbFromTerabox = (row: Record<string, unknown>): string | undefined => {
@@ -634,14 +1067,50 @@ export function flattenTeraboxRows(
   return out;
 }
 
-export async function resolveTeraboxShare(linkInput: string): Promise<VipExtraItem[]> {
-  const info = parseTeraboxLink(linkInput);
-  if (!info) {
-    throw new Error('Paste a valid Terabox share link (terabox.com/s/… or 1024terabox.com/s/…).');
+export interface TeraboxRowStats {
+  rowCount: number;
+  folderCount: number;
+  videoCount: number;
+  droppedCount: number;
+}
+
+/** Counts over the flattened rows (nested list/children included). */
+export function teraboxRowStats(
+  rows: Array<Record<string, unknown>>,
+  parsedCount: number,
+): TeraboxRowStats {
+  const flat = flattenTeraboxRows(rows);
+  let folderCount = 0;
+  let videoCount = 0;
+  for (const row of flat) {
+    if (String(row.isdir) === '1' || row.isdir === 1 || row.isdir === true) {
+      folderCount += 1;
+      continue;
+    }
+    const filename =
+      typeof row.server_filename === 'string' && row.server_filename.trim()
+        ? row.server_filename.trim()
+        : typeof row.path === 'string'
+          ? (row.path.split('/').filter(Boolean).slice(-1)[0] ?? '')
+          : '';
+    if (String(row.fs_id ?? '').trim() && teraboxItemIsVideo(row, filename, pickThumbFromTerabox(row))) {
+      videoCount += 1;
+    }
   }
-  const shortInfo = await fetchTeraboxShortInfo(info.surl);
+  return {
+    rowCount: flat.length,
+    folderCount,
+    videoCount,
+    droppedCount: Math.max(0, flat.length - parsedCount),
+  };
+}
+
+const buildTeraboxItems = (
+  info: TeraboxLinkInfo,
+  rows: Array<Record<string, unknown>>,
+): VipExtraItem[] => {
   const items: VipExtraItem[] = [];
-  for (const row of flattenTeraboxRows(shortInfo.list)) {
+  for (const row of flattenTeraboxRows(rows)) {
     const fsId = String(row.fs_id ?? '').trim();
     if (!fsId) continue;
     const filename =
@@ -672,35 +1141,106 @@ export async function resolveTeraboxShare(linkInput: string): Promise<VipExtraIt
       sizeBytes: Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes : undefined,
     });
   }
-  if (items.length === 0) {
-    throw new Error('No video files were found in that Terabox link.');
+  return items;
+};
+
+export async function resolveTeraboxShareWithDiagnostic(
+  linkInput: string,
+  opts: { origin?: VipSourceOrigin; budgetMs?: number } = {},
+): Promise<{ items: VipExtraItem[]; diagnostic: TeraboxSourceDiagnostic; error: Error | null }> {
+  const started = Date.now();
+  const info = parseTeraboxLink(linkInput);
+  const diagnostic: TeraboxSourceDiagnostic = {
+    kind: 'terabox',
+    maskedSurl: info ? maskTeraboxSurl(info.surl) : 'invalid',
+    origin: opts.origin ?? 'unknown',
+    attempts: [],
+    rowCount: 0,
+    folderCount: 0,
+    videoCount: 0,
+    droppedCount: 0,
+    parsedCount: 0,
+    errorClass: 'network',
+    budgetExhausted: false,
+    ms: 0,
+  };
+  const finish = (items: VipExtraItem[], error: Error | null) => {
+    diagnostic.parsedCount = items.length;
+    diagnostic.ms = Date.now() - started;
+    return { items, diagnostic, error };
+  };
+  if (!info) {
+    return finish(
+      [],
+      new Error('Paste a valid Terabox share link (terabox.com/s/… or 1024terabox.com/s/…).'),
+    );
   }
+  const ctx = newTeraboxContext(opts.budgetMs ?? TERABOX_TOTAL_BUDGET_MS);
+  try {
+    const shortInfo = await fetchTeraboxShortInfo(info.surl, ctx);
+    diagnostic.attempts = ctx.attempts;
+    diagnostic.budgetExhausted = ctx.budgetExhausted;
+    const items = buildTeraboxItems(info, shortInfo.list);
+    Object.assign(diagnostic, teraboxRowStats(shortInfo.list, items.length));
+    if (items.length === 0) {
+      // No per-directory list call exists in this codebase (only
+      // shorturlinfo?root=1 + nested rows), so a folder share whose videos
+      // are not nested in the response cannot be expanded honestly.
+      // Surface that as folder-only instead of a generic empty tab.
+      diagnostic.errorClass = diagnostic.folderCount > 0 ? 'folder-only' : 'no-videos';
+      return finish(
+        [],
+        new Error(
+          diagnostic.folderCount > 0
+            ? `That Terabox link lists ${diagnostic.folderCount} folder(s) and no directly playable videos — open the share and add a link to a folder/file inside it, or check the share is still public.`
+            : 'No video files were found in that Terabox link.',
+        ),
+      );
+    }
+    diagnostic.errorClass = 'ok';
+    return finish(items, null);
+  } catch (err) {
+    const failure = err as TeraboxLoadFailure;
+    diagnostic.attempts = failure.teraboxAttempts ?? ctx.attempts;
+    diagnostic.errorClass =
+      failure.teraboxErrorClass ?? pickTeraboxErrorClass(diagnostic.attempts);
+    diagnostic.budgetExhausted =
+      failure.teraboxBudgetExhausted ?? ctx.budgetExhausted;
+    return finish([], err instanceof Error ? err : new Error('Could not load this Terabox link.'));
+  }
+}
+
+export async function resolveTeraboxShare(linkInput: string): Promise<VipExtraItem[]> {
+  const { items, error } = await resolveTeraboxShareWithDiagnostic(linkInput);
+  if (error) throw error;
   return items;
 }
 
-export async function loadTeraboxFeed(links: string[]): Promise<VipExtraFeedResult> {
+export async function loadTeraboxFeed(
+  links: string[],
+  opts: VipFeedLoadOptions = {},
+): Promise<VipExtraFeedResult> {
   const unique = new Map<string, TeraboxLinkInfo>();
   for (const raw of links) {
     const info = parseTeraboxLink(raw);
     if (info && !unique.has(info.surl)) unique.set(info.surl, info);
   }
-  if (unique.size === 0) return { items: [], errors: [] };
-
   const entries = Array.from(unique.values());
-  const settled = await Promise.allSettled(
-    entries.map((entry) => resolveTeraboxShare(entry.url)),
+  const results = await Promise.all(
+    entries.map((entry) =>
+      resolveTeraboxShareWithDiagnostic(entry.url, {
+        origin: opts.origins?.[entry.surl] ?? 'unknown',
+        budgetMs: opts.budgetMs,
+      }),
+    ),
   );
   const errors: string[] = [];
   const all: VipExtraItem[] = [];
-  settled.forEach((result, index) => {
-    if (result.status === 'fulfilled') {
-      all.push(...result.value);
-    } else {
-      const message =
-        result.reason instanceof Error ? result.reason.message : 'Terabox link could not be loaded.';
-      errors.push(`${entries[index].url}: ${message}`);
-    }
-  });
+  for (const { items, diagnostic, error } of results) {
+    // Masked code only — the full share URL must not reach UI/share text.
+    if (error) errors.push(`Terabox ${diagnostic.maskedSurl}: ${error.message}`);
+    all.push(...items);
+  }
 
   const seen = new Set<string>();
   const deduped = all.filter((item) => {
@@ -708,7 +1248,14 @@ export async function loadTeraboxFeed(links: string[]): Promise<VipExtraFeedResu
     seen.add(item.id);
     return true;
   });
-  return { items: deduped, errors };
+  const diagnostics: VipExtraDiagnostics = {
+    kind: 'terabox',
+    config: opts.config ?? null,
+    sources: results.map((r) => r.diagnostic),
+    summary: '',
+  };
+  diagnostics.summary = vipDiagnosticsSummaryLine(diagnostics, deduped.length);
+  return { items: deduped, errors, diagnostics };
 }
 
 const randomTeraboxBrowserId = (): string => {
@@ -947,40 +1494,108 @@ export async function removeStoredTeraboxLink(url: string): Promise<string[]> {
   return next;
 }
 
-export async function loadVipExtraSources(): Promise<{
+export interface VipExtraSources {
   telegramChannels: string[];
   telegramStored: string[];
   teraboxLinks: string[];
   teraboxStored: string[];
   /** Admin Firestore config failure, surfaced instead of swallowed. */
   configError: string | null;
-}> {
+  configDiagnostics: VipConfigDiagnostics;
+  /** Origin per channel name (stored/admin; screen adds builtin). */
+  telegramOrigins: Record<string, VipSourceOrigin>;
+  /** Origin per surl. */
+  teraboxOrigins: Record<string, VipSourceOrigin>;
+}
+
+export function classifyVipConfigError(err: unknown): VipConfigState {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (/permission-denied/i.test(`${code} ${message}`)) return 'permission-denied';
+  if (/timed? ?out|deadline/i.test(`${code} ${message}`)) return 'timeout';
+  if (/firebase unavailable|no firebase|not initialized/i.test(message)) return 'firebase-off';
+  return 'error';
+}
+
+async function loadVipExtraSourcesOnce(): Promise<VipExtraSources> {
   const [storedChannels, storedLinks] = await Promise.all([
     listStoredTelegramChannels(),
     listStoredTeraboxLinks(),
   ]);
   const channels = [...storedChannels];
   const links = [...storedLinks];
+  const telegramOrigins: Record<string, VipSourceOrigin> = {};
+  for (const channel of storedChannels) telegramOrigins[channel] = 'stored';
+  const teraboxOrigins: Record<string, VipSourceOrigin> = {};
+  for (const link of storedLinks) {
+    const info = parseTeraboxLink(link);
+    if (info) teraboxOrigins[info.surl] = 'stored';
+  }
+  const counts = (
+    rawCount: number | undefined,
+    list: string[],
+    isValid: (entry: string) => boolean,
+  ): VipConfigSourceCounts => {
+    const raw = rawCount ?? list.length;
+    const valid = list.filter(isValid).length;
+    return { raw, valid, invalid: Math.max(0, raw - valid) };
+  };
   let configError: string | null = null;
+  let configDiagnostics: VipConfigDiagnostics = {
+    state: 'error',
+    telegram: { raw: 0, valid: 0, invalid: 0 },
+    terabox: { raw: 0, valid: 0, invalid: 0 },
+    storedTelegram: storedChannels.length,
+    storedTerabox: storedLinks.length,
+  };
   try {
     const cfg = await fetchVipCatalogConfig();
+    configDiagnostics = {
+      state: cfg.docState ?? 'ok',
+      telegram: counts(cfg.telegramRawCount, cfg.telegramChannels ?? [], (raw) =>
+        Boolean(normalizeTelegramChannel(raw)),
+      ),
+      terabox: counts(cfg.teraboxRawCount, cfg.teraboxLinks ?? [], (raw) =>
+        Boolean(parseTeraboxLink(raw)),
+      ),
+      storedTelegram: storedChannels.length,
+      storedTerabox: storedLinks.length,
+    };
+    if (configDiagnostics.state === 'doc-missing') {
+      configError =
+        'Admin VIP config document (vipConfig/catalog) does not exist; showing built-in and saved sources only.';
+    } else if (configDiagnostics.state === 'firebase-off') {
+      configError =
+        'Firebase is unavailable, so admin VIP config could not be read; showing built-in and saved sources only.';
+    }
     for (const raw of cfg.telegramChannels ?? []) {
       const channel = normalizeTelegramChannel(raw);
       if (channel && !channels.some((c) => c.toLowerCase() === channel.toLowerCase())) {
         channels.push(channel);
+        telegramOrigins[channel] = 'admin';
       }
     }
     for (const raw of cfg.teraboxLinks ?? []) {
       const info = parseTeraboxLink(raw);
       if (info && !links.some((u) => parseTeraboxLink(u)?.surl === info.surl)) {
         links.push(info.url);
+        teraboxOrigins[info.surl] = 'admin';
       }
     }
-  } catch {
-    // Local/built-in sources still work, but the failure is surfaced so an
-    // empty admin-configured section is explainable instead of silent.
+  } catch (err) {
+    // Local/built-in sources still work, but the failure is surfaced with
+    // its class so an empty admin-configured section is explainable.
+    const state = classifyVipConfigError(err);
+    configDiagnostics = { ...configDiagnostics, state };
     configError =
-      'Admin VIP config could not be loaded; showing built-in and saved sources only.';
+      state === 'permission-denied'
+        ? 'Admin VIP config could not be loaded (permission denied — check Firestore rules); showing built-in and saved sources only.'
+        : state === 'timeout'
+          ? 'Admin VIP config could not be loaded (timed out); showing built-in and saved sources only.'
+          : 'Admin VIP config could not be loaded; showing built-in and saved sources only.';
   }
   return {
     telegramChannels: channels,
@@ -988,6 +1603,70 @@ export async function loadVipExtraSources(): Promise<{
     teraboxLinks: links,
     teraboxStored: storedLinks,
     configError,
+    configDiagnostics,
+    telegramOrigins,
+    teraboxOrigins,
+  };
+}
+
+let vipExtraSourcesInFlight: Promise<VipExtraSources> | null = null;
+
+/**
+ * Shared single load: concurrent callers (Explore + Telegram + Terabox
+ * sections mounting together) share one config read instead of racing
+ * three. `force` (explicit Retry/refresh) starts a fresh read and
+ * supersedes the in-flight one for later callers.
+ */
+export function loadVipExtraSources(
+  opts: { force?: boolean } = {},
+): Promise<VipExtraSources> {
+  if (vipExtraSourcesInFlight && !opts.force) return vipExtraSourcesInFlight;
+  let promise!: Promise<VipExtraSources>;
+  promise = loadVipExtraSourcesOnce().finally(() => {
+    if (vipExtraSourcesInFlight === promise) vipExtraSourcesInFlight = null;
+  });
+  vipExtraSourcesInFlight = promise;
+  return promise;
+}
+
+/**
+ * Per-section load guard: in-flight dedupe plus a generation counter.
+ * A forced reload supersedes a slower earlier load; the stale task sees
+ * isCurrent() === false and must not write state, and its run() resolves
+ * undefined so callers can skip follow-up state writes too.
+ */
+export interface VipSectionLoadGuard {
+  run<T>(
+    task: (isCurrent: () => boolean) => Promise<T>,
+    opts?: { force?: boolean },
+  ): Promise<T | undefined>;
+  generation(): number;
+  inFlight(): boolean;
+}
+
+export function createVipSectionLoadGuard(): VipSectionLoadGuard {
+  let generation = 0;
+  let current: Promise<unknown> | null = null;
+  return {
+    run<T>(task: (isCurrent: () => boolean) => Promise<T>, opts: { force?: boolean } = {}) {
+      if (current && !opts.force) return current as Promise<T | undefined>;
+      generation += 1;
+      const mine = generation;
+      const isCurrent = () => mine === generation;
+      let promise!: Promise<T | undefined>;
+      promise = (async (): Promise<T | undefined> => {
+        try {
+          const result = await task(isCurrent);
+          return isCurrent() ? result : undefined;
+        } finally {
+          if (current === promise) current = null;
+        }
+      })();
+      current = promise;
+      return promise;
+    },
+    generation: () => generation,
+    inFlight: () => current !== null,
   };
 }
 
@@ -1012,4 +1691,92 @@ export function vipEmptyStateText(
           ? 'favorites'
           : 'downloads';
   return `No ${label} matched your search "${q}". Clear the search to see everything.`;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics summary / share text (redacted: hosts + masked codes only)
+// ---------------------------------------------------------------------------
+
+/** Strip anything URL- or token-shaped from diagnostic text before sharing. */
+export function redactVipDiagnosticText(text: string): string {
+  return text
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/\b(?:sign|token|key|auth)=[^\s&]+/gi, 'value=[redacted]')
+    // Long mixed alphanumeric tokens (share codes, signatures) — but keep
+    // @channel names and hyphenated error classes readable.
+    .replace(/(@?)[A-Za-z0-9_-]{20,}/g, (match, at: string) =>
+      at || !/[0-9]/.test(match) || !/[A-Za-z]/.test(match) ? match : '[code]',
+    );
+}
+
+const configSummaryPart = (config: VipConfigDiagnostics | null, kind: 'telegram' | 'terabox'): string => {
+  if (!config) return 'config unknown';
+  const counts = kind === 'telegram' ? config.telegram : config.terabox;
+  return `config ${config.state} (raw ${counts.raw}, valid ${counts.valid}, invalid ${counts.invalid})`;
+};
+
+export function vipDiagnosticsSummaryLine(
+  diagnostics: VipExtraDiagnostics,
+  itemCount: number,
+): string {
+  const label = diagnostics.kind === 'telegram' ? 'Telegram' : 'Terabox';
+  const unit = diagnostics.kind === 'telegram' ? 'channels' : 'links';
+  const byClass = new Map<string, number>();
+  for (const source of diagnostics.sources) {
+    if (source.errorClass !== 'ok') {
+      byClass.set(source.errorClass, (byClass.get(source.errorClass) ?? 0) + 1);
+    }
+  }
+  const failures =
+    byClass.size > 0
+      ? ` · ${Array.from(byClass.entries())
+          .map(([cls, n]) => `${n} ${cls}`)
+          .join(', ')}`
+      : '';
+  return `${label}: ${itemCount} videos · ${diagnostics.sources.length} ${unit}${failures} · ${configSummaryPart(diagnostics.config, diagnostics.kind)}`;
+}
+
+export function formatVipSourceDiagnosticLine(source: VipSourceDiagnostic): string {
+  if (source.kind === 'telegram') {
+    return (
+      `@${source.channel} [${source.origin}] ${source.errorClass}` +
+      ` · http ${source.httpStatus ?? '—'} · host ${source.finalHost ?? '—'}` +
+      ` · posts ${source.postCount} · videos ${source.videoCount}` +
+      (source.documentVideoCount > 0 ? ` · doc-videos ${source.documentVideoCount}` : '') +
+      ` · parsed ${source.parsedCount} · ${source.ms}ms`
+    );
+  }
+  const attempts = source.attempts
+    .map(
+      (a) =>
+        `${a.host}/${a.via} ${a.errorClass}${a.status !== null ? ` http ${a.status}` : ''}${a.errno !== null ? ` errno ${a.errno}` : ''} ${a.ms}ms`,
+    )
+    .join('; ');
+  return (
+    `Terabox ${source.maskedSurl} [${source.origin}] ${source.errorClass}` +
+    ` · rows ${source.rowCount} · folders ${source.folderCount} · videos ${source.videoCount}` +
+    ` · dropped ${source.droppedCount} · parsed ${source.parsedCount}` +
+    (source.budgetExhausted ? ' · budget-exhausted' : '') +
+    ` · ${source.ms}ms` +
+    (attempts ? ` · attempts: ${attempts}` : '')
+  );
+}
+
+export function formatVipDiagnosticsForShare(diagnostics: VipExtraDiagnostics): string {
+  const lines = [
+    `StreamZ VIP ${diagnostics.kind} diagnostics`,
+    diagnostics.summary,
+  ];
+  if (diagnostics.config) {
+    const c = diagnostics.config;
+    lines.push(
+      `config state=${c.state} telegram raw=${c.telegram.raw} valid=${c.telegram.valid} invalid=${c.telegram.invalid}` +
+        ` terabox raw=${c.terabox.raw} valid=${c.terabox.valid} invalid=${c.terabox.invalid}` +
+        ` stored telegram=${c.storedTelegram} terabox=${c.storedTerabox}`,
+    );
+  }
+  for (const source of diagnostics.sources) {
+    lines.push(formatVipSourceDiagnosticLine(source));
+  }
+  return redactVipDiagnosticText(lines.join('\n'));
 }

@@ -275,3 +275,57 @@ export const combineSubtitleErrors = (
   }
   return unique.length > 0 ? unique.join(' · ') : null;
 };
+
+/**
+ * Hindi subtitle fallback order.
+ *
+ * When the wanted audio is Hindi but no Hindi dub is language-proven, the
+ * user is likely hearing English (or an unconfirmed claim) — Hindi
+ * subtitles first, English second. Returns null when the fallback does
+ * not apply (wanted is not Hindi, or a proven Hindi dub exists), so the
+ * caller's normal default-language behaviour stands.
+ */
+export const hindiSubtitleFallbackOrder = ({
+  wantedAudioLanguage,
+  hasProvenHindiDub,
+}: {
+  wantedAudioLanguage?: string | null;
+  hasProvenHindiDub: boolean;
+}): string[] | null =>
+  normalizeAudioLanguageCode(wantedAudioLanguage) === 'hi' &&
+  !hasProvenHindiDub
+    ? ['hi', 'en']
+    : null;
+
+/** Tracks sorted by an explicit language order, stable within a language. */
+export const sortSubtitleTracksByLanguages = <T extends { language: string; display: string }>(
+  tracks: readonly T[],
+  order: readonly string[],
+): T[] => {
+  const rank = (track: T) => {
+    const index = order.indexOf(normalizeAudioLanguageCode(track.language));
+    return index === -1 ? order.length : index;
+  };
+  return [...tracks].sort(
+    (a, b) => rank(a) - rank(b) || a.display.localeCompare(b.display),
+  );
+};
+
+/** First track matching the language order (Hindi before English). */
+export const findSubtitleTrackByLanguages = <T extends { language: string }>(
+  preferred: readonly T[],
+  fallback: readonly T[],
+  order: readonly string[],
+): T | null => {
+  for (const code of order) {
+    const hit =
+      preferred.find(
+        (track) => normalizeAudioLanguageCode(track.language) === code,
+      ) ??
+      fallback.find(
+        (track) => normalizeAudioLanguageCode(track.language) === code,
+      );
+    if (hit) return hit;
+  }
+  return null;
+};

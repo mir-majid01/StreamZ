@@ -39,6 +39,11 @@ import {
   formatSubtitleSync,
 } from '@/src/utils/subtitleSync';
 import type { StreamQualitySourceOption } from '@/src/utils/streamQuality';
+import {
+  buildDubRows,
+  provenCodesOf,
+  type DubRenditionOption,
+} from '@/src/utils/dubEvidence';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import {
   formatSleepTimer,
@@ -126,8 +131,18 @@ export interface StreamflixSourceOption {
   name: string;
   /** The provider's own label for this server's audio language, if it claims one. */
   language?: string;
-  /** True when probe/extraction confirmed this stream resolves & responds. */
+  /**
+   * True when probe/extraction confirmed this stream resolves & responds
+   * (alive). Alive is not language proof — see `languageProven`.
+   */
   verified?: boolean;
+  alive?: boolean;
+  /** The claimed language was confirmed in the stream's own track list. */
+  languageProven?: boolean;
+  provenLanguageCodes?: readonly string[];
+  /** Per-rendition language options the stream itself declared. */
+  dubOptions?: readonly DubRenditionOption[];
+  languageContradicted?: boolean;
 }
 
 interface PlayerSettingsDrawerProps {
@@ -141,7 +156,8 @@ interface PlayerSettingsDrawerProps {
   onSelectServer?: (id: string) => void;
   streamflixSources?: StreamflixSourceOption[];
   activeStreamflixSourceId?: string | null;
-  onSelectStreamflixSource?: (id: string) => void;
+  /** `languageCode` is the explicit dub intent when a dub row was picked. */
+  onSelectStreamflixSource?: (id: string, languageCode?: string) => void;
   dubsLoading?: boolean;
   audioTracks?: AudioTrackOption[];
   /** Shown in place of the track rows when there are none, saying which kind of
@@ -286,43 +302,41 @@ export const PlayerSettingsDrawer = ({
   );
   const activeSourceName =
     activeSource?.name ?? streamflixSources[0]?.name ?? 'Auto';
-  // A provider's language claim is only a hint until probing or playback
-  // verifies it. Never offer an unverified dub row to tap: tapping one used to
-  // show "Hindi" and then fail with "Selected audio dub unavailable".
-  const declaredDubSources = streamflixSources.filter(
-    (s) =>
-      Boolean(s.language?.trim()) &&
-      (s.verified || s.id === activeStreamflixSourceId),
+  // A provider's language claim is only a hint until the stream itself
+  // declares that language. Alive (probe ok) earns a tappable row; only
+  // proven earns the bare label. The active source gets no bypass: an
+  // active claim-only source is shown in its own Now-playing line, never
+  // in Available dubs, where listing it asserted the claim.
+  const { available: dubRows, nowPlayingClaim } = buildDubRows(
+    streamflixSources,
+    activeStreamflixSourceId,
   );
-  const dubOptions = declaredDubSources.length
-    ? activeSource && !activeSource.language?.trim()
-      ? [activeSource, ...declaredDubSources]
-      : declaredDubSources
-    : [];
-  const sortedDubOptions = [...dubOptions].sort((a, b) => {
-    if (a.id === activeStreamflixSourceId) return -1;
-    if (b.id === activeStreamflixSourceId) return 1;
-    if (Boolean(a.verified) !== Boolean(b.verified)) {
-      return a.verified ? -1 : 1;
-    }
-    return 0;
-  });
   const activeAudioTrack =
     selectedAudioIndex != null
       ? audioTracks.find((t) => t.index === selectedAudioIndex)
       : undefined;
-  // Proven beats claimed: a playing track the stream declared a language for
-  // names the header outright. With no proven track, the source's language
-  // is only its claim, so it is labelled as one instead of as fact.
   const provenTrackLabel = (track: AudioTrackOption): string =>
     track.languageCode && isGenericAudioLabel(track.label)
       ? getAudioLanguageLabel(track.languageCode)
       : formatAudioTrackLabel(track.label);
-  const audioValue = activeAudioTrack
-    ? provenTrackLabel(activeAudioTrack)
-    : activeSource?.language?.trim()
-      ? `${formatAudioTrackLabel(activeSource.language)} (claimed)`
-      : 'Default';
+  // Header honesty: proven track label, else a single proven source
+  // language / its default rendition, else "language not stated". Never
+  // the bare (or even "(claimed)") provider claim — that is how a muxed
+  // Hindi track read as "English".
+  const activeProvenCodes = activeSource ? provenCodesOf(activeSource) : [];
+  const activeDefaultDub = activeSource?.dubOptions?.find((o) => o.isDefault);
+  const audioValue =
+    activeAudioTrack &&
+    (activeAudioTrack.languageCode ||
+      !isGenericAudioLabel(activeAudioTrack.label))
+      ? provenTrackLabel(activeAudioTrack)
+      : activeDefaultDub
+        ? activeDefaultDub.label
+        : activeProvenCodes.length === 1
+          ? getAudioLanguageLabel(activeProvenCodes[0])
+          : activeSource
+            ? 'language not stated'
+            : 'Default';
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -399,7 +413,7 @@ export const PlayerSettingsDrawer = ({
               </SettingsSection>
 
               <SettingsSection title="Audio">
-                {onSelectAudio || dubOptions.length > 0 || dubsLoading ? (
+                {onSelectAudio || dubRows.length > 0 || nowPlayingClaim || dubsLoading ? (
                   <SettingsMenuRow
                     icon={AudioLines}
                     label="Audio track"
@@ -463,7 +477,10 @@ export const PlayerSettingsDrawer = ({
                   label={s.name}
                   hint={
                     s.language?.trim()
-                      ? `${formatAudioTrackLabel(s.language)} (claimed)`
+                      ? provenCodesOf(s).length &&
+                        s.languageProven
+                        ? formatAudioTrackLabel(s.language)
+                        : `${formatAudioTrackLabel(s.language)} (claimed)`
                       : undefined
                   }
                   active={s.id === activeStreamflixSourceId}
@@ -529,10 +546,28 @@ export const PlayerSettingsDrawer = ({
               ) : null}
 
               {onSelectStreamflixSource &&
-              (sortedDubOptions.length > 0 ||
+              (dubRows.length > 0 ||
+                nowPlayingClaim ||
                 dubsLoading ||
                 streamflixSources.length > 1) ? (
                 <VStack space="xs" className="border-t border-border/50 pt-3">
+                  {nowPlayingClaim ? (
+                    <VStack space="xs" className="pb-2">
+                      <Text
+                        size="2xs"
+                        bold
+                        className="px-2 uppercase tracking-wide text-muted-foreground"
+                      >
+                        Now playing
+                      </Text>
+                      <Text size="sm" className="px-2 text-foreground">
+                        {`${nowPlayingClaim.label} (claimed)`}
+                      </Text>
+                      <Text size="xs" className="px-2 text-muted-foreground">
+                        {`${nowPlayingClaim.name} · language not confirmed`}
+                      </Text>
+                    </VStack>
+                  ) : null}
                   <Text
                     size="2xs"
                     bold
@@ -540,26 +575,23 @@ export const PlayerSettingsDrawer = ({
                   >
                     Available language dubs
                   </Text>
-                  {sortedDubOptions.map((s) => (
+                  {dubRows.map((row) => (
                     <OptionRow
-                      key={s.id}
-                      label={
-                        s.language
-                          ? formatAudioTrackLabel(s.language)
-                          : s.name
-                      }
+                      key={row.key}
+                      label={row.claimed ? `${row.label} (claimed)` : row.label}
                       hint={
-                        s.id === activeStreamflixSourceId
-                          ? `${s.name} · Playing`
-                          : s.verified
-                            ? `${s.name} · Ready`
-                            : s.name
+                        row.active
+                          ? `${row.name} · Playing`
+                          : row.claimed
+                            ? `${row.name} · language not confirmed`
+                            : `${row.name} · Ready`
                       }
-                      active={s.id === activeStreamflixSourceId}
+                      detail={row.isDefault ? 'Default track' : undefined}
+                      active={row.active}
                       onPress={() => {
                         setActiveCategory(null);
                         onClose();
-                        onSelectStreamflixSource(s.id);
+                        onSelectStreamflixSource(row.sourceId, row.languageCode);
                       }}
                     />
                   ))}
@@ -568,7 +600,7 @@ export const PlayerSettingsDrawer = ({
                       Checking available language dubs…
                     </Text>
                   ) : null}
-                  {!dubsLoading && sortedDubOptions.length === 0 ? (
+                  {!dubsLoading && dubRows.length === 0 ? (
                     <Text size="xs" className="px-2 py-1 text-muted-foreground">
                       No verified language dubs found for this title. You can switch servers under Source.
                     </Text>

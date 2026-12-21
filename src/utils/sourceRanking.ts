@@ -12,15 +12,29 @@
  *
  * What it is allowed to look at, and nothing else: the four REST extractors hand
  * back `id`, `extractor`, `uri`, `extractUrl`, `language` (only where a provider
- * claims one) and `subtitles` (only where a provider lists them at list time).
- * `kind` is deliberately not read for anything player-facing: it is the
- * `'hls' | 'file'` union the downloader and the party protocol consume, and two
- * of these providers fold DASH into `'hls'`. There is no measured success rate,
- * no verified codec probe and no resolved track list at this point, so no such
- * signal is invented here. A provider's `language` string is the provider's
- * claim, never a fact the app has checked, and the breakdown says so.
+ * claims one), `subtitles` (only where a provider lists them at list time), and
+ * `name`/`quality` labels. `kind` is read only as the weakest format claim,
+ * below the pathname extension: it is the `'hls' | 'file'` union the downloader
+ * and the party protocol consume, and two of these providers fold DASH into
+ * `'hls'`. Codec text in `name`/`quality` is likewise a provider claim, scored
+ * with a bounded signal. There is no verified codec probe and no resolved
+ * track list at this point, so no such signal is invented here; the one
+ * measured input is the caller-supplied last-successful extractor/host for
+ * this series. A provider's `language` string is the provider's claim, never
+ * a fact the app has checked, and the breakdown says so.
  */
-import { liveSourceType } from '@/src/services/liveTv/sourceType';
+import {
+  codecSignalForSource,
+  containerFromExtension,
+  hostOfSourceUri,
+  onDemandSourceType,
+  pathnameOf,
+  sourceContainerOf,
+  type CodecSignal,
+  type OnDemandSourceType,
+} from '@/src/utils/sourceFormat';
+
+export { onDemandSourceType, type OnDemandSourceType };
 
 /**
  * The audio languages the app prefers when the user has not said otherwise.
@@ -51,6 +65,13 @@ export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
 // is what makes the ordering contract hold:
 //
 //   readiness 200 | subtitles 120 | format 60 | prior 50  =>  430
+//
+// Codec claims (name/quality text) add a bounded -25..+12 and the
+// last-successful history boost adds at most 60; both are deliberately too
+// small to change the language contract below (worst case they move the
+// first-language floor from 810 to 785, still above 780; the history boost
+// only ever applies to the extractor/host that already played this series,
+// and an explicit user pick is ordered ahead of ranking entirely).
 //
 // Rules:
 //   - a candidate claiming the caller's first preferred language and the worst
@@ -121,8 +142,21 @@ const SUBS_NONE = 0;
 
 /** HLS playlist: read natively by ExoPlayer and by AVPlayer. */
 const FORMAT_HLS = 60;
-/** Progressive container (`.mp4`/`.mkv`/`.webm`/`.mov`/`.ts`): also played natively. */
+/** Progressive container (`.mp4`/`.webm`/`.mov`): also played natively. */
 const FORMAT_PROGRESSIVE = 55;
+/**
+ * Matroska: ExoPlayer reads the container, but what is INSIDE varies wildly
+ * (HEVC 10-bit + DTS is the common pairing) and seeking support is uneven,
+ * so an `.mkv` earns extra caution versus a known-good `.mp4`.
+ */
+const FORMAT_MKV = 35;
+/**
+ * URL in hand but its pathname names no container and the extractor claim
+ * does not settle it either. Below every known shape — an extensionless
+ * unknown must never outrank a known HLS playlist on format — because the
+ * player will be handed the progressive default for what might be either.
+ */
+const FORMAT_URL_UNKNOWN = 30;
 /**
  * DASH on Android: ExoPlayer has a DASH reader, but nothing in this app has ever
  * confirmed an `.mpd` end to end, so it is credited and not preferred.
@@ -333,6 +367,23 @@ export interface RankableSubtitle {
 }
 
 /**
+ * One language the stream itself declared, from an HLS
+ * `#EXT-X-MEDIA:TYPE=AUDIO` rendition. This is evidence, unlike the
+ * provider's `language` claim: a master carrying Hindi + English renditions
+ * yields two of these, never one collapsed tag. `renditionUri`/`groupId`/
+ * `isDefault` bind the option to the rendition it came from where the
+ * manifest stated them.
+ */
+export interface DubRenditionOption {
+  readonly languageCode: string;
+  readonly label: string;
+  readonly isDefault?: boolean;
+  readonly renditionName?: string;
+  readonly renditionUri?: string;
+  readonly groupId?: string;
+}
+
+/**
  * Exactly the fields the scorer may read. `StreamflixSource` satisfies it, and
  * keeping this structural means the scorer never reaches for a field that only
  * exists after extraction.
@@ -347,6 +398,24 @@ export interface RankableSource {
   readonly extractUrl?: string;
   /** Provider content tag (FlixQuest `content`, e.g. "anime"), when known. */
   readonly content?: string;
+  /** Provider display name; read only for codec claims (x265/DTS/…). */
+  readonly name?: string;
+  /** Provider quality badge (e.g. "1080p x265"); codec claims only. */
+  readonly quality?: string;
+  /**
+   * Probe/playback evidence the stream responds. Alive is NOT language
+   * proof: a muxed untagged Hindi track probes fine while the provider
+   * claims English. Kept separate from `languageProven` everywhere.
+   */
+  readonly alive?: boolean;
+  /** The claimed language was confirmed in the stream's own track list. */
+  readonly languageProven?: boolean;
+  /** Every language the stream itself declared (HLS renditions). */
+  readonly provenLanguageCodes?: readonly string[];
+  /** Per-rendition language options the stream declared, if inspected. */
+  readonly dubOptions?: readonly DubRenditionOption[];
+  /** Renditions were inspected and the claimed language is not among them. */
+  readonly languageContradicted?: boolean;
 }
 
 export interface ScoreSignal {
@@ -359,6 +428,13 @@ export interface AudioSignal extends ScoreSignal {
   readonly languageCode?: string;
   /** True only when a language string came back from the provider. */
   readonly declared: boolean;
+  /**
+   * True only when the scored language is stream-declared evidence
+   * (renditions / proven set), not a provider claim. The primary-preference
+   * bonus is gated on this; claim-only sources get the patient selection
+   * budget in the screen, never the bonus.
+   */
+  readonly languageProven: boolean;
   /**
    * What the developer surface may say out loud. For an undeclared source this
    * is a statement about the absence of a claim, never a language name.
@@ -387,6 +463,10 @@ export interface ScoreBreakdown {
   readonly audio: AudioSignal;
   readonly subtitles: SubtitleSignal;
   readonly format: FormatSignal;
+  /** Bounded codec-claim signal from name/quality text (see sourceFormat). */
+  readonly codec: CodecSignal;
+  /** Last-successful extractor/host boost for this series; zero otherwise. */
+  readonly history: ScoreSignal;
   readonly prior: ScoreSignal;
 }
 
@@ -409,13 +489,16 @@ export interface RankingContext {
   /** Extractors the app can run an extraction hop for. */
   readonly extractableExtractors?: readonly string[];
   /**
-   * Source IDs whose language claim has been probe-verified (or that are the
-   * currently playing source). Only verified sources receive the primary
-   * language preference bonus; unverified provider claims are ranked as if the
-   * language were not preferred, so a dead MeowTV Hindi stub can't outrank a
-   * playable English stream just by claiming Hindi.
+   * Source IDs whose LANGUAGE is proven (stream-declared renditions/tracks),
+   * not merely alive and not merely currently playing. Only these receive
+   * the primary language preference bonus; a claim-only source (alive or
+   * not) is ranked as if the language were not preferred, so a Nova/Vidrock
+   * "English" claim over a muxed Hindi track cannot outrank a proven dub.
+   * Callers must not inject the active source id here.
    */
   readonly verifiedSourceIds?: readonly string[];
+  /** Source IDs known alive (probe ok/uncertain). Never earns language points. */
+  readonly aliveSourceIds?: readonly string[];
   /**
    * Anime title: Hindi extractor stubs (Tooniboy/MeowTV/Vidzee) and
    * anime-tagged providers are boosted so extraction starts in the first
@@ -424,6 +507,17 @@ export interface RankingContext {
    * 25s deadline could expire before its turn.
    */
   readonly isAnime?: boolean;
+  /**
+   * The {extractor, host} that last actually played THIS series (see
+   * `sourceMemory`). Matching candidates get a bounded boost so the next
+   * episode starts from what worked. It never overrides an explicit user
+   * pick (the screen orders picks ahead of ranking) and is sized below the
+   * language tiers, so a preferred-language candidate still leads.
+   */
+  readonly lastSuccessful?: {
+    readonly extractor?: string | null;
+    readonly host?: string | null;
+  } | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -452,21 +546,60 @@ const scoreReadiness = (source: RankableSource, extractable: readonly string[]):
   };
 };
 
+/**
+ * Language codes the stream itself declared for this source: explicit
+ * proven codes, per-rendition options, and — only when `languageProven`
+ * or the caller's proven-id set says so — the claimed code. A bare claim
+ * contributes nothing here.
+ */
+export const provenLanguageCodesOf = (
+  source: RankableSource,
+  provenSourceIds: readonly string[] = [],
+): string[] => {
+  const codes = new Set<string>();
+  for (const raw of source.provenLanguageCodes ?? []) {
+    const code = normalizeLanguageTag(raw);
+    if (code) codes.add(code);
+  }
+  for (const option of source.dubOptions ?? []) {
+    const code = normalizeLanguageTag(option.languageCode);
+    if (code) codes.add(code);
+  }
+  const claimed = normalizeLanguageTag(source.language);
+  if (claimed && (source.languageProven || provenSourceIds.includes(source.id))) {
+    codes.add(claimed);
+  }
+  return [...codes];
+};
+
+/** True when `code` is stream-declared evidence on this source. */
+export const isLanguageProvenFor = (
+  source: RankableSource,
+  code: string,
+  provenSourceIds: readonly string[] = [],
+): boolean => {
+  const wanted = normalizeLanguageTag(code);
+  return Boolean(
+    wanted && provenLanguageCodesOf(source, provenSourceIds).includes(wanted),
+  );
+};
+
 const scoreAudio = (
   source: RankableSource,
   preferred: readonly string[],
   verifiedSourceIds: readonly string[],
 ): AudioSignal => {
-  const code = normalizeLanguageTag(source.language);
+  const claimCode = normalizeLanguageTag(source.language);
   const claim = String(source.language ?? '')
     .trim()
     .slice(0, 40);
-  const isVerified = verifiedSourceIds.includes(source.id);
+  const provenCodes = provenLanguageCodesOf(source, verifiedSourceIds);
 
-  if (!code) {
+  if (!claimCode && !provenCodes.length) {
     return {
       points: AUDIO_UNDECLARED,
       declared: false,
+      languageProven: false,
       languageCode: undefined,
       languageLabel: 'language not stated',
       reason: source.language
@@ -475,65 +608,66 @@ const scoreAudio = (
     };
   }
 
-  const label = languageLabelFor(code) ?? code;
-  const index = preferred.indexOf(code);
-
-  // An unverified provider claim is not evidence the language is actually
-  // playable. Don't let a dead MeowTV Hindi stub outrank a verified stream
-  // just by claiming Hindi: unverified claims fall back to the non-preferred
-  // declared-language tiers (AUDIO_ANY_ENGLISH / AUDIO_ANY_HINDI /
-  // AUDIO_DECLARED_OTHER) instead of the preferred-language score.
-  const effectiveIndex = isVerified ? index : -1;
-
-  if (effectiveIndex >= 0) {
+  // Best proven language in preference order wins the preferred tiers —
+  // including the primary bonus, which is proven-only. A multi-audio
+  // master proven Hindi+English scores on whichever the user wants.
+  const provenIndex = preferred.findIndex((code) => provenCodes.includes(code));
+  if (provenIndex >= 0) {
+    const code = preferred[provenIndex];
+    const label = languageLabelFor(code) ?? code;
     const points =
       Math.max(
         AUDIO_PREFERRED_MIN,
-        AUDIO_PREFERRED_BASE - effectiveIndex * AUDIO_PREFERRED_STEP,
-      ) + (effectiveIndex === 0 ? AUDIO_PRIMARY_PREFERENCE_BONUS : 0);
+        AUDIO_PREFERRED_BASE - provenIndex * AUDIO_PREFERRED_STEP,
+      ) + (provenIndex === 0 ? AUDIO_PRIMARY_PREFERENCE_BONUS : 0);
     return {
       points,
-      declared: true,
+      declared: Boolean(claimCode),
+      languageProven: true,
       languageCode: code,
-      languageLabel: isVerified
-        ? `claimed ${label}`
-        : `claimed ${label} (unverified)`,
+      languageLabel: label,
       reason:
-        effectiveIndex === 0
-          ? `claimed ${label}: preferred #1${isVerified ? '' : ' — not probe-verified'}`
-          : `claimed ${label}: preferred #${effectiveIndex + 1}${isVerified ? '' : ' — not probe-verified'}`,
+        provenIndex === 0
+          ? `${label} declared by the stream: preferred #1`
+          : `${label} declared by the stream: preferred #${provenIndex + 1}`,
     };
   }
+
+  // Claim-only (or proven-but-not-preferred): the non-preferred declared
+  // tiers. Alive-but-unproven claims land here too — being reachable is
+  // not evidence the claimed language is in the stream.
+  const code = claimCode ?? provenCodes[0];
+  const proven = provenCodes.includes(code);
+  const label = languageLabelFor(code) ?? code;
+  const languageLabel = proven ? label : `${label} (claimed)`;
+  const suffix = proven ? '' : ' — language not confirmed';
   if (code === 'en') {
     return {
       points: AUDIO_ANY_ENGLISH,
-      declared: true,
+      declared: Boolean(claimCode),
+      languageProven: proven,
       languageCode: code,
-      languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
-      reason: isVerified
-        ? 'claimed English, outside the preferred list'
-        : 'claimed English, outside the preferred list — not probe-verified',
+      languageLabel,
+      reason: `claimed English, outside the proven preferred list${suffix}`,
     };
   }
   if (code === 'hi') {
     return {
       points: AUDIO_ANY_HINDI,
-      declared: true,
+      declared: Boolean(claimCode),
+      languageProven: proven,
       languageCode: code,
-      languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
-      reason: isVerified
-        ? 'claimed Hindi, outside the preferred list'
-        : 'claimed Hindi, outside the preferred list — not probe-verified',
+      languageLabel,
+      reason: `claimed Hindi, outside the proven preferred list${suffix}`,
     };
   }
   return {
     points: AUDIO_DECLARED_OTHER,
-    declared: true,
+    declared: Boolean(claimCode),
+    languageProven: proven,
     languageCode: code,
-    languageLabel: isVerified ? `claimed ${label}` : `claimed ${label} (unverified)`,
-    reason: isVerified
-      ? `claimed ${label}: not a preferred language`
-      : `claimed ${label}: not a preferred language — not probe-verified`,
+    languageLabel,
+    reason: `claimed ${label}: not a preferred language${suffix}`,
   };
 };
 
@@ -582,12 +716,14 @@ const scoreSubtitles = (
 };
 
 /**
- * Format compatibility, derived from the URL rather than from `kind`. `kind` is a
- * `'hls' | 'file'` union that `DownloadService` and the party protocol consume,
- * and both Vidrock and FlixQuest fold DASH into `'hls'` — which is exactly the
- * mis-typing that hands a `.mpd` to the HLS parser. The live path stopped doing
- * that by reading the URL shape (`src/services/liveTv/sourceType.ts`), so this
- * uses the same rule instead of a second, divergent one.
+ * Format compatibility, derived from the URL pathname rather than from
+ * `kind` alone. `kind` is a `'hls' | 'file'` union that `DownloadService`
+ * and the party protocol consume, and both Vidrock and FlixQuest fold DASH
+ * into `'hls'` — which is exactly the mis-typing that hands a `.mpd` to the
+ * HLS parser. This uses the VOD container rule (`sourceFormat`:
+ * extension > kind > unknown), NOT the live rule: an extensionless VOD URL
+ * is an unknown, scored below a known HLS playlist, instead of being
+ * assumed HLS the way live catalogues allow.
  */
 const scoreFormat = (
   source: RankableSource,
@@ -601,8 +737,8 @@ const scoreFormat = (
       reason: 'container is only knowable after extraction; the list-time guess is not evidence',
     };
   }
-  const hint = liveSourceType(source.uri);
-  if (hint === 'mpd') {
+  const container = sourceContainerOf(source.uri, { kind: source.kind });
+  if (container === 'dash') {
     return applePlayer
       ? {
           points: FORMAT_DASH_APPLE,
@@ -615,17 +751,74 @@ const scoreFormat = (
           reason: 'DASH manifest: the platform player can read it, but this app has never proven one',
         };
   }
-  if (hint === 'm3u8') {
+  if (container === 'hls') {
+    // A pathname that names the playlist is proof; a bare `kind: 'hls'`
+    // claim on an extensionless URL is the extractor's guess, scored as
+    // the unknown it is so known HLS always ranks above it on format.
+    return containerFromExtension(source.uri) === 'hls'
+      ? {
+          points: FORMAT_HLS,
+          container: 'hls',
+          reason: 'HLS playlist, which both players read natively',
+        }
+      : {
+          points: FORMAT_URL_UNKNOWN,
+          container: 'unknown',
+          reason: 'extensionless URL claimed as HLS; container unproven until probed',
+        };
+  }
+  if (container === 'progressive') {
+    if (pathnameOf(source.uri).endsWith('.mkv')) {
+      return {
+        points: FORMAT_MKV,
+        container: 'progressive',
+        reason: 'Matroska container: readable, but codec/seek support varies — extra caution',
+      };
+    }
+    return containerFromExtension(source.uri) === 'progressive'
+      ? {
+          points: FORMAT_PROGRESSIVE,
+          container: 'progressive',
+          reason: 'progressive container, handed to the platform player directly',
+        }
+      : {
+          points: FORMAT_URL_UNKNOWN,
+          container: 'unknown',
+          reason: 'extensionless URL claimed as a file; container unproven until probed',
+        };
+  }
+  return {
+    points: FORMAT_URL_UNKNOWN,
+    container: 'unknown',
+    reason: 'extensionless URL with no container claim; unknown until probed',
+  };
+};
+
+/** Boost for the extractor/host that last played this series. */
+const HISTORY_BOOST = 60;
+
+const scoreHistory = (
+  source: RankableSource,
+  lastSuccessful: RankingContext['lastSuccessful'],
+): ScoreSignal => {
+  const extractor = lastSuccessful?.extractor?.trim();
+  if (!extractor || source.extractor !== extractor) {
+    return { points: 0, reason: 'not the last-successful extractor for this series' };
+  }
+  const rememberedHost = lastSuccessful?.host?.trim().toLowerCase();
+  const sourceHost = hostOfSourceUri(source.uri);
+  // A direct candidate on a DIFFERENT host is not the thing that worked,
+  // even from the same extractor. An extractor stub (no URL yet) matches
+  // on extractor alone — its host is only knowable after extraction.
+  if (rememberedHost && sourceHost && sourceHost !== rememberedHost) {
     return {
-      points: FORMAT_HLS,
-      container: 'hls',
-      reason: 'HLS playlist, which both players read natively',
+      points: 0,
+      reason: 'same extractor as last success, but a different host',
     };
   }
   return {
-    points: FORMAT_PROGRESSIVE,
-    container: 'progressive',
-    reason: 'progressive container, handed to the platform player directly',
+    points: HISTORY_BOOST,
+    reason: 'extractor/host that last played this series',
   };
 };
 
@@ -703,6 +896,8 @@ export const rankSources = <T extends RankableSource>(
       const audio = scoreAudio(source, preferredAudio, verified);
       const subtitles = scoreSubtitles(source, preferredSubs);
       const format = scoreFormat(source, readiness, applePlayer);
+      const codec = codecSignalForSource(source);
+      const history = scoreHistory(source, context.lastSuccessful);
       const prior = scorePrior(source);
       const anime = scoreAnime(source, context.isAnime === true);
       const score: ScoreBreakdown = {
@@ -711,6 +906,8 @@ export const rankSources = <T extends RankableSource>(
           audio.points +
           subtitles.points +
           format.points +
+          codec.points +
+          history.points +
           prior.points +
           anime.points,
         anime,
@@ -718,6 +915,8 @@ export const rankSources = <T extends RankableSource>(
         audio,
         subtitles,
         format,
+        codec,
+        history,
         prior,
       };
       return { source, score };
@@ -738,20 +937,21 @@ export const formatScoreBreakdown = (score: ScoreBreakdown): string =>
     `audio:${score.audio.languageLabel}`,
     `subs:${score.subtitles.count}`,
     `fmt:${score.format.container}`,
+    ...(score.codec.tags.length
+      ? [`codec:${score.codec.tags.join('+')}`]
+      : []),
+    ...(score.history.points ? [`history:+${score.history.points}`] : []),
     `prior:+${score.prior.points}`,
     ...(score.anime.points ? [`anime:+${score.anime.points}`] : []),
   ].join(' · ');
 
 /**
- * The player-facing `type` hint for an on-demand source, derived from the media
- * URL the same way the live path derives its hint. Keeping it here gives the
- * on-demand and live paths one rule instead of two that can drift: a `.mpd` that
- * an extractor filed under `kind: 'hls'` still reaches the player as `'mpd'`, and
- * a progressive file still gets no hint at all so the player infers it.
- *
- * This deliberately does not touch the `'hls' | 'file'` union that
- * `DownloadService` and `src/party/protocol.ts` consume.
+ * The player-facing `type` hint for an on-demand source lives in
+ * `sourceFormat` (`onDemandSourceType`, re-exported above): probe >
+ * pathname extension > extractor `kind` > unknown-as-progressive. It
+ * deliberately does NOT reuse the live path's rule — live catalogues earn
+ * an HLS default for extensionless URLs, on-demand extractors do not, and
+ * borrowing it force-typed extensionless VOD files as `m3u8`. This does
+ * not touch the `'hls' | 'file'` union that `DownloadService` and
+ * `src/party/protocol.ts` consume.
  */
-export type OnDemandSourceType = 'm3u8' | 'mpd' | undefined;
-
-export const onDemandSourceType = (uri: string): OnDemandSourceType => liveSourceType(uri);

@@ -37,6 +37,10 @@ describe('batch6 probe classification', () => {
         stage: 'segment',
         httpStatus: code,
         host: 'seg.example',
+        // Batch 7: probe-observed container evidence is threaded through
+        // for player typing instead of being discarded.
+        contentType: 'application/vnd.apple.mpegurl',
+        container: 'hls',
       });
     }
   });

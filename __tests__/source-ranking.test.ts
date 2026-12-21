@@ -167,7 +167,8 @@ describe('rankSources', () => {
     );
     // The breakdown should say "verified" for the promoted source.
     const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
-    expect(hindiEntry.score.audio.languageLabel).toBe('claimed Hindi');
+    expect(hindiEntry.score.audio.languageLabel).toBe('Hindi');
+    expect(hindiEntry.score.audio.languageProven).toBe(true);
     expect(hindiEntry.score.audio.reason).toContain('preferred #1');
   });
 
@@ -185,7 +186,8 @@ describe('rankSources', () => {
     // The unverified Hindi claim is still declared (shown in UI) but unverified.
     const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
     expect(hindiEntry.score.audio.declared).toBe(true);
-    expect(hindiEntry.score.audio.languageLabel).toContain('unverified');
+    expect(hindiEntry.score.audio.languageLabel).toBe('Hindi (claimed)');
+    expect(hindiEntry.score.audio.languageProven).toBe(false);
   });
 
   it('ranks a listing that can offer English *and* Hindi above one that offers only English', () => {
@@ -432,12 +434,15 @@ describe('onDemandSourceType', () => {
     expect(
       onDemandSourceType('https://mpd.example.mpd:443/edge/index.m3u8'),
     ).toBe('m3u8');
-    expect(onDemandSourceType('https://h.example/render?path=/a/b.mp4')).toBe(
-      'm3u8',
-    );
+    // Batch 7: an extensionless VOD pathname is unknown-as-progressive,
+    // not the live path's HLS default — a `.mp4` in the query is not
+    // evidence either way.
+    expect(
+      onDemandSourceType('https://h.example/render?path=/a/b.mp4'),
+    ).toBeUndefined();
   });
 
-  // Deliberately no fourth case with its own extension table: this hint is the
-  // live path's rule (`src/services/liveTv/sourceType.ts`) reached through one
-  // seam, and a second copy of the expectations here is how the two drift.
+  // The full probe > extension > kind matrix lives in
+  // `batch7-seek-format.test.ts`; this seam re-exports `sourceFormat`'s
+  // VOD rule, which deliberately differs from the live HLS default.
 });

@@ -161,8 +161,8 @@ describe('preferred audio language matching', () => {
     expect(findPreferredAudioTrackIndex(dualAudio, '')).toBeNull();
   });
 
-  it('prioritizes English first when preferred is en and avoids keeping Hindi ahead of English', () => {
-    expect(buildPreferredAudioOrder('en')).toEqual(['en']);
+  it('prioritizes English first when preferred is en, Hindi second', () => {
+    expect(buildPreferredAudioOrder('en')).toEqual(['en', 'hi']);
     expect(buildPreferredAudioOrder('hi')).toEqual(['hi', 'en']);
     expect(buildPreferredAudioOrder('')).toEqual(['en', 'hi']);
   });

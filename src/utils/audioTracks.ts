@@ -507,7 +507,10 @@ export const enrichAudioTrackOptions = (
 export const buildPreferredAudioOrder = (preferredCode: string): string[] => {
   const norm = normalizeAudioLanguageCode(preferredCode);
   if (!norm) return ['en', 'hi'];
-  if (norm === 'en') return ['en'];
+  // English preference still lists Hindi second: a proven Hindi dub is a
+  // better fallback than an undeclared stream, and the order is also what
+  // dub discovery / subtitle fallback read as "the other language we want".
+  if (norm === 'en') return ['en', 'hi'];
   return [norm, 'en'];
 };
 

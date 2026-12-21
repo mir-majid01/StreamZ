@@ -273,8 +273,10 @@ describe('dub probing separates unverified from verified', () => {
     const drawer = read('src/components/player/PlayerSettingsDrawer.tsx');
     const screen = read('src/screens/PlayerScreen.tsx');
     const detail = read('src/screens/DetailScreen.tsx');
-    // Dub rows require probe/playback evidence (or are the active stream).
-    expect(drawer).toContain('(s.verified || s.id === activeStreamflixSourceId)');
+    // Dub rows require alive evidence; the active source gets no bypass
+    // (an active claim-only source goes to its own Now-playing line).
+    expect(drawer).toContain('buildDubRows(');
+    expect(drawer).not.toContain('s.id === activeStreamflixSourceId),');
     expect(drawer).toContain('No verified language dubs found for this title.');
     // Background probing prunes every unverified empty-URI language stub,
     // not just Vidzee.
@@ -291,7 +293,7 @@ describe('PlayerCore wiring for confirmed switching and stale guards', () => {
   const screen = read('src/screens/PlayerScreen.tsx');
 
   it('only marks a dub verified from probe/playback evidence, never from having a uri', () => {
-    expect(core).toContain('verified: Boolean(verifiedDubIds?.has(s.id)),');
+    expect(core).toContain('verified: Boolean(verifiedDubIds?.has(s.id) || s.alive),');
     expect(core).not.toContain('verified: Boolean(s.uri)');
     expect(screen).not.toContain('for (const u of unpacked) {\n            if (u.uri) next.add(u.id);');
   });
@@ -349,7 +351,7 @@ describe('PlayerScreen wiring for explicit dubs, failover and position', () => {
 
   it('keeps the position across the switch and only clears explicit intent on failover', () => {
     expect(core).toContain('const resumeAt = currentTimeRef.current;');
-    expect(core).toContain('onSelectStreamflixSource?.(id, resumeAt);');
+    expect(core).toContain('onSelectStreamflixSource?.(id, resumeAt, { languageCode });');
     expect(screen).toContain('setEffectiveResumeFrom(resumeFromSeconds);');
     expect(screen).toContain('explicitDubAttemptRef.current = null;');
     expect(screen).toContain('explicitDubAttemptRef.current = id;');

@@ -221,7 +221,11 @@ export const DetailScreen = ({
   const [downloadStreamflixSourceId, setDownloadStreamflixSourceId] = useState<
     string | null
   >(null);
-  const { settings: audioSettings } = useAudioSettings();
+  const { settings: audioSettings, getTitleLanguage } = useAudioSettings();
+  // Wanted audio = per-title memory ?? global, same as the player.
+  const wantedAudioLanguage =
+    getTitleLanguage(item.media_type, item.id) ??
+    audioSettings.preferredLanguage;
   const [downloadVariants, setDownloadVariants] = useState<Variant[]>([]);
   const [downloadAudioRenditions, setDownloadAudioRenditions] = useState<
     HlsAudioRendition[]
@@ -594,7 +598,7 @@ export const DetailScreen = ({
                 platform: Platform.OS,
                 isAnime: isAnime === true,
                 preferredAudioLanguages: buildPreferredAudioOrder(
-                  audioSettings.preferredLanguage,
+                  wantedAudioLanguage,
                 ),
               }).map((r) => r.source);
           setDownloadStreamflixSources(ordered);
@@ -605,14 +609,15 @@ export const DetailScreen = ({
             return;
           }
 
-          // Background language/dub probing (never delays first candidate).
-          if (!isFlix) {
-            void StreamflixService.probeLanguageDubs(ordered, {
-              signal: controller.signal,
-              imdbId: imdbIdForDownloadRef.current,
-              timeoutMs: 6000,
-            })
-              .then((verified) => {
+          // Background language/dub probing (never delays first
+          // candidate). FlixQuest included: its HLS masters may declare
+          // Hindi+English renditions the picker should surface.
+          void StreamflixService.probeLanguageDubs(ordered, {
+            signal: controller.signal,
+            imdbId: imdbIdForDownloadRef.current,
+            timeoutMs: 6000,
+          })
+            .then((verified) => {
                 if (cancelled || controller.signal.aborted) return;
                 if (verified.length) {
                   setVerifiedDownloadSourceIds((prev) => {
@@ -642,8 +647,7 @@ export const DetailScreen = ({
                   );
                 });
               })
-              .catch(() => {});
-          }
+            .catch(() => {});
 
           // Auto-race candidates until one genuinely resolves AND responds.
           type VerifiedWinner = {
@@ -815,7 +819,7 @@ export const DetailScreen = ({
     item,
     movie,
     year,
-    audioSettings.preferredLanguage,
+    wantedAudioLanguage,
     isAnime,
     seasons,
   ]);
@@ -1322,7 +1326,7 @@ export const DetailScreen = ({
         audioRenditions={downloadAudioRenditions}
         selectedAudioRenditionKey={selectedDownloadAudioKey}
         onSelectAudioRendition={setSelectedDownloadAudioKey}
-        preferredAudioLanguage={audioSettings.preferredLanguage}
+        preferredAudioLanguage={wantedAudioLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
@@ -1763,7 +1767,7 @@ export const DetailScreen = ({
         audioRenditions={downloadAudioRenditions}
         selectedAudioRenditionKey={selectedDownloadAudioKey}
         onSelectAudioRendition={setSelectedDownloadAudioKey}
-        preferredAudioLanguage={audioSettings.preferredLanguage}
+        preferredAudioLanguage={wantedAudioLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}

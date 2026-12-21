@@ -40,7 +40,12 @@ export interface DownloadStreamflixSourceOption {
   id: string;
   name: string;
   language?: string;
+  /** Alive (probe ok/uncertain). Not language proof. */
   verified?: boolean;
+  alive?: boolean;
+  languageProven?: boolean;
+  provenLanguageCodes?: readonly string[];
+  dubOptions?: readonly { languageCode: string; label: string }[];
 }
 
 export const audioRenditionKey = (
@@ -259,7 +264,16 @@ export const DownloadQualitySheet = ({
               {streamflixSources.map((s, idx) => {
                 const isSelected = s.id === selectedStreamflixSourceId;
                 const isReady = Boolean(verifiedSourceIds?.has(s.id) || s.verified);
-                const lang = s.language ? formatAudioTrackLabel(s.language) : null;
+                const provenLangs = s.dubOptions?.length
+                  ? s.dubOptions.map((o) => o.label).join(' + ')
+                  : s.languageProven && s.language
+                    ? formatAudioTrackLabel(s.language)
+                    : null;
+                const lang =
+                  provenLangs ??
+                  (s.language
+                    ? `${formatAudioTrackLabel(s.language)} (claimed)`
+                    : null);
                 return (
                   <Focusable
                     key={s.id}

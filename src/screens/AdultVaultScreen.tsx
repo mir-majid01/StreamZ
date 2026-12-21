@@ -8,6 +8,7 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   TextInput,
@@ -70,11 +71,18 @@ import {
   type VipFavoriteEntry,
 } from '@/src/services/VipFavoritesService';
 import {
+  createVipSectionLoadGuard,
+  formatVipDiagnosticsForShare,
+  formatVipSourceDiagnosticLine,
   loadTelegramFeed,
   loadTeraboxFeed,
   loadVipExtraSources,
+  parseTeraboxLink,
   vipEmptyStateText,
+  type VipExtraDiagnostics,
   type VipExtraItem,
+  type VipSectionLoadGuard,
+  type VipSourceOrigin,
 } from '@/src/services/VipExtraSourcesService';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
@@ -189,12 +197,18 @@ export const AdultVaultScreen = ({
   const [telegramItems, setTelegramItems] = useState<VipExtraItem[]>([]);
   const [telegramErrors, setTelegramErrors] = useState<string[]>([]);
   const [telegramLoading, setTelegramLoading] = useState(false);
+  const [telegramDiagnostics, setTelegramDiagnostics] =
+    useState<VipExtraDiagnostics | null>(null);
+  const [telegramDiagExpanded, setTelegramDiagExpanded] = useState(false);
 
   const [teraboxLinks, setTeraboxLinks] = useState<string[]>([]);
   const [teraboxStored, setTeraboxStored] = useState<string[]>([]);
   const [teraboxItems, setTeraboxItems] = useState<VipExtraItem[]>([]);
   const [teraboxErrors, setTeraboxErrors] = useState<string[]>([]);
   const [teraboxLoading, setTeraboxLoading] = useState(false);
+  const [teraboxDiagnostics, setTeraboxDiagnostics] =
+    useState<VipExtraDiagnostics | null>(null);
+  const [teraboxDiagExpanded, setTeraboxDiagExpanded] = useState(false);
 
   const [refreshingLocalTab, setRefreshingLocalTab] = useState<VaultTab | null>(null);
   const [refreshCycle, setRefreshCycle] = useState(0);
@@ -211,6 +225,12 @@ export const AdultVaultScreen = ({
   } | null>(null);
 
   const mountedRef = useRef(true);
+  // Per-section load guards: dedupe concurrent loads (mount + tab focus +
+  // Explore retry) and stop a slow stale load overwriting a newer one.
+  const telegramGuardRef = useRef<VipSectionLoadGuard | null>(null);
+  if (!telegramGuardRef.current) telegramGuardRef.current = createVipSectionLoadGuard();
+  const teraboxGuardRef = useRef<VipSectionLoadGuard | null>(null);
+  if (!teraboxGuardRef.current) teraboxGuardRef.current = createVipSectionLoadGuard();
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -320,72 +340,96 @@ export const AdultVaultScreen = ({
     }
   }, []);
 
-  const loadTelegramSection = useCallback(async () => {
-    setTelegramLoading(true);
-    try {
-      const sources = await loadVipExtraSources();
-      if (!mountedRef.current) return;
-      // Merge admin-configured channels with hardcoded defaults so content is ready-to-play.
-      const adminChannels = sources.telegramChannels;
-      const allChannels = [
-        ...DEFAULT_TELEGRAM_CHANNELS,
-        ...adminChannels.filter((c) => !DEFAULT_TELEGRAM_CHANNELS.includes(c)),
-      ];
-      setTelegramChannels(allChannels);
-      setTelegramStored(sources.telegramStored);
-      if (allChannels.length === 0) {
-        setTelegramItems([]);
-        setTelegramErrors([]);
-        return;
-      }
-      const feed = await loadTelegramFeed(allChannels);
-      if (!mountedRef.current) return;
-      setTelegramItems(feed.items);
-      setTelegramErrors(
-        sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
-      );
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setTelegramItems([]);
-      setTelegramErrors([
-        e instanceof Error ? e.message : 'Unable to load Telegram channels.',
-      ]);
-    } finally {
-      if (mountedRef.current) setTelegramLoading(false);
-    }
+  const loadTelegramSection = useCallback(async (force = false) => {
+    await telegramGuardRef.current!.run(
+      async (isCurrent) => {
+        setTelegramLoading(true);
+        try {
+          const sources = await loadVipExtraSources({ force });
+          if (!mountedRef.current || !isCurrent()) return;
+          // Merge admin-configured channels with hardcoded defaults so content is ready-to-play.
+          const adminChannels = sources.telegramChannels;
+          const allChannels = [
+            ...DEFAULT_TELEGRAM_CHANNELS,
+            ...adminChannels.filter((c) => !DEFAULT_TELEGRAM_CHANNELS.includes(c)),
+          ];
+          setTelegramChannels(allChannels);
+          setTelegramStored(sources.telegramStored);
+          const origins: Record<string, VipSourceOrigin> = { ...sources.telegramOrigins };
+          for (const channel of DEFAULT_TELEGRAM_CHANNELS) origins[channel] = 'builtin';
+          const feed = await loadTelegramFeed(allChannels, {
+            config: sources.configDiagnostics,
+            origins,
+          });
+          if (!mountedRef.current || !isCurrent()) return;
+          setTelegramItems(feed.items);
+          setTelegramDiagnostics(feed.diagnostics);
+          setTelegramErrors(
+            sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
+          );
+        } catch (e) {
+          if (!mountedRef.current || !isCurrent()) return;
+          setTelegramItems([]);
+          setTelegramDiagnostics(null);
+          setTelegramErrors([
+            e instanceof Error ? e.message : 'Unable to load Telegram channels.',
+          ]);
+        } finally {
+          if (mountedRef.current && isCurrent()) setTelegramLoading(false);
+        }
+      },
+      { force },
+    );
   }, []);
 
-  const loadTeraboxSection = useCallback(async () => {
-    setTeraboxLoading(true);
-    try {
-      const sources = await loadVipExtraSources();
-      if (!mountedRef.current) return;
-      // Merge admin-configured links with hardcoded defaults so content is ready-to-play.
-      const adminLinks = sources.teraboxLinks;
-      const allLinks = [
-        ...DEFAULT_TERABOX_LINKS,
-        ...adminLinks.filter((l) => !DEFAULT_TERABOX_LINKS.includes(l)),
-      ];
-      setTeraboxLinks(allLinks);
-      setTeraboxStored(sources.teraboxStored);
-      if (allLinks.length === 0) {
-        setTeraboxItems([]);
-        setTeraboxErrors([]);
-        return;
-      }
-      const feed = await loadTeraboxFeed(allLinks);
-      if (!mountedRef.current) return;
-      setTeraboxItems(feed.items);
-      setTeraboxErrors(
-        sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
-      );
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setTeraboxItems([]);
-      setTeraboxErrors([e instanceof Error ? e.message : 'Unable to load Terabox links.']);
-    } finally {
-      if (mountedRef.current) setTeraboxLoading(false);
-    }
+  const loadTeraboxSection = useCallback(async (force = false) => {
+    await teraboxGuardRef.current!.run(
+      async (isCurrent) => {
+        setTeraboxLoading(true);
+        try {
+          const sources = await loadVipExtraSources({ force });
+          if (!mountedRef.current || !isCurrent()) return;
+          // Merge admin-configured links with hardcoded defaults so content is ready-to-play.
+          const adminLinks = sources.teraboxLinks;
+          const allLinks = [
+            ...DEFAULT_TERABOX_LINKS,
+            ...adminLinks.filter((l) => !DEFAULT_TERABOX_LINKS.includes(l)),
+          ];
+          setTeraboxLinks(allLinks);
+          setTeraboxStored(sources.teraboxStored);
+          const origins: Record<string, VipSourceOrigin> = { ...sources.teraboxOrigins };
+          for (const link of DEFAULT_TERABOX_LINKS) {
+            const info = parseTeraboxLink(link);
+            if (info) origins[info.surl] = 'builtin';
+          }
+          const feed = await loadTeraboxFeed(allLinks, {
+            config: sources.configDiagnostics,
+            origins,
+          });
+          if (!mountedRef.current || !isCurrent()) return;
+          setTeraboxItems(feed.items);
+          setTeraboxDiagnostics(feed.diagnostics);
+          setTeraboxErrors(
+            sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
+          );
+        } catch (e) {
+          if (!mountedRef.current || !isCurrent()) return;
+          setTeraboxItems([]);
+          setTeraboxDiagnostics(null);
+          setTeraboxErrors([e instanceof Error ? e.message : 'Unable to load Terabox links.']);
+        } finally {
+          if (mountedRef.current && isCurrent()) setTeraboxLoading(false);
+        }
+      },
+      { force },
+    );
+  }, []);
+
+  const shareVipDiagnostics = useCallback((diagnostics: VipExtraDiagnostics | null) => {
+    if (!diagnostics) return;
+    void Share.share({ message: formatVipDiagnosticsForShare(diagnostics) }).catch(
+      () => undefined,
+    );
   }, []);
 
   // Explore retry reloads the main catalog and the merged Telegram/Terabox
@@ -394,8 +438,8 @@ export const AdultVaultScreen = ({
   const retryExplore = useCallback(
     (isRefresh = false) => {
       void loadVideosPage(1, false, query, selectedCategory.query, sortOrder, isRefresh);
-      void loadTelegramSection();
-      void loadTeraboxSection();
+      void loadTelegramSection(true);
+      void loadTeraboxSection(true);
     },
     [loadVideosPage, loadTelegramSection, loadTeraboxSection, query, selectedCategory, sortOrder],
   );
@@ -547,13 +591,13 @@ export const AdultVaultScreen = ({
     }
     if (tab === 'telegram') {
       if (telegramLoading) return;
-      await loadTelegramSection();
+      await loadTelegramSection(true);
       showInlineNotice('Telegram channels refreshed.');
       return;
     }
     if (tab === 'terabox') {
       if (teraboxLoading) return;
-      await loadTeraboxSection();
+      await loadTeraboxSection(true);
       showInlineNotice('Terabox links refreshed.');
       return;
     }
@@ -909,6 +953,104 @@ export const AdultVaultScreen = ({
       </View>
     ),
     [sortOrder, selectedCategory, query],
+  );
+
+  // One-line summary always visible; expandable full per-source list
+  // (no truncation) plus Retry / Share diagnostics (redacted).
+  const renderDiagnosticsPanel = (
+    diagnostics: VipExtraDiagnostics | null,
+    errors: string[],
+    expanded: boolean,
+    setExpanded: (next: boolean) => void,
+    onRetry: () => void,
+  ) => {
+    if (!diagnostics && errors.length === 0) return null;
+    return (
+      <View style={{ marginTop: 8, gap: 6 }}>
+        {diagnostics ? (
+          <Text size="2xs" style={{ color: '#D1D5DB', lineHeight: 16 }}>
+            {diagnostics.summary}
+          </Text>
+        ) : null}
+        <HStack space="xs" className="items-center">
+          <Pressable
+            onPress={() => setExpanded(!expanded)}
+            hitSlop={8}
+            style={styles.tabPill}
+          >
+            <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
+              {expanded
+                ? 'Hide source details'
+                : `Source details (${diagnostics?.sources.length ?? errors.length})`}
+            </Text>
+          </Pressable>
+          <Pressable onPress={onRetry} hitSlop={8} style={styles.tabPill}>
+            <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
+              Retry
+            </Text>
+          </Pressable>
+          {diagnostics ? (
+            <Pressable
+              onPress={() => shareVipDiagnostics(diagnostics)}
+              hitSlop={8}
+              style={styles.tabPill}
+            >
+              <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
+                Share diagnostics
+              </Text>
+            </Pressable>
+          ) : null}
+        </HStack>
+        {expanded ? (
+          <View style={{ gap: 3 }}>
+            {errors.map((err, idx) => (
+              <Text key={`err-${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5', lineHeight: 16 }}>
+                {err}
+              </Text>
+            ))}
+            {diagnostics?.sources.map((source, idx) => (
+              <Text
+                key={`src-${idx}-${formatVipSourceDiagnosticLine(source)}`}
+                size="2xs"
+                style={{ color: '#9CA3AF', lineHeight: 16 }}
+              >
+                {formatVipSourceDiagnosticLine(source)}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderEmptyDiagnosticsActions = (
+    diagnostics: VipExtraDiagnostics | null,
+    onRetry: () => void,
+  ) => (
+    <View style={{ alignItems: 'center', marginTop: 12, gap: 8 }}>
+      {diagnostics ? (
+        <Text size="2xs" style={{ color: '#9CA3AF', textAlign: 'center', lineHeight: 16 }}>
+          {diagnostics.summary}
+        </Text>
+      ) : null}
+      <HStack space="xs" className="items-center">
+        <Pressable
+          onPress={onRetry}
+          style={[styles.tabPill, styles.tabPillActive]}
+        >
+          <Text size="xs" bold className="text-white">
+            Retry
+          </Text>
+        </Pressable>
+        {diagnostics ? (
+          <Pressable onPress={() => shareVipDiagnostics(diagnostics)} style={styles.tabPill}>
+            <Text size="xs" bold style={{ color: '#9CA3AF' }}>
+              Share diagnostics
+            </Text>
+          </Pressable>
+        ) : null}
+      </HStack>
+    </View>
   );
 
   const activeRefreshing =
@@ -1306,15 +1448,13 @@ export const AdultVaultScreen = ({
               <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
                 Video posts from public Telegram channels play privately inside the app. Content loads automatically — no manual links needed.
               </Text>
-              {telegramErrors.length > 0 ? (
-                <View style={{ marginTop: 8, gap: 3 }}>
-                  {telegramErrors.slice(0, 3).map((err, idx) => (
-                    <Text key={`${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5' }}>
-                      {err}
-                    </Text>
-                  ))}
-                </View>
-              ) : null}
+              {renderDiagnosticsPanel(
+                telegramDiagnostics,
+                telegramErrors,
+                telegramDiagExpanded,
+                setTelegramDiagExpanded,
+                () => void loadTelegramSection(true),
+              )}
             </View>
           }
           ListEmptyComponent={
@@ -1342,6 +1482,9 @@ export const AdultVaultScreen = ({
                       : 'Use Refresh to pull fresh posts, or try another public channel.',
                   )}
                 </Text>
+                {renderEmptyDiagnosticsActions(telegramDiagnostics, () =>
+                  void loadTelegramSection(true),
+                )}
               </View>
             )
           }
@@ -1388,15 +1531,13 @@ export const AdultVaultScreen = ({
               <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
                 Videos from public Terabox shares resolve and play privately inside the app — no ad pages, no manual links needed.
               </Text>
-              {teraboxErrors.length > 0 ? (
-                <View style={{ marginTop: 8, gap: 3 }}>
-                  {teraboxErrors.slice(0, 3).map((err, idx) => (
-                    <Text key={`${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5' }}>
-                      {err}
-                    </Text>
-                  ))}
-                </View>
-              ) : null}
+              {renderDiagnosticsPanel(
+                teraboxDiagnostics,
+                teraboxErrors,
+                teraboxDiagExpanded,
+                setTeraboxDiagExpanded,
+                () => void loadTeraboxSection(true),
+              )}
             </View>
           }
           ListEmptyComponent={
@@ -1420,6 +1561,9 @@ export const AdultVaultScreen = ({
                     'Use Refresh to try the links again.',
                   )}
                 </Text>
+                {renderEmptyDiagnosticsActions(teraboxDiagnostics, () =>
+                  void loadTeraboxSection(true),
+                )}
               </View>
             )
           }

@@ -6,12 +6,22 @@ import {
   languageLabelFor,
   normalizeLanguageTag,
   rankSources,
+  type DubRenditionOption,
 } from '@/src/utils/sourceRanking';
+import {
+  evidenceForProbedSource,
+  selectDubDiscoveryCandidates,
+} from '@/src/utils/dubEvidence';
 import { fetchHlsMasterInfo } from '@/src/utils/hlsVariants';
 import {
   CANDIDATE_CONCURRENCY,
   raceCandidateBatch,
 } from '@/src/utils/sourceResolution';
+import {
+  containerFromContentType,
+  isHlsPathname,
+  type SourceContainer,
+} from '@/src/utils/sourceFormat';
 
 const TAG = '[Streamflix]';
 // eslint-disable-next-line no-console
@@ -121,6 +131,16 @@ export interface StreamflixSource {
   extractUrl?: string;
   /** Provider content tag (FlixQuest `content`), preserved for ranking. */
   content?: string;
+  /**
+   * Dub evidence (see `dubEvidence`): `alive` = probe ok/uncertain;
+   * `languageProven`/`provenLanguageCodes`/`dubOptions` = languages the
+   * stream itself declared. Alive never implies the claim is true.
+   */
+  alive?: boolean;
+  languageProven?: boolean;
+  provenLanguageCodes?: string[];
+  dubOptions?: DubRenditionOption[];
+  languageContradicted?: boolean;
   /** Additional dub/quality candidates discovered when extracting this entry. */
   alternateSources?: StreamflixSource[];
 }
@@ -173,7 +193,7 @@ const decryptVidrockUrl = (payload: string): string | null => {
 };
 
 const kindOf = (type: string | null | undefined, url: string): 'hls' | 'file' => {
-  if (String(type).toLowerCase() === 'hls' || /\.m3u8(\?|#|$)/i.test(url)) {
+  if (String(type).toLowerCase() === 'hls' || isHlsPathname(url)) {
     return 'hls';
   }
   return partySourceKind(url);
@@ -252,6 +272,19 @@ export interface StreamProbeResult {
   httpStatus: number | null;
   /** Host only (never path/query) of the deciding URL, for diagnostics. */
   host: string | null;
+  /**
+   * `Content-Type` of the first response, lowercased, or null when the
+   * probe never got one. This used to be read for the verdict and then
+   * discarded, so an extensionless file the probe KNEW was `video/mp4`
+   * still reached the player force-typed as HLS.
+   */
+  contentType: string | null;
+  /**
+   * Container the probe can honestly name: `'hls'` once a playlist body
+   * verified, otherwise what the first response's `Content-Type` supports.
+   * Null when the probe observed nothing that names a container.
+   */
+  container: SourceContainer | null;
 }
 
 const probeHost = (url: string): string | null => {
@@ -305,18 +338,29 @@ const probeStreamUrl = async (
   signal?: AbortSignal,
   timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<StreamProbeResult> => {
+  // What the probe observed about the container, threaded into every
+  // result so the player typing can use it (probe > extension > kind).
+  let observedContentType: string | null = null;
+  let observedContainer: SourceContainer | null = null;
   const result = (
     status: StreamProbeStatus,
     stage: StreamProbeStage,
     httpStatus: number | null,
     atUrl: string = url,
-  ): StreamProbeResult => ({ status, stage, httpStatus, host: probeHost(atUrl) });
+  ): StreamProbeResult => ({
+    status,
+    stage,
+    httpStatus,
+    host: probeHost(atUrl),
+    contentType: observedContentType,
+    container: observedContainer,
+  });
   if (signal?.aborted) return result('timeout', 'master', null);
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let stage: StreamProbeStage = /\.m3u8(\?|#|$)/i.test(url) ? 'master' : 'file';
+  let stage: StreamProbeStage = isHlsPathname(url) ? 'master' : 'file';
   let stageUrl = url;
   const fetchProbe = (target: string, range: string) =>
     fetch(target, {
@@ -344,6 +388,8 @@ const probeStreamUrl = async (
       return result('dead', stage, res.status);
     }
     const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+    observedContentType = contentType || null;
+    observedContainer = containerFromContentType(contentType);
     if (isErrorDocumentType(contentType)) {
       void res.body?.cancel?.().catch(() => {});
       return result('dead', stage, res.status);
@@ -352,8 +398,7 @@ const probeStreamUrl = async (
       void res.body?.cancel?.().catch(() => {});
       return result('dead', stage, res.status);
     }
-    const isHlsProbe =
-      contentType.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(url);
+    const isHlsProbe = contentType.includes('mpegurl') || isHlsPathname(url);
     if (!isHlsProbe || typeof res.text !== 'function') {
       void res.body?.cancel?.().catch(() => {});
       return result('ok', 'file', res.status);
@@ -361,6 +406,9 @@ const probeStreamUrl = async (
     stage = 'master';
     const manifest = await res.text();
     if (!manifest.includes('#EXTM3U')) return result('dead', 'master', res.status);
+    // Body verified: this IS a playlist whatever the Content-Type claimed
+    // (octet-stream included), and the player typing should hear so.
+    observedContainer = 'hls';
     const firstEntry = firstCompletePlaylistEntry(manifest, res.status);
     if (!firstEntry) return result('uncertain', 'master', res.status);
     let childUrl: string | null = null;
@@ -373,7 +421,7 @@ const probeStreamUrl = async (
       return result('uncertain', 'master', res.status);
     }
     // Child hop: a variant playlist or (media playlist) the first segment.
-    const childIsPlaylistUrl = /\.m3u8(\?|#|$)/i.test(childUrl);
+    const childIsPlaylistUrl = isHlsPathname(childUrl);
     stage = childIsPlaylistUrl ? 'child' : 'segment';
     stageUrl = childUrl;
     const childRes = await fetchProbe(
@@ -555,7 +603,7 @@ const listVidrock = async (
       let primaryResolution: number | undefined;
       let atlasAlternates: StreamflixSource[] | undefined;
       const language = data.language?.trim() || inferLanguageClaim(name);
-      if (!isPartyStreamUri(url) && !/\.m3u8(\?|#|$)/i.test(url)) {
+      if (!isPartyStreamUri(url) && !isHlsPathname(url)) {
         const atlasQualities = await listAtlasQualities(url, signal);
         if (atlasQualities.length > 0) {
           const [bestQuality, ...otherQualities] = atlasQualities;
@@ -1872,6 +1920,8 @@ const extractTooniboy = async (
       uri: masterUrl,
       kind: 'hls',
       language: 'Hindi',
+      languageProven: true,
+      provenLanguageCodes: ['hi'],
       headers: streamHeaders,
       subtitles: parseTooniboySubtitles(dlHtml),
       ...(resolution ? { resolution, quality: `${resolution}p` } : {}),
@@ -1961,7 +2011,11 @@ const extractTooniboy = async (
       headers: vmHeaders,
       subtitles: parseTooniboySubtitles(vmHtml),
       ...(provenHindi
-        ? { language: 'Hindi' }
+        ? {
+            language: 'Hindi',
+            languageProven: true,
+            provenLanguageCodes: ['hi'],
+          }
         : { name: 'Tooniboy (unverified audio)', language: undefined }),
       ...(vmResolution
         ? { resolution: vmResolution, quality: `${vmResolution}p` }
@@ -2243,9 +2297,14 @@ const flattenAlternates = (sources: StreamflixSource[]): StreamflixSource[] => {
 };
 
 /**
- * Concurrently verifies declared-language dub sources (and unpacks multi-dub
- * extractors like Videasy/Vidzee) so audio and download dub pickers show
- * verified working language streams without dead links.
+ * Concurrently probes dub candidates and splits the evidence: every
+ * returned entry is ALIVE (probe ok/uncertain), but its language is only
+ * PROVEN when the stream itself declared it. Declared HLS masters are
+ * inspected too (not only undeclared ones), and a Hindi+English master
+ * returns per-rendition `dubOptions` for both languages instead of one
+ * collapsed tag. Undeclared entries with no declared renditions are not
+ * dubs and are dropped; claim-only entries return with
+ * `languageProven: false` so pickers label them "(claimed)".
  */
 const probeLanguageDubs = async (
   sources: StreamflixSource[],
@@ -2253,13 +2312,7 @@ const probeLanguageDubs = async (
 ): Promise<StreamflixSource[]> => {
   const signal = opts?.signal;
   const timeoutMs = opts?.timeoutMs ?? 5500;
-  const declaredCandidates = sources.filter(
-    (s) => Boolean(s.language) || Boolean(s.alternateSources?.length),
-  );
-  const multiAudioHlsCandidates = sources
-    .filter((s) => !s.language && Boolean(s.uri) && s.kind === 'hls')
-    .slice(0, 4);
-  const candidates = [...declaredCandidates, ...multiAudioHlsCandidates];
+  const candidates = selectDubDiscoveryCandidates(sources);
   if (!candidates.length || signal?.aborted) return [];
 
   const controller = new AbortController();
@@ -2267,7 +2320,7 @@ const probeLanguageDubs = async (
   signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const verified: StreamflixSource[] = [];
+  const alive: StreamflixSource[] = [];
   try {
     const CONCURRENCY = 4;
     for (let i = 0; i < candidates.length; i += CONCURRENCY) {
@@ -2281,7 +2334,7 @@ const probeLanguageDubs = async (
           if (!resolved?.uri) return [] as StreamflixSource[];
           const allVariants = flattenAlternates([resolved]);
           const checked = await Promise.all(
-            allVariants.map(async (entry) => {
+            allVariants.map(async (entry): Promise<StreamflixSource | null> => {
               const { status } = await probeStreamUrl(
                 entry.uri,
                 entry.headers,
@@ -2290,40 +2343,38 @@ const probeLanguageDubs = async (
               );
               if (status !== 'ok' && status !== 'uncertain') return null;
 
-              // Inspect HLS master manifest for embedded multi-audio tracks
-              // (e.g. Vidrock streams carrying Hindi + English audio tracks).
-              if (
-                !entry.language &&
-                (entry.kind === 'hls' || /\.m3u8(\?|#|$)/i.test(entry.uri))
-              ) {
+              // Inspect the HLS master for stream-declared audio
+              // renditions whether or not the provider claimed a
+              // language: a declared "English" master may carry Hindi
+              // too, and may carry no English at all.
+              let renditions: Awaited<
+                ReturnType<typeof fetchHlsMasterInfo>
+              >['audioRenditions'] = [];
+              if (entry.kind === 'hls' || isHlsPathname(entry.uri)) {
                 try {
                   const info = await fetchHlsMasterInfo(
                     entry.uri,
                     entry.headers,
                     2500,
                   );
-                  const labels: string[] = [];
-                  for (const r of info.audioRenditions) {
-                    const code = normalizeLanguageTag(r.language ?? r.name);
-                    const label =
-                      (code ? languageLabelFor(code) : null) ??
-                      r.name?.trim() ??
-                      r.language?.trim();
-                    if (label && !labels.includes(label)) {
-                      labels.push(label);
-                    }
-                  }
-                  if (labels.length > 0) {
-                    const nonEn = labels.filter((l) => l.toLowerCase() !== 'english');
-                    const tag = nonEn.length > 0 ? nonEn[0] : labels[0];
-                    return { ...entry, language: tag };
-                  }
+                  renditions = info.audioRenditions;
                 } catch {
-                  // Best-effort manifest inspection.
+                  // Best-effort manifest inspection; claim stays a claim.
                 }
+              }
+              const evidence = evidenceForProbedSource(entry, renditions);
+              // Preserve extraction-time proof (Tooniboy's verified
+              // default Hindi track) when the master fetch added none.
+              if (!evidence.provenLanguageCodes.length && entry.languageProven) {
+                evidence.languageProven = true;
+                evidence.provenLanguageCodes =
+                  entry.provenLanguageCodes ?? [];
+                evidence.languageContradicted = false;
+              }
+              if (!entry.language?.trim() && !evidence.dubOptions.length) {
                 return null;
               }
-              return entry;
+              return { ...entry, ...evidence };
             }),
           );
           return checked.filter((c): c is StreamflixSource => c != null);
@@ -2331,11 +2382,11 @@ const probeLanguageDubs = async (
       );
       for (const r of settled) {
         if (r.status === 'fulfilled' && r.value.length) {
-          verified.push(...r.value);
+          alive.push(...r.value);
         }
       }
     }
-    return flattenAlternates(verified);
+    return flattenAlternates(alive);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);

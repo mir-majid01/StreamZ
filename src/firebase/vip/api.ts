@@ -77,6 +77,11 @@ export interface VipCatalogConfig {
   title: string;
   telegramChannels: string[];
   teraboxLinks: string[];
+  /** Why the lists may be empty: doc read ok / doc absent / Firebase off. */
+  docState?: 'ok' | 'doc-missing' | 'firebase-off';
+  /** Raw list lengths before readableList filtering, for diagnostics. */
+  telegramRawCount?: number;
+  teraboxRawCount?: number;
 }
 
 interface CachedVipRecord {
@@ -333,6 +338,9 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
       title: 'VIP Streams',
       telegramChannels: [],
       teraboxLinks: [],
+      docState: 'firebase-off',
+      telegramRawCount: 0,
+      teraboxRawCount: 0,
     };
   }
   const db = getFirestore();
@@ -359,6 +367,9 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
       title: 'VIP Streams',
       telegramChannels: [],
       teraboxLinks: [],
+      docState: 'doc-missing',
+      telegramRawCount: 0,
+      teraboxRawCount: 0,
     };
   }
   const data = asRecord(snap.data());
@@ -369,5 +380,8 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
     title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'VIP Streams',
     telegramChannels: readableList(data.telegramChannels),
     teraboxLinks: readableList(data.teraboxLinks),
+    docState: 'ok',
+    telegramRawCount: Array.isArray(data.telegramChannels) ? data.telegramChannels.length : 0,
+    teraboxRawCount: Array.isArray(data.teraboxLinks) ? data.teraboxLinks.length : 0,
   };
 }
