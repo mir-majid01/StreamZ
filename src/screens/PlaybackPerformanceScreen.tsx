@@ -1,6 +1,6 @@
 import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, Cpu, RotateCcw } from 'lucide-react-native';
+import { ArrowLeft, Cpu, FlaskConical, RotateCcw } from 'lucide-react-native';
 import { Box } from '@/components/ui/box';
 import { VStack } from '@/components/ui/vstack';
 import { HStack } from '@/components/ui/hstack';
@@ -18,6 +18,7 @@ import {
   MIN_FORWARD_BUFFER_SECONDS,
   formatMemoryGb,
 } from '@/src/utils/deviceRecommendations';
+import { HLS_TEST_ASSETS } from '@/src/utils/hlsTestAssets';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
 const formatSeconds = (seconds: number): string => {
@@ -255,6 +256,61 @@ export const PlaybackPerformanceScreen = () => {
             <ButtonIcon as={RotateCcw} />
             <ButtonText>Reset to recommended</ButtonText>
           </Button>
+
+          {/* Phase 1 verification. The playback-integrity claims this branch
+              makes — startup, audio renditions, subtitles, quality tiers — have
+              to be observable against a stream nobody can change under us.
+              These are the published reference playlists, opened through the
+              app's own player path, so a claim can be re-checked at will. */}
+          <VStack space="sm" className="pt-4">
+            <HStack space="xs" className="items-center">
+              <Icon as={FlaskConical} size="sm" className="text-muted-foreground" />
+              <Text className="text-muted-foreground">Verification streams</Text>
+            </HStack>
+            <Text size="sm" className="text-muted-foreground">
+              Public reference playlists with known audio, subtitle and quality
+              renditions. Playing one exercises the same player, audio picker and
+              subtitle path as a normal title — with a manifest that cannot change
+              between runs. Nothing here contacts a scraper.
+            </Text>
+            <VStack space="sm" className="mt-2">
+              {HLS_TEST_ASSETS.map((asset) => (
+                <VStack key={asset.id} space="xs" className="rounded-lg bg-card p-3">
+                  <Text size="sm" className="text-foreground">
+                    {asset.title}
+                  </Text>
+                  <Text size="xs" className="text-muted-foreground">
+                    Proves: {asset.proves}
+                  </Text>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="mt-1 self-start"
+                    onPress={() =>
+                      navigation.navigate('Player', {
+                        // A synthetic item: these assets are not a catalogue
+                        // title, and pretending they are (seasons, resume
+                        // points, history rows) would be worse than saying so.
+                        item: {
+                          id: -1,
+                          title: asset.title,
+                          overview: 'Controlled HLS verification stream.',
+                          poster_path: null,
+                          backdrop_path: null,
+                          media_type: 'movie',
+                        },
+                        title: asset.title,
+                        videoUrl: asset.url,
+                        directPlayback: true,
+                      })
+                    }
+                  >
+                    <ButtonText>Play and verify</ButtonText>
+                  </Button>
+                </VStack>
+              ))}
+            </VStack>
+          </VStack>
         </VStack>
       </ScrollView>
     </Box>
