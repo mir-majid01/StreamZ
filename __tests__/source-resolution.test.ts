@@ -454,8 +454,11 @@ describe('StreamflixService resilience and negative caching', () => {
   it('keeps automatic failover session-scoped without overwriting the saved server', () => {
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('if (opts?.persist) setActive(id);');
-    expect(player).toContain('switchToServer(id, resumeFromSeconds, { persist: true });');
-    expect(player).toContain('switchToServer(next.id, resumeFromSeconds);');
+    expect(player).toContain(
+      "switchToServer(id, resumeFromSeconds, {\n        persist: true,\n        reason: 'user_server_switch',\n      });",
+    );
+    // Automatic failover moves the session only — never `setActive`.
+    expect(player).toContain("reason: 'automatic_failover',");
     expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 6');
   });
 
@@ -578,7 +581,11 @@ describe('first-contact deadline', () => {
     // The stale-work guards and the resolution idempotency survived the rewrite.
     expect(source).toContain('if (cancelled || resolvedRef.current) return;');
     expect(source).toContain("if (outcome === 'stop') return;");
-    expect(source).toContain('if (resolvedRef.current || source || noSource || waitingForHost) return;');
+    // A pending handoff is the one case where the effect must run while a
+    // source is still mounted on purpose (audit finding A3).
+    expect(source).toContain(
+      "if (handoff.status !== 'pending' && (resolvedRef.current || source)) return;",
+    );
   });
 });
 

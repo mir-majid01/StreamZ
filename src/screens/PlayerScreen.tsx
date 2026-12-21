@@ -48,6 +48,14 @@ import {
 import { reportIssueNow } from '@/src/services/IssueReportingService';
 import { TMDBService } from '@/src/services/TMDBService';
 import { buildEmbedUrl } from '@/src/utils/streamUrl';
+import {
+  abandonHandoff,
+  beginHandoff,
+  commitHandoff,
+  initialHandoff,
+  type HandoffReason,
+  type HandoffState,
+} from '@/src/utils/playbackHandoff';
 import { playbackHeadersFor } from '@/src/services/playbackHeaders';
 import {
   STREAMFLIX_SERVER_ID,
@@ -421,6 +429,35 @@ export const PlayerScreen = ({
    */
   const resolutionInFlightRef = useRef(false);
   /**
+   * Playback handoff tracking (audit finding A3).
+   *
+   * `beginHandoff`/`abandonHandoff`/`commitHandoff` record which server is
+   * *attempted* versus which is *playing*, so a switch — manual or automatic —
+   * never blanks the screen before a replacement is known to be mountable, and
+   * a failed attempt can restore the previous playback instead of stranding the
+   * user on the "no video" state.
+   */
+  const [handoff, setHandoff] = useState<HandoffState>(() => initialHandoff(null));
+  /**
+   * The last source that actually mounted, kept while a replacement resolves.
+   * Restored verbatim on abandon, so recovery needs no second scrape.
+   */
+  const retainedSourceRef = useRef<ReactVideoSource | null>(null);
+  const retainedServerIdRef = useRef<string | null>(null);
+  /**
+   * The most recent committed source, consulted by every abort path. Distinct
+   * from `source` (state, re-rendered) because callbacks read it synchronously
+   * inside the same tick as the failure that aborted an attempt.
+   */
+  const committedSourceRef = useRef<ReactVideoSource | null>(null);
+  /**
+   * Bumped every time `finish` commits a source. `PlayerCore` is keyed on this
+   * instead of on the active server/source ids, so starting a switch no longer
+   * remounts the player with the *old* stream (which restarted it mid-scene) —
+   * only a genuinely new source remounts.
+   */
+  const [mountSerial, setMountSerial] = useState(0);
+  /**
    * True only once the native player has reported a real load for the source it
    * was mounted with. A URL from a host is not playback, and this is what keeps
    * those two facts apart in the UI and in the startup watchdog below.
@@ -538,7 +575,18 @@ export const PlayerScreen = ({
       resolutionInFlightRef.current = true;
       resolvedRef.current = true;
       markPlayback('resolution_done');
+      // A resolved source is only now safe to mount; until this point the
+      // previous stream kept playing (see `switchToServer`). Record it as the
+      // committed source so an interrupted retry can be rolled back to it.
+      committedSourceRef.current = s;
+      retainedSourceRef.current = s;
       setSource(s);
+      setMountSerial((n) => n + 1);
+      const target = activeServerRef.current?.id ?? null;
+      if (target) {
+        retainedServerIdRef.current = target;
+        setHandoff((prev) => commitHandoff(prev, target));
+      }
     },
     [],
   );
@@ -787,8 +835,22 @@ export const PlayerScreen = ({
   // Shared by manual server switching (Settings > Server, in-player) and
   // automatic failover below: resets resolution state and points this Player
   // session at a different server, re-arming resolution against it.
+  //
+  // The mounted source is deliberately NOT cleared here. Clearing it unmounted
+  // `PlayerCore` and left a black screen while the replacement resolved — and
+  // if that attempt then found nothing, the user lost the playback they had
+  // (audit finding A3). The old source keeps playing until `finish` commits the
+  // replacement; `abandonReplacement` puts it back if nothing arrives.
   const switchToServer = useCallback(
-    (id: string, resumeFromSeconds: number, opts?: { persist?: boolean }) => {
+    (
+      id: string,
+      resumeFromSeconds: number,
+      opts?: {
+        persist?: boolean;
+        reason?: HandoffReason;
+        retainPlaying?: boolean;
+      },
+    ) => {
       if (opts?.persist) setActive(id);
       setSessionServerId(id);
       listedCacheRef.current = null;
@@ -803,10 +865,23 @@ export const PlayerScreen = ({
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
       resolvedRef.current = false;
-      setSource(null);
+      // Keep whatever is on screen while the new server proves it has a stream.
+      if (opts?.retainPlaying === false) {
+        retainedSourceRef.current = null;
+        retainedServerIdRef.current = null;
+        committedSourceRef.current = null;
+        setSource(null);
+      }
       setNoSource(false);
       setDebugStreamFound(false);
       setEffectiveResumeFrom(resumeFromSeconds);
+      setHandoff((prev) =>
+        beginHandoff(prev, {
+          serverId: id,
+          reason: opts?.reason ?? 'user_server_switch',
+          retainPlaying: opts?.retainPlaying,
+        }),
+      );
     },
     [setActive],
   );
@@ -819,9 +894,60 @@ export const PlayerScreen = ({
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       setLastFailure(null);
-      switchToServer(id, resumeFromSeconds, { persist: true });
+      switchToServer(id, resumeFromSeconds, {
+        persist: true,
+        reason: 'user_server_switch',
+      });
     },
     [activeServer.id, switchToServer],
+  );
+
+  /**
+   * No replacement arrived for the pending handoff.
+   *
+   * If something was still mounted (or had been), restore it and cancel the
+   * failure entirely: the user keeps watching what they had, and the server
+   * selection goes back to the server that is actually playing rather than
+   * silently claiming the failed target. Only a session with no prior playback
+   * at all falls through to the "no video" state.
+   */
+  const abandonReplacement = useCallback(
+    (extraTriedIds: readonly string[] = []) => {
+      const retained = retainedSourceRef.current ?? committedSourceRef.current;
+      const retainedServerId = retainedServerIdRef.current;
+      const next = abandonHandoff(handoff);
+      if (retained && handoff.status === 'pending') {
+        committedSourceRef.current = retained;
+        if (retainedServerId) {
+          setSessionServerId(retainedServerId);
+        }
+        resolvedRef.current = true;
+        setNoSource(false);
+        setHandoff({
+          status: 'abandoned',
+          playingServerId: retainedServerId,
+          attemptingServerId: retainedServerId,
+          reason: handoff.reason,
+        });
+        toast.show({
+          placement: 'top',
+          duration: 4000,
+          render: ({ id }) => (
+            <Toast nativeID={id} action="warning" variant="solid">
+              <ToastTitle>Kept the stream that was playing</ToastTitle>
+              <ToastDescription>
+                No other source could be started for this title.
+              </ToastDescription>
+            </Toast>
+          ),
+        });
+        return;
+      }
+      setHandoff(next);
+      setNoSource(true);
+      void extraTriedIds;
+    },
+    [handoff, toast],
   );
 
   // Failure-driven: mark the current server (or failed batch) as tried and move
@@ -830,7 +956,7 @@ export const PlayerScreen = ({
   const tryNextServer = useCallback(
     (resumeFromSeconds: number, extraTriedIds: readonly string[] = []) => {
       if (!smartPlayEnabled) {
-        setNoSource(true);
+        abandonReplacement(extraTriedIds);
         return;
       }
       const updated = new Set(triedServerIds).add(activeServer.id);
@@ -838,10 +964,12 @@ export const PlayerScreen = ({
       const next = servers.find((s) => !updated.has(s.id));
       setTriedServerIds(updated);
       if (!next) {
-        setNoSource(true);
+        abandonReplacement(extraTriedIds);
         return;
       }
-      switchToServer(next.id, resumeFromSeconds);
+      switchToServer(next.id, resumeFromSeconds, {
+        reason: 'automatic_failover',
+      });
     },
     [
       smartPlayEnabled,
@@ -849,6 +977,7 @@ export const PlayerScreen = ({
       activeServer.id,
       triedServerIds,
       switchToServer,
+      abandonReplacement,
     ],
   );
 
@@ -1014,7 +1143,11 @@ export const PlayerScreen = ({
   useEffect(() => {
     if (!gateAuthorized) return;
     if (playingDownloaded) return;
-    if (resolvedRef.current || source || noSource || waitingForHost) return;
+    if (noSource || waitingForHost) return;
+    // A pending handoff must resolve even though the previous stream is still
+    // mounted on purpose (audit finding A3). Everything else — a committed
+    // source on screen, a settled failure, a party guest — still waits.
+    if (handoff.status !== 'pending' && (resolvedRef.current || source)) return;
     if (!activeServer.id) {
       if (serversLoaded) setNoSource(true);
       return;
@@ -1030,7 +1163,9 @@ export const PlayerScreen = ({
       // results from a stale attempt (started by a previous effect run).
       const attemptEpoch = resolutionAttemptEpochRef.current + 1;
       resolutionAttemptEpochRef.current = attemptEpoch;
-      if (resolutionInFlightRef.current) return;
+      // A new attempt supersedes any epoch the mutex was holding for a previous
+      // one; failing over must not be blocked by the attempt it replaces.
+      resolutionInFlightRef.current = false;
       resolutionInFlightRef.current = true;
 
       // Bounded wait for the IMDb enrichment the listing call can use. The
@@ -1612,9 +1747,19 @@ export const PlayerScreen = ({
         }
         setPreferredStreamflixSourceId(id);
         resolvedRef.current = false;
-        setSource(null);
+        // Keep the current stream on screen until this source resolves (A3);
+        // `playResolvedSource` then commits the replacement.
+        const targetServerId = usingStreamflix || usingFlixquest
+          ? activeServer.id
+          : (servers.find(isStreamflixServer)?.id ?? STREAMFLIX_SERVER_ID);
         setNoSource(false);
         setEffectiveResumeFrom(resumeFromSeconds);
+        setHandoff((prev) =>
+          beginHandoff(prev, {
+            serverId: targetServerId,
+            reason: opts?.failover ? 'automatic_failover' : 'user_source_switch',
+          }),
+        );
       };
 
       const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
@@ -1850,6 +1995,10 @@ export const PlayerScreen = ({
         (s) => s.id === activeStreamflixSourceId,
       );
       setLastFailure({ label: failing?.name ?? null, reason });
+      // The source that just failed is no longer a rollback candidate: keeping
+      // it would "recover" onto the stream the player just rejected.
+      committedSourceRef.current = null;
+      retainedSourceRef.current = null;
       if (
         smartPlayEnabled &&
         usingRestResolver &&
@@ -1934,6 +2083,9 @@ export const PlayerScreen = ({
       setSkipQualityPinForSourceId(activeStreamflixSourceId);
       setEffectiveResumeFrom(resumeFrom);
       setQualityRetryNonce((n) => n + 1);
+      // Remount the SAME committed source on adaptive quality. The player key
+      // tracks committed sources, so the retry has to ask for the remount now.
+      setMountSerial((n) => n + 1);
     },
     [activeStreamflixSourceId, toast],
   );
@@ -2254,9 +2406,14 @@ export const PlayerScreen = ({
     setExtractorSubtitles([]);
     setLastFailure(null);
     resolvedRef.current = false;
+    // A retry is a fresh target-independent attempt: nothing is playing any more.
+    retainedSourceRef.current = null;
+    retainedServerIdRef.current = null;
+    committedSourceRef.current = null;
     setSource(null);
     setNoSource(false);
     setDebugStreamFound(false);
+    setHandoff(initialHandoff(null));
   }, [resetTriedStreamflix]);
 
   // Switch to a different episode without recreating the whole player screen:
@@ -2279,6 +2436,11 @@ export const PlayerScreen = ({
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
       resolvedRef.current = false;
+      // Different episode: the old picture is no longer meaningful, so it is
+      // dropped rather than kept as a rollback target (unlike a server switch).
+      retainedSourceRef.current = null;
+      retainedServerIdRef.current = null;
+      committedSourceRef.current = null;
       setSource(null);
       setNoSource(false);
       setDebugStreamFound(false);
@@ -2287,6 +2449,7 @@ export const PlayerScreen = ({
       setEpisode(nextEpisode);
       setTitle(`${getTitle(item)} — ${ep.name}`);
       setSubtitle(`S${nextSeason} E${nextEpisode}`);
+      setHandoff(initialHandoff(null));
       if (role === 'host') {
         send({ type: 'episode', season: nextSeason, episode: nextEpisode });
       }
@@ -2310,6 +2473,9 @@ export const PlayerScreen = ({
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
       resolvedRef.current = false;
+      retainedSourceRef.current = null;
+      retainedServerIdRef.current = null;
+      committedSourceRef.current = null;
       setSource(null);
       setNoSource(false);
       setDebugStreamFound(false);
@@ -2318,6 +2484,7 @@ export const PlayerScreen = ({
       setEpisode(nextEpisode);
       setTitle(`${getTitle(item)} — S${nextSeason} E${nextEpisode}`);
       setSubtitle(`S${nextSeason} E${nextEpisode}`);
+      setHandoff(initialHandoff(null));
     },
     [item, season, episode, resetTriedStreamflix],
   );
@@ -2336,10 +2503,14 @@ export const PlayerScreen = ({
     setActiveStreamflixSourceId(null);
     setExtractorSubtitles([]);
     resolvedRef.current = false;
+    retainedSourceRef.current = null;
+    retainedServerIdRef.current = null;
+    committedSourceRef.current = null;
     setSource(null);
     setNoSource(false);
     setDebugStreamFound(false);
     setEffectiveResumeFrom(undefined);
+    setHandoff(initialHandoff(null));
   }, [resetTriedStreamflix]);
 
   const applyPartyContent = useCallback(
@@ -2551,13 +2722,13 @@ export const PlayerScreen = ({
   if (source) {
     return (
       <PlayerCore
-        // Server id is included so a switch (manual or automatic failover)
-        // always mounts a fresh `<Video>` against the newly-resolved source
-        // — `source` already transits through `null` on every switch (see
-        // `switchToServer`), but the explicit id keeps this key legible.
-        // The retry nonce remounts the SAME source once on adaptive quality
-        // after a pinned rendition fails (see `handlePinnedQualityFailed`).
-        key={`${type === 'tv' ? `${season}-${episode}` : `movie-${item.id}`}-${activeServer.id}-${activeStreamflixSourceId ?? ''}-${qualityRetryNonce}`}
+        // Keyed on the committed-source serial only. The old key included the
+        // active server and source ids, so *starting* a switch remounted the
+        // player around the stream that was already playing and restarted it
+        // mid-scene (audit finding A3). A new key now happens exactly when
+        // `finish` commits a replacement; the pinned-quality retry still bumps
+        // it through `mountSerial` because that path re-resolves the source.
+        key={`${type === 'tv' ? `${season}-${episode}` : `movie-${item.id}`}-${mountSerial}`}
         source={source}
         title={title}
         subtitle={subtitle}
