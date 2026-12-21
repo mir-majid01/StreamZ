@@ -392,3 +392,103 @@ export function selectProbeFallback<T>(
   }
   return null;
 }
+
+/**
+ * How long a freshly mounted source gets to prove it started (first load
+ * event) before it is written off as timed out and failed over.
+ *
+ * Was 6s, and the timer also reset whenever the failover callback's identity
+ * churned, so the effective window was neither 6s nor predictable: QA111
+ * showed a probe-ok candidate mounted at +8.2s and declared timed out at
+ * +16.8s, and a WebView-extracted mount given a similarly accidental window.
+ * PlayerScreen receives no buffering-progress signal from PlayerCore (only
+ * load confirmation, in-place-retry notices and long-rebuffer reports), so
+ * there is nothing honest to extend patience *with* — 12s flat, armed once
+ * per mount/retry, is the predictable version of the same patience.
+ */
+export const PLAYBACK_STARTUP_BUDGET_MS = 12_000;
+
+/**
+ * Window for an in-place recovery (seek rebuild / alternate-type retry /
+ * pinned-quality remount) to prove itself. Unchanged from the old flat
+ * watchdog budget: recovery starts from a stream that already played, so it
+ * does not earn the cold-start patience above.
+ */
+export const PLAYBACK_RECOVERY_BUDGET_MS = 6_000;
+
+/** Which wait the watchdog is timing; named in diagnostics as `<kind>_timeout`. */
+export type WatchdogKind = 'startup' | 'seek_recovery' | 'mid_playback';
+
+export function watchdogBudgetMs(kind: WatchdogKind): number {
+  return kind === 'startup'
+    ? PLAYBACK_STARTUP_BUDGET_MS
+    : PLAYBACK_RECOVERY_BUDGET_MS;
+}
+
+export function watchdogTimeoutDetail(kind: WatchdogKind): string {
+  return `${kind}_timeout`;
+}
+
+/**
+ * Classify a watchdog arming. A fresh mount is `startup` even when it is a
+ * failover replacement; an in-place retry is `seek_recovery` when PlayerCore
+ * says the rebuild was seek-shaped, else `mid_playback` when playback had
+ * already been confirmed for this source, else still `startup` (the stream
+ * never proved itself, whatever the retry was for).
+ */
+export function classifyWatchdogKind(input: {
+  retryDetail?: string | null;
+  hadConfirmedPlayback: boolean;
+}): WatchdogKind {
+  if (input.retryDetail && /seek-recovery/i.test(input.retryDetail)) {
+    return 'seek_recovery';
+  }
+  if (input.retryDetail && input.hadConfirmedPlayback) return 'mid_playback';
+  return 'startup';
+}
+
+/**
+ * Overall wall-clock cap for one automatic failover chain, from its first
+ * resolution attempt. Per-server selection deadlines (25s), WebView scrape
+ * timeouts (16s) and startup watchdogs compound across servers: QA111 ran
+ * +48.2s before "no servers left", re-racing servers that had already
+ * failed. Past this cap the chain stops failing over and settles on the
+ * no-source screen (diagnostics detail `total_deadline`); a manual retry,
+ * episode/server/source pick, or a confirmed playback resets the chain.
+ * 45s still leaves room for a full REST selection + one WebView race, or
+ * two WebView races + a startup window, before giving up.
+ */
+export const TOTAL_RESOLUTION_DEADLINE_MS = 45_000;
+
+export function remainingTotalBudgetMs(
+  chainStartedAtMs: number | null,
+  nowMs: number,
+  deadlineMs: number = TOTAL_RESOLUTION_DEADLINE_MS,
+): number {
+  if (chainStartedAtMs == null) return deadlineMs;
+  return Math.max(0, deadlineMs - (nowMs - chainStartedAtMs));
+}
+
+export function totalDeadlineExceeded(
+  chainStartedAtMs: number | null,
+  nowMs: number,
+  deadlineMs: number = TOTAL_RESOLUTION_DEADLINE_MS,
+): boolean {
+  return (
+    chainStartedAtMs != null &&
+    remainingTotalBudgetMs(chainStartedAtMs, nowMs, deadlineMs) <= 0
+  );
+}
+
+/**
+ * WebView servers that already raced in this chain are never re-raced:
+ * they scraped concurrently with the winner, so a later batch containing
+ * them again (QA111: VidFast raced, lost, then raced again after the
+ * winner timed out) only re-spends the scrape timeout on a known answer.
+ */
+export function excludeAlreadyRaced<T extends { id: string }>(
+  servers: readonly T[],
+  racedIds: ReadonlySet<string>,
+): T[] {
+  return servers.filter((s) => !racedIds.has(s.id));
+}

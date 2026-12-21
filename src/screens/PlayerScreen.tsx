@@ -105,6 +105,12 @@ import {
   remainingSelectionBudgetMs,
   selectProbeFallback,
   selectionDeadlineExceeded,
+  classifyWatchdogKind,
+  excludeAlreadyRaced,
+  totalDeadlineExceeded,
+  watchdogBudgetMs,
+  watchdogTimeoutDetail,
+  type WatchdogKind,
   type BatchCandidateOutcome,
   type FailureReason,
 } from '@/src/utils/sourceResolution';
@@ -173,14 +179,6 @@ const LIST_SOURCES_BUDGET_MS = 12_000;
 
 /** Width of the developer-only `ServerLoadingSideNav` rail, so text can dodge it. */
 const DEV_NAV_RAIL_WIDTH = 256;
-
-/**
- * How long to wait after a URL is handed to the player for the player to prove
- * it started. A host that returns a URL but never delivers a playable stream
- * can leave the native player in `loading` forever without ever firing an
- * error, and nothing else would fail over.
- */
-const PLAYBACK_STARTUP_BUDGET_MS = 6_000;
 
 /** Cap per-server WebView scrape wait while Smart Play is cycling servers. */
 const SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS = 16;
@@ -438,6 +436,13 @@ export const PlayerScreen = ({
   // Bumped when PlayerCore recovers in place, to re-arm the startup
   // watchdog for the rebuilt source instead of burning the candidate.
   const [playbackRetryNonce, setPlaybackRetryNonce] = useState(0);
+  // Which wait the startup watchdog is timing (startup vs seek-recovery vs
+  // mid-playback), and whether it is armed at all. Armed on mount/retry,
+  // disarmed by a real load confirmation — identity churn of the failover
+  // callback must never reset the timer (QA111).
+  const watchdogKindRef = useRef<WatchdogKind>('startup');
+  const [watchdogArmed, setWatchdogArmed] = useState(false);
+  const playbackConfirmedRef = useRef(false);
   const [diagnosticsCount, setDiagnosticsCount] = useState(0);
   const recordAttempt = useCallback((input: PlaybackAttemptInput) => {
     attemptLogRef.current.record(input);
@@ -644,6 +649,54 @@ export const PlayerScreen = ({
   const TRUNCATED_FAILOVER_LIMIT = 2;
   const [truncatedFailoverCount, setTruncatedFailoverCount] = useState(0);
 
+  // --- Automatic failover chain bookkeeping (Batch 8) -----------------------
+  // One chain = first resolution attempt -> confirmed playback / no-source.
+  // The total deadline caps the whole chain (see TOTAL_RESOLUTION_DEADLINE_MS);
+  // manual retry/episode/server/source picks and confirmed playback reset it.
+  const resolutionChainStartedAtRef = useRef<number | null>(null);
+  // WebView servers that already raced in this chain: never re-raced, and
+  // treated as tried when picking the next failover server.
+  const racedWebviewIdsRef = useRef<Set<string>>(new Set());
+  // WebView servers already recorded as `webview-listed` this chain.
+  const listedWebviewIdsRef = useRef<Set<string>>(new Set());
+  const beginResolutionChain = useCallback(() => {
+    if (resolutionChainStartedAtRef.current == null) {
+      resolutionChainStartedAtRef.current = Date.now();
+    }
+  }, []);
+  const resetResolutionChain = useCallback(() => {
+    resolutionChainStartedAtRef.current = null;
+    racedWebviewIdsRef.current = new Set();
+    listedWebviewIdsRef.current = new Set();
+  }, []);
+  const totalDeadlineExceededNow = useCallback(
+    () =>
+      totalDeadlineExceeded(resolutionChainStartedAtRef.current, Date.now()),
+    [],
+  );
+  // Past the total cap: stop failing over and settle on no-source. The
+  // mounted-but-unproven source is dropped too, or `if (source)` would keep
+  // rendering the dead player over the failure screen. Callers with a
+  // retained, previously-playing source restore it instead (abandonReplacement).
+  const stopForTotalDeadline = useCallback(
+    (serverName?: string | null) => {
+      const startedAt = resolutionChainStartedAtRef.current;
+      recordAttempt({
+        server: serverName ?? activeServerRef.current?.name,
+        outcome: 'total-deadline',
+        detail: 'total_deadline',
+        durationMs: startedAt != null ? Date.now() - startedAt : undefined,
+      });
+      committedSourceRef.current = null;
+      retainedSourceRef.current = null;
+      retainedServerIdRef.current = null;
+      resolvedRef.current = false;
+      setSource(null);
+      setNoSource(true);
+    },
+    [recordAttempt],
+  );
+
   // Best-effort IMDb id lookup for the current item — fills a playback
   // server's `{imdbId}` URL placeholder, if its pattern uses one. Swallow
   // errors; servers that don't need it are unaffected by a missing value.
@@ -752,6 +805,8 @@ export const PlayerScreen = ({
   // Resetting here covers all of those without touching each reset site.
   useEffect(() => {
     setPlaybackConfirmed(false);
+    playbackConfirmedRef.current = false;
+    watchdogKindRef.current = 'startup';
   }, [source]);
 
   const publishHostSource = useCallback(
@@ -972,6 +1027,17 @@ export const PlayerScreen = ({
         return;
       }
       if (resolvedRef.current) return;
+      // The extracted URL mounts unprobed (no probe verdict exists for a
+      // WebView scrape); record it host-only so diagnostics show which
+      // server won the race and that nothing verified the stream.
+      beginResolutionChain();
+      racedWebviewIdsRef.current.add(winningServer.id);
+      recordAttempt({
+        server: winningServer.name,
+        uri: url,
+        outcome: 'webview-extracted-mount',
+        detail: 'unprobed',
+      });
       if (winningServer.id !== activeServer.id) {
         setSessionServerId(winningServer.id);
       }
@@ -990,7 +1056,14 @@ export const PlayerScreen = ({
       });
       publishHostSource(url);
     },
-    [finish, activeServer, scraperDebugEnabled, publishHostSource],
+    [
+      finish,
+      activeServer,
+      scraperDebugEnabled,
+      publishHostSource,
+      beginResolutionChain,
+      recordAttempt,
+    ],
   );
 
   // Shared by manual server switching (Settings > Server, in-player) and
@@ -1053,6 +1126,7 @@ export const PlayerScreen = ({
     (id: string, resumeFromSeconds: number) => {
       if (id === activeServer.id) return;
       explicitServerPickRef.current = true;
+      resetResolutionChain();
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       setLastFailure(null);
@@ -1061,7 +1135,7 @@ export const PlayerScreen = ({
         reason: 'user_server_switch',
       });
     },
-    [activeServer.id, switchToServer],
+    [activeServer.id, switchToServer, resetResolutionChain],
   );
 
   /**
@@ -1125,8 +1199,23 @@ export const PlayerScreen = ({
         abandonReplacement(extraTriedIds);
         return;
       }
+      beginResolutionChain();
+      if (totalDeadlineExceededNow()) {
+        // Chain cap reached: no more failover. A retained stream that was
+        // actually playing is restored; otherwise settle on no-source.
+        if (retainedSourceRef.current && handoff.status === 'pending') {
+          abandonReplacement(extraTriedIds);
+        } else {
+          stopForTotalDeadline(activeServer.name);
+        }
+        return;
+      }
       const updated = new Set(triedServerIds).add(activeServer.id);
       for (const extraId of extraTriedIds) updated.add(extraId);
+      // Servers that already raced in a WebView batch are tried, even if
+      // only the winner was ever marked: re-racing them re-spends the
+      // scrape timeout on a known answer.
+      for (const racedId of racedWebviewIdsRef.current) updated.add(racedId);
       const next = orderServersForAnime(servers, isAnime === true).find(
         (s) => !updated.has(s.id),
       );
@@ -1158,6 +1247,10 @@ export const PlayerScreen = ({
       abandonReplacement,
       isAnime,
       recordAttempt,
+      beginResolutionChain,
+      totalDeadlineExceededNow,
+      stopForTotalDeadline,
+      handoff.status,
     ],
   );
 
@@ -1354,6 +1447,11 @@ export const PlayerScreen = ({
     const currentServer = activeServerRef.current;
     const currentItem = itemRef.current;
     const run = async () => {
+      beginResolutionChain();
+      if (totalDeadlineExceededNow()) {
+        stopForTotalDeadline(currentServer.name);
+        return;
+      }
       // Capture the epoch at the start of this attempt so finish() can reject
       // results from a stale attempt (started by a previous effect run).
       const attemptEpoch = resolutionAttemptEpochRef.current + 1;
@@ -1583,19 +1681,27 @@ export const PlayerScreen = ({
           if (cancelled || resolvedRef.current) return 'stop';
           setTryingStreamflixSource({ id: candidate.id, name: candidate.name });
           let resolved: StreamflixSource | null;
+          let extractReason: string | null = null;
+          let extractHttpStatus: number | null = null;
+          const extractStartedAt = Date.now();
           try {
-            resolved = usingFlixquest
-              ? candidate
-              : await withinBudget(
-                  (budgetSignal) =>
-                    StreamflixService.resolveSource(
-                      candidate,
-                      budgetSignal,
-                      imdbIdForListingRef.current,
-                    ),
-                  Math.max(1, Math.min(budgetMs, selectionRemainingMs())),
-                  signal ?? effectController.signal,
-                );
+            if (usingFlixquest) {
+              resolved = candidate;
+            } else {
+              const outcome = await withinBudget(
+                (budgetSignal) =>
+                  StreamflixService.resolveSourceWithReason(
+                    candidate,
+                    budgetSignal,
+                    imdbIdForListingRef.current,
+                  ),
+                Math.max(1, Math.min(budgetMs, selectionRemainingMs())),
+                signal ?? effectController.signal,
+              );
+              resolved = outcome.source;
+              extractReason = outcome.reason;
+              extractHttpStatus = outcome.httpStatus;
+            }
           } catch (error) {
             if (cancelled || resolvedRef.current) return 'stop';
             // Anything other than running out of budget keeps failing over at
@@ -1670,6 +1776,9 @@ export const PlayerScreen = ({
             extractor: candidate.extractor,
             sourceName: candidate.name,
             outcome: 'extract-miss',
+            detail: extractReason ?? undefined,
+            httpStatus: extractHttpStatus,
+            durationMs: Date.now() - extractStartedAt,
           });
           markTriedStreamflixRef.current(candidate.id);
           return 'next';
@@ -1691,6 +1800,7 @@ export const PlayerScreen = ({
 
         while (cursor < order.length) {
           if (cancelled || resolvedRef.current) return;
+          if (totalDeadlineExceededNow()) break;
           if (selectionDeadlineExceeded(attemptStartedAt, Date.now())) {
             // Bounded selection: stop probing, fall through to the best
             // unverified direct fallback or server failover below.
@@ -1832,6 +1942,17 @@ export const PlayerScreen = ({
             timedOutExtractors.has(current.extractor) ||
             StreamflixService.isExtractorUnavailable(current.extractor)
           ) {
+            // Was silent: diagnostics showed candidates vanishing with no
+            // attempt line. Name the skip and why.
+            recordAttempt({
+              server: currentServer.name,
+              extractor: current.extractor,
+              sourceName: current.name,
+              outcome: 'skipped_unavailable',
+              detail: timedOutExtractors.has(current.extractor)
+                ? 'extractor_timed_out'
+                : 'extractor_unavailable',
+            });
             markTriedStreamflixRef.current(current.id);
             cursor += 1;
             continue;
@@ -1895,10 +2016,11 @@ export const PlayerScreen = ({
               candidate,
               batchSignal,
             ): Promise<BatchCandidateOutcome<StreamflixSource>> => {
+              const extractStartedAt = Date.now();
               try {
-                const resolved = await withinBudget(
+                const outcome = await withinBudget(
                   (budgetSignal) =>
-                    StreamflixService.resolveSource(
+                    StreamflixService.resolveSourceWithReason(
                       candidate,
                       budgetSignal,
                       imdbIdForListingRef.current,
@@ -1922,12 +2044,16 @@ export const PlayerScreen = ({
                   ),
                   batchSignal,
                 );
+                const resolved = outcome.source;
                 if (!resolved?.uri) {
                   recordAttempt({
                     server: currentServer.name,
                     extractor: candidate.extractor,
                     sourceName: candidate.name,
                     outcome: 'extract-miss',
+                    detail: outcome.reason ?? undefined,
+                    httpStatus: outcome.httpStatus,
+                    durationMs: Date.now() - extractStartedAt,
                   });
                   return { status: 'miss' };
                 }
@@ -2038,7 +2164,7 @@ export const PlayerScreen = ({
         for (const candidate of selectionDeadlineExceeded(
           attemptStartedAt,
           Date.now(),
-        )
+        ) || totalDeadlineExceededNow()
           ? []
           : owedAPatientTurn.slice(0, PATIENT_RETRY_CANDIDATES)) {
           const outcome = await tryCandidate(
@@ -2068,7 +2194,12 @@ export const PlayerScreen = ({
                   (rankIndexOf.get(a.id) ?? 999) -
                   (rankIndexOf.get(b.id) ?? 999),
               )[0] ?? null);
-        if (chosenFallback && !cancelled && !resolvedRef.current) {
+        if (
+          chosenFallback &&
+          !cancelled &&
+          !resolvedRef.current &&
+          !totalDeadlineExceededNow()
+        ) {
           recordAttempt({
             server: currentServer.name,
             extractor: chosenFallback.extractor,
@@ -2154,6 +2285,9 @@ export const PlayerScreen = ({
     routeAbsoluteEpisode,
     initialSeason,
     initialEpisode,
+    beginResolutionChain,
+    totalDeadlineExceededNow,
+    stopForTotalDeadline,
   ]);
 
   const handleSelectStreamflixSource = useCallback(
@@ -2166,6 +2300,7 @@ export const PlayerScreen = ({
 
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
         if (!opts?.failover) {
+          resetResolutionChain();
           resetTriedStreamflix();
           StreamflixService.resetTransientCaches();
           explicitDubAttemptRef.current = id;
@@ -2309,6 +2444,7 @@ export const PlayerScreen = ({
       privateVault,
       rememberTitleLanguage,
       item.media_type,
+      resetResolutionChain,
     ],
   );
 
@@ -2475,6 +2611,15 @@ export const PlayerScreen = ({
     ) => {
       recordAttempt({ outcome: 'player-error', detail: detail ?? reason });
       recordPlaybackFailover(reason);
+      setWatchdogArmed(false);
+      // A failure after confirmed playback starts a fresh chain (confirmed
+      // playback reset it); a startup failure continues the current one.
+      beginResolutionChain();
+      if (!usingRestResolver) {
+        // WebView winner that mounted then failed/timed out is tried, and
+        // its whole race batch stays excluded via racedWebviewIdsRef.
+        racedWebviewIdsRef.current.add(activeServer.id);
+      }
       // The committed stream failed in the player: drop this target's
       // cross-mount listing so the next mount re-lists instead of replaying
       // candidates that just proved dead. Same-mount failover below still
@@ -2513,6 +2658,22 @@ export const PlayerScreen = ({
       // it would "recover" onto the stream the player just rejected.
       committedSourceRef.current = null;
       retainedSourceRef.current = null;
+      if (smartPlayEnabled && totalDeadlineExceededNow()) {
+        toast.show({
+          placement: 'top',
+          duration: 3200,
+          render: ({ id }) => (
+            <Toast nativeID={id} action="warning" variant="solid">
+              <ToastTitle>This stream could not play</ToastTitle>
+              <ToastDescription>
+                No other source is available for this title.
+              </ToastDescription>
+            </Toast>
+          ),
+        });
+        stopForTotalDeadline(activeServer.name);
+        return;
+      }
       if (
         smartPlayEnabled &&
         usingRestResolver &&
@@ -2583,12 +2744,17 @@ export const PlayerScreen = ({
       toast,
       servers,
       activeServer.id,
+      activeServer.name,
       triedServerIds,
       item.id,
       type,
       season,
       episode,
       isAnime,
+      recordAttempt,
+      beginResolutionChain,
+      totalDeadlineExceededNow,
+      stopForTotalDeadline,
     ],
   );
 
@@ -2619,6 +2785,11 @@ export const PlayerScreen = ({
       });
       setSkipQualityPinForSourceId(activeStreamflixSourceId);
       setEffectiveResumeFrom(resumeFrom);
+      watchdogKindRef.current = classifyWatchdogKind({
+        retryDetail: 'pinned-quality-retry',
+        hadConfirmedPlayback: playbackConfirmedRef.current,
+      });
+      setPlaybackRetryNonce((n) => n + 1);
       setQualityRetryNonce((n) => n + 1);
       // Remount the SAME committed source on adaptive quality. The player key
       // tracks committed sources, so the retry has to ask for the remount now.
@@ -2732,8 +2903,14 @@ export const PlayerScreen = ({
   const handlePlaybackRetry = useCallback(
     (detail: string) => {
       // In-place recovery (seek rebuild / alternate-type retry): log it
-      // and re-arm the startup watchdog for the rebuilt source.
+      // and re-arm the watchdog for the rebuilt source, classified so a
+      // timeout says seek_recovery_timeout / mid_playback_timeout instead
+      // of looking like a cold-start failure.
       recordAttempt({ outcome: 'in-place-retry', detail });
+      watchdogKindRef.current = classifyWatchdogKind({
+        retryDetail: detail,
+        hadConfirmedPlayback: playbackConfirmedRef.current,
+      });
       setPlaybackRetryNonce((n) => n + 1);
     },
     [recordAttempt],
@@ -2741,6 +2918,9 @@ export const PlayerScreen = ({
 
   const handlePlaybackConfirmed = useCallback(() => {
     recordAttempt({ outcome: 'playing' });
+    playbackConfirmedRef.current = true;
+    setWatchdogArmed(false);
+    resetResolutionChain();
     // Remember what actually played this series so the next episode can
     // start from it (ranking boost + session server). Identity only:
     // server/extractor/host, never a URI.
@@ -2794,6 +2974,7 @@ export const PlayerScreen = ({
     item.id,
     activeServer.id,
     source,
+    resetResolutionChain,
   ]);
 
   const handleLongRebuffer = useCallback(
@@ -2921,30 +3102,42 @@ export const PlayerScreen = ({
   // reporting an error — ExoPlayer simply sits in `loading`. Nothing else would
   // ever leave that state, so the attempt gets a bounded window to prove it
   // started before it is written off as timed out and failed over.
+  //
+  // Armed exactly once per mount / in-place retry (source + nonce), disarmed
+  // by a real load confirmation. The failover callback and resume position
+  // are read through refs: their identities churn with failover bookkeeping,
+  // and when they were effect deps every churn restarted the timer, so the
+  // effective window was accidental (QA111). PlayerCore reports no buffering
+  // progress to this screen, so startup patience is a flat
+  // PLAYBACK_STARTUP_BUDGET_MS; seek-recovery/mid-playback windows are the
+  // unchanged recovery budget. The timeout detail names the kind
+  // (startup_timeout / seek_recovery_timeout / mid_playback_timeout).
+  const handlePlaybackFailedRef = useRef(handlePlaybackFailed);
+  handlePlaybackFailedRef.current = handlePlaybackFailed;
+  const effectiveResumeFromRef = useRef(effectiveResumeFrom);
+  effectiveResumeFromRef.current = effectiveResumeFrom;
   useEffect(() => {
-    if (
-      !source ||
-      playingDownloaded ||
-      waitingForHost ||
-      stage === 'playing'
-    ) {
+    if (!source || playingDownloaded || waitingForHost) {
+      setWatchdogArmed(false);
       return;
     }
+    setWatchdogArmed(true);
+  }, [source, playbackRetryNonce, playingDownloaded, waitingForHost]);
+  useEffect(() => {
+    if (!watchdogArmed || !source) return;
+    const kind = watchdogKindRef.current;
     const timer = setTimeout(() => {
-      handlePlaybackFailed(effectiveResumeFrom ?? 0, 'timed_out');
-    }, PLAYBACK_STARTUP_BUDGET_MS);
+      handlePlaybackFailedRef.current(
+        effectiveResumeFromRef.current ?? 0,
+        'timed_out',
+        watchdogTimeoutDetail(kind),
+      );
+    }, watchdogBudgetMs(kind));
     return () => clearTimeout(timer);
-  }, [
-    source,
-    stage,
-    playingDownloaded,
-    waitingForHost,
-    effectiveResumeFrom,
-    handlePlaybackFailed,
-    // An in-place rebuild (seek recovery / alternate-type) restarts the
-    // startup window instead of inheriting the original mount's deadline.
-    playbackRetryNonce,
-  ]);
+    // source+nonce identify the attempt being timed; armed flips on
+    // confirmation/failure. Nothing else may restart this timer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchdogArmed, source, playbackRetryNonce]);
 
   /**
    * The secondary line on the pre-playback screen.
@@ -2991,6 +3184,7 @@ export const PlayerScreen = ({
    * "a clear error with a retry", not an apology the user has to leave.
    */
   const handleRetry = useCallback(() => {
+    resetResolutionChain();
     attemptLogRef.current.reset();
     setDiagnosticsCount(0);
     explicitServerPickRef.current = false;
@@ -3020,7 +3214,7 @@ export const PlayerScreen = ({
     setNoSource(false);
     setDebugStreamFound(false);
     setHandoff(initialHandoff(null));
-  }, [resetTriedStreamflix]);
+  }, [resetTriedStreamflix, resetResolutionChain]);
 
   // Switch to a different episode without recreating the whole player screen:
   // reset the resolved source so `WebViewScraper` re-runs with new params, and
@@ -3045,6 +3239,7 @@ export const PlayerScreen = ({
           ? remembered.serverId
           : null,
       );
+      resetResolutionChain();
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
@@ -3075,13 +3270,14 @@ export const PlayerScreen = ({
         send({ type: 'episode', season: nextSeason, episode: nextEpisode });
       }
     },
-    [item, season, episode, role, send, resetTriedStreamflix, servers],
+    [item, season, episode, role, send, resetTriedStreamflix, servers, resetResolutionChain],
   );
 
   const applyPartyEpisode = useCallback(
     (nextSeason: number, nextEpisode: number) => {
       if (season === nextSeason && episode === nextEpisode) return;
       setSessionServerId(null);
+      resetResolutionChain();
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
@@ -3107,10 +3303,11 @@ export const PlayerScreen = ({
       setSubtitle(`S${nextSeason} E${nextEpisode}`);
       setHandoff(initialHandoff(null));
     },
-    [item, season, episode, resetTriedStreamflix],
+    [item, season, episode, resetTriedStreamflix, resetResolutionChain],
   );
 
   const resetPlaybackForParty = useCallback(() => {
+    resetResolutionChain();
     setSessionServerId(null);
     setTriedServerIds(new Set());
     setTruncatedFailoverCount(0);
@@ -3132,7 +3329,7 @@ export const PlayerScreen = ({
     setDebugStreamFound(false);
     setEffectiveResumeFrom(undefined);
     setHandoff(initialHandoff(null));
-  }, [resetTriedStreamflix]);
+  }, [resetTriedStreamflix, resetResolutionChain]);
 
   const applyPartyContent = useCallback(
     async (content: PartyContent) => {
@@ -3294,11 +3491,14 @@ export const PlayerScreen = ({
     if (!smartPlayEnabled || scraperDebugEnabled) {
       return activeServer.id ? [activeServer] : [];
     }
-    const candidates = servers.filter(
-      (s) =>
-        !triedServerIds.has(s.id) &&
-        !isStreamflixServer(s) &&
-        !isFlixQuestServer(s),
+    const candidates = excludeAlreadyRaced(
+      servers.filter(
+        (s) =>
+          !triedServerIds.has(s.id) &&
+          !isStreamflixServer(s) &&
+          !isFlixQuestServer(s),
+      ),
+      racedWebviewIdsRef.current,
     );
     const ordered = candidates.some((s) => s.id === activeServer.id)
       ? [activeServer, ...candidates.filter((s) => s.id !== activeServer.id)]
@@ -3319,17 +3519,91 @@ export const PlayerScreen = ({
 
   const failedWebviewIdsRef = useRef<Set<string>>(new Set());
   const webviewBatchKey = webviewBatch.map((s) => s.id).join(',');
+  const webviewBatchRef = useRef(webviewBatch);
+  webviewBatchRef.current = webviewBatch;
   useEffect(() => {
     failedWebviewIdsRef.current = new Set();
+    // Only Smart Play race batches are listed/raced; a single explicitly
+    // chosen (or debug/direct) server is not a race and stays re-pickable.
+    if (
+      !smartPlayEnabled ||
+      scraperDebugEnabled ||
+      playingDownloaded ||
+      usingRestResolver ||
+      waitingForHost ||
+      source ||
+      noSource
+    ) {
+      return;
+    }
+    // Record each server entering a race batch once per chain and mark it
+    // raced, so a later batch can never re-race it (QA111). Keyed on the
+    // batch identity string only: callback/object churn must not re-record.
+    for (const srv of webviewBatchRef.current) {
+      if (listedWebviewIdsRef.current.has(srv.id)) continue;
+      listedWebviewIdsRef.current.add(srv.id);
+      racedWebviewIdsRef.current.add(srv.id);
+      beginResolutionChain();
+      recordAttempt({
+        server: srv.name,
+        outcome: 'webview-listed',
+        detail: 'race-batch',
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [webviewBatchKey]);
+
+  // Every untried WebView server already raced (batch excluded them all):
+  // fail over instead of sitting on the loader with nothing scraping.
+  useEffect(() => {
+    if (
+      playingDownloaded ||
+      usingRestResolver ||
+      waitingForHost ||
+      source ||
+      noSource ||
+      !smartPlayEnabled ||
+      scraperDebugEnabled ||
+      webviewBatch.length > 0 ||
+      !activeServer.id
+    ) {
+      return;
+    }
+    const hasUntriedWebview = servers.some(
+      (srv) =>
+        !triedServerIds.has(srv.id) &&
+        !isStreamflixServer(srv) &&
+        !isFlixQuestServer(srv),
+    );
+    if (!hasUntriedWebview) return;
+    onScrapeErrorRef.current([...racedWebviewIdsRef.current]);
+  }, [
+    playingDownloaded,
+    usingRestResolver,
+    waitingForHost,
+    source,
+    noSource,
+    smartPlayEnabled,
+    scraperDebugEnabled,
+    webviewBatch.length,
+    activeServer.id,
+    servers,
+    triedServerIds,
+  ]);
 
   const handleBatchScrapeError = useCallback(
     (serverId: string) => {
+      if (failedWebviewIdsRef.current.has(serverId)) return;
       failedWebviewIdsRef.current.add(serverId);
+      racedWebviewIdsRef.current.add(serverId);
+      recordAttempt({
+        server: servers.find((srv) => srv.id === serverId)?.name ?? serverId,
+        outcome: 'webview-scrape-error',
+      });
       if (failedWebviewIdsRef.current.size < webviewBatch.length) return;
       onScrapeError(webviewBatch.map((s) => s.id));
     },
-    [webviewBatch, onScrapeError],
+    [webviewBatch, onScrapeError, recordAttempt, servers],
   );
 
   /**
