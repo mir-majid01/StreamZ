@@ -30,6 +30,7 @@ import {
 import {
   formatAudioTrackLabel,
   getAudioLanguageLabel,
+  isGenericAudioLabel,
   type AudioTrackOption,
 } from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
@@ -310,9 +311,18 @@ export const PlayerSettingsDrawer = ({
     selectedAudioIndex != null
       ? audioTracks.find((t) => t.index === selectedAudioIndex)
       : undefined;
-  const rawAudioLabel =
-    activeAudioTrack?.label ?? activeSource?.language ?? 'Default';
-  const audioValue = formatAudioTrackLabel(rawAudioLabel);
+  // Proven beats claimed: a playing track the stream declared a language for
+  // names the header outright. With no proven track, the source's language
+  // is only its claim, so it is labelled as one instead of as fact.
+  const provenTrackLabel = (track: AudioTrackOption): string =>
+    track.languageCode && isGenericAudioLabel(track.label)
+      ? getAudioLanguageLabel(track.languageCode)
+      : formatAudioTrackLabel(track.label);
+  const audioValue = activeAudioTrack
+    ? provenTrackLabel(activeAudioTrack)
+    : activeSource?.language?.trim()
+      ? `${formatAudioTrackLabel(activeSource.language)} (claimed)`
+      : 'Default';
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -451,7 +461,11 @@ export const PlayerSettingsDrawer = ({
                 <OptionRow
                   key={s.id}
                   label={s.name}
-                  hint={s.language}
+                  hint={
+                    s.language?.trim()
+                      ? `${formatAudioTrackLabel(s.language)} (claimed)`
+                      : undefined
+                  }
                   active={s.id === activeStreamflixSourceId}
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
@@ -487,8 +501,12 @@ export const PlayerSettingsDrawer = ({
                 {audioTracks.map((track, idx) => (
                   <OptionRow
                     key={track.index}
-                    label={formatAudioTrackLabel(track.label)}
-                    detail={track.quality}
+                    label={provenTrackLabel(track)}
+                    detail={
+                      [track.isDefault ? 'Default' : null, track.quality]
+                        .filter(Boolean)
+                        .join(' · ') || undefined
+                    }
                     active={track.index === selectedAudioIndex}
                     hasTVPreferredFocus={idx === 0 && audioTracks.length > 1}
                     onPress={() => {

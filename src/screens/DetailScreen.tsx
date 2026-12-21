@@ -106,6 +106,7 @@ import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
 import { TitleProvidersSection } from '@/src/components/providers/ProviderBadge';
 import type { StreamingProviderId } from '@/src/config/streamingProviders';
 import { useMyList } from '@/src/hooks/useMyList';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { TMDBService } from '@/src/services/TMDBService';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
@@ -165,6 +166,7 @@ export const DetailScreen = ({
   } = useDetailData(item, region);
   const isAnime = resolveAnimeIdentity(item, routeIsAnime, details);
   const { isInList, toggle } = useMyList();
+  const { getEntry: getWatchHistoryEntry } = useWatchHistory();
   const { servers, activeServer } = useServers();
   const { jobs, enqueue, getJobFor, resume, remove, pause } = useDownloads();
   const { settings: subtitleSettings } = useSubtitleSettings();
@@ -344,6 +346,19 @@ export const DetailScreen = ({
       episode?: number;
       label?: string;
     }) => {
+      // Resume like Home/History do, but only when the history entry is for
+      // the exact target being played: a position from S2E3 must not be
+      // applied to S1E1 (the hero Play target) or to another episode the
+      // user tapped. Completed or zero-position entries start fresh.
+      const entry = getWatchHistoryEntry(item);
+      const resumeFrom =
+        entry &&
+        !entry.completed &&
+        entry.position > 0 &&
+        entry.season === opts?.season &&
+        entry.episode === opts?.episode
+          ? entry.position
+          : undefined;
       navigation.navigate('Player', {
         item,
         title: opts?.label ?? getTitle(item),
@@ -353,11 +368,12 @@ export const DetailScreen = ({
           opts?.season != null && opts?.episode != null
             ? `S${opts.season} E${opts.episode}`
             : undefined,
+        resumeFrom,
         privateVault,
         isAnime,
       });
     },
-    [item, navigation, privateVault, isAnime],
+    [item, navigation, privateVault, isAnime, getWatchHistoryEntry],
   );
 
   const onShare = async () => {
@@ -647,6 +663,9 @@ export const DetailScreen = ({
                       resolved.uri,
                       headers,
                       6500,
+                      // Populate/reuse the manifest cache PlayerCore reads,
+                      // so playback does not re-fetch this master.
+                      { reuseCached: true },
                     );
                     if (!info.ok) return { status: 'miss' };
                     return {
@@ -740,7 +759,9 @@ export const DetailScreen = ({
           /\.m3u8/i.test(stream.videoUrl) ||
           /[?&]type=m3u8\b/i.test(stream.videoUrl);
         const info = looksHls
-          ? await fetchHlsMasterInfo(stream.videoUrl, headers, 6500)
+          ? await fetchHlsMasterInfo(stream.videoUrl, headers, 6500, {
+              reuseCached: true,
+            })
           : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
         if (looksHls && !info.ok) {
           throw new Error('Stream URL is not playable');
@@ -823,7 +844,9 @@ export const DetailScreen = ({
           /\.m3u8/i.test(resolved.uri) ||
           /[?&]type=m3u8\b/i.test(resolved.uri);
         const info = looksHls
-          ? await fetchHlsMasterInfo(resolved.uri, headers, 6500)
+          ? await fetchHlsMasterInfo(resolved.uri, headers, 6500, {
+              reuseCached: true,
+            })
           : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
         if (cancelled) return;
         if (looksHls && !info.ok) {

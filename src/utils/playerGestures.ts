@@ -119,6 +119,34 @@ export const computeHorizontalDragTarget = (params: {
   };
 };
 
+/** Fixed intro skip, matching the common ~85s TV title-sequence length. */
+export const SKIP_INTRO_SECONDS = 85;
+export const SKIP_INTRO_MIN_TIME_SECONDS = 5;
+export const SKIP_INTRO_MAX_TIME_SECONDS = 180;
+export const SKIP_INTRO_MIN_DURATION_SECONDS = 300;
+
+/**
+ * "Skip Intro" is a TV-episode affordance only: shown once the opening
+ * moments have passed (so it never flashes over a cold open the viewer may
+ * want), hidden once the intro window is over, and never for short clips
+ * where an 85s jump would skip a meaningful share of the whole video.
+ * Boundaries are exclusive: exactly 5s/180s/300s does not show it.
+ */
+export const shouldShowSkipIntro = (params: {
+  currentTime: number;
+  duration: number;
+  isTVShow: boolean;
+}): boolean => {
+  const { currentTime, duration, isTVShow } = params;
+  if (!isTVShow) return false;
+  if (!Number.isFinite(currentTime) || !Number.isFinite(duration)) return false;
+  return (
+    currentTime > SKIP_INTRO_MIN_TIME_SECONDS &&
+    currentTime < SKIP_INTRO_MAX_TIME_SECONDS &&
+    duration > SKIP_INTRO_MIN_DURATION_SECONDS
+  );
+};
+
 export const formatSignedSeekOffset = (deltaSeconds: number): string => {
   const rounded = Math.round(deltaSeconds);
   if (rounded === 0) return '0s';

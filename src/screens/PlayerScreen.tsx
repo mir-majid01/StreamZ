@@ -95,6 +95,10 @@ import {
   type FailureReason,
 } from '@/src/utils/sourceResolution';
 import {
+  ResolvedSourceCache,
+  resolvedSourceCacheKey,
+} from '@/src/utils/resolvedSourceCache';
+import {
   formatScoreBreakdown,
   normalizeLanguageTag,
   onDemandSourceType,
@@ -171,6 +175,16 @@ const WEBVIEW_RACE_CONCURRENCY = 6;
  * player for the 15s + 2 retries its own client spends.
  */
 const IMDB_LOOKUP_BUDGET_MS = 2_500;
+
+/**
+ * Candidate listings shared across Player mounts (back out, tap Play again,
+ * failover returning to a server tried moments ago) so the listing call is
+ * not re-run from zero. Module scope is what makes it survive unmount.
+ * Listings only — never a committed/resolved stream — with a 90s TTL, and a
+ * target is invalidated when its resolution or playback fails, so a dead
+ * listing cannot be replayed. See `resolvedSourceCache`.
+ */
+const sharedListingCache = new ResolvedSourceCache<StreamflixSource[]>();
 
 export const PlayerScreen = ({
   route,
@@ -1229,13 +1243,24 @@ export const PlayerScreen = ({
           budgetMs,
           effectController.signal,
         );
+      const targetKey = `${currentServer.id}:${currentItem.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+      const sharedKey = resolvedSourceCacheKey({
+        serverId: currentServer.id,
+        itemId: currentItem.id,
+        type,
+        season,
+        episode,
+        isAnime,
+      });
       try {
         markPlayback('listing_start');
-        const targetKey = `${currentServer.id}:${currentItem.id}:${type}:${season ?? ''}:${episode ?? ''}`;
+        // In-mount listing first (failover/source switch), then the
+        // cross-mount cache. A copy, so in-mount merges into
+        // `listedCacheRef` can never mutate the shared entry.
         const cachedList =
           listedCacheRef.current?.key === targetKey
             ? listedCacheRef.current.sources
-            : null;
+            : (sharedListingCache.get(sharedKey)?.slice() ?? null);
         // Bounded end to end, and bounded *early* too: the listing gets one
         // short first attempt (`FIRST_CONTACT_BUDGET_MS`) so a host that never
         // connects stops costing the whole window, then the screen's full
@@ -1261,6 +1286,12 @@ export const PlayerScreen = ({
         if (cancelled || resolvedRef.current) return;
         markPlayback('listing_done');
         listedCacheRef.current = { key: targetKey, sources: listed };
+        // Populate the cross-mount cache only from a fresh, non-empty
+        // listing: re-setting a cached list would keep extending its TTL,
+        // and an empty listing must never be replayed.
+        if (!cachedList && listed.length > 0) {
+          sharedListingCache.set(sharedKey, listed.slice());
+        }
         // Deterministic best-first order, from `rankSources`: same candidates
         // always produce the same order, whatever order the host returned them
         // in. The stored list *is* the ranked list, so in-player failover and the
@@ -1284,6 +1315,7 @@ export const PlayerScreen = ({
           markPlayback('first_candidate');
         }
         if (!listed.length) {
+          sharedListingCache.invalidate(sharedKey);
           onScrapeErrorRef.current();
           return;
         }
@@ -1459,7 +1491,13 @@ export const PlayerScreen = ({
             ) {
               const outcome = await tryCandidate(
                 current,
-                budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                // Multi-hop extractors (Tooniboy) get their patient budget
+                // on the first attempt; everyone else keeps first-contact.
+                budgetForExtractor(
+                  current.extractor,
+                  0,
+                  RESOLVE_CANDIDATE_BUDGET_MS,
+                ),
                 false,
               );
               if (outcome === 'stop') return;
@@ -1616,7 +1654,17 @@ export const PlayerScreen = ({
                   Math.max(
                     1,
                     Math.min(
-                      budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                      // Tooniboy's search-to-episode-to-embed-to-master chain
+                      // cannot finish inside the 5s first-contact budget;
+                      // give it the patient budget up front instead of
+                      // timing it out and re-running the whole chain on the
+                      // patient turn. The 25s selection deadline still caps
+                      // this via `selectionRemainingMs()`.
+                      budgetForExtractor(
+                        candidate.extractor,
+                        0,
+                        RESOLVE_CANDIDATE_BUDGET_MS,
+                      ),
                       selectionRemainingMs(),
                     ),
                   ),
@@ -1735,6 +1783,10 @@ export const PlayerScreen = ({
             pickUnavailableTitleRef.current(picked),
           );
         }
+        // Every candidate from this listing failed: do not replay the same
+        // listing on the next mount. In-mount failover above already had
+        // its chance via `listedCacheRef`, which this does not touch.
+        sharedListingCache.invalidate(sharedKey);
         onScrapeErrorRef.current();
       } catch (error) {
         // eslint-disable-next-line no-console
@@ -1746,6 +1798,10 @@ export const PlayerScreen = ({
           // is exactly what this screen must stop doing.
           setLastFailure({ label: null, reason: 'timed_out' });
         }
+        // A real failure invalidates the cached listing; a cancellation
+        // (user backed out mid-resolution) must not, or back-and-replay —
+        // the exact case the cache exists for — would always re-list.
+        if (!cancelled) sharedListingCache.invalidate(sharedKey);
         if (!cancelled && !resolvedRef.current) onScrapeErrorRef.current();
       }
     };
@@ -2037,6 +2093,20 @@ export const PlayerScreen = ({
   const handlePlaybackFailed = useCallback(
     (resumeFromSeconds: number, reason: FailureReason = 'error') => {
       recordPlaybackFailover(reason);
+      // The committed stream failed in the player: drop this target's
+      // cross-mount listing so the next mount re-lists instead of replaying
+      // candidates that just proved dead. Same-mount failover below still
+      // walks `listedCacheRef`, so this cannot break it.
+      sharedListingCache.invalidate(
+        resolvedSourceCacheKey({
+          serverId: activeServer.id,
+          itemId: item.id,
+          type,
+          season,
+          episode,
+          isAnime,
+        }),
+      );
       if (activeStreamflixSourceId) {
         // It failed in the player, so its dub is no longer probe-verified;
         // a later pick gets re-validated before tearing down playback again.
@@ -2126,6 +2196,11 @@ export const PlayerScreen = ({
       servers,
       activeServer.id,
       triedServerIds,
+      item.id,
+      type,
+      season,
+      episode,
+      isAnime,
     ],
   );
 
@@ -2475,6 +2550,9 @@ export const PlayerScreen = ({
     setTriedServerIds(new Set());
     setTruncatedFailoverCount(0);
     listedCacheRef.current = null;
+    // A manual retry is a request for fresh listings on every server, not
+    // a replay of the ones that just exhausted.
+    sharedListingCache.clear();
     resetTriedStreamflix();
     StreamflixService.resetTransientCaches();
     setPreferredStreamflixSourceId(null);

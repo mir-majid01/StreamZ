@@ -9,6 +9,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import Video, {
   SelectedTrackType,
   SelectedVideoTrackType,
@@ -22,6 +23,7 @@ import Video, {
   type OnPictureInPictureStatusChangedData,
   type OnTextTracksData,
   type OnVideoErrorData,
+  type OnVideoTracksData,
   type ReactVideoSource,
   type SelectedTrack,
   type TextTrack,
@@ -136,8 +138,20 @@ import {
   nextSeekFeedbackState,
   resolveDoubleTapZone,
   resolveEffectivePlaybackRate,
+  shouldShowSkipIntro,
+  SKIP_INTRO_SECONDS,
   type SeekFeedbackState,
 } from '@/src/utils/playerGestures';
+import {
+  parseStoredSpeed,
+  PLAYBACK_SPEED_STORAGE_KEY,
+  serializePlaybackSpeed,
+} from '@/src/utils/playbackSpeed';
+import {
+  decideStallAction,
+  STALL_CAP_DOWN_MS,
+  STALL_FAILOVER_MS,
+} from '@/src/utils/stallPolicy';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useSubtitleSync } from '@/src/hooks/useSubtitleSync';
@@ -166,7 +180,11 @@ import { useServers } from '@/src/hooks/useServers';
 import { useSubtitles } from '@/src/hooks/useSubtitles';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { toResizeMode, useVideoAspect } from '@/src/hooks/useVideoAspect';
-import { useVideoQuality } from '@/src/hooks/useVideoQuality';
+import {
+  mountQualityCapHeight,
+  shouldApplyInitialQuality,
+  useVideoQuality,
+} from '@/src/hooks/useVideoQuality';
 import { File } from 'expo-file-system';
 import {
   fetchHlsMasterInfo,
@@ -387,7 +405,19 @@ export const PlayerCore = ({
   const { servers, activeServer } = useServers();
   const { upsert, advanceEpisode } = useContinueWatching();
   const { recordWatch } = useWatchHistory();
-  const { settings: audioSettings } = useAudioSettings();
+  const {
+    settings: audioSettings,
+    loaded: audioSettingsLoaded,
+    getTitleLanguage,
+    rememberTitleLanguage,
+  } = useAudioSettings();
+  // Per-title memory beats the global preference; both beat a source's
+  // claimed dub language (a claim is not proof of what's in the stream).
+  const wantedAudioLanguage =
+    getTitleLanguage(item.media_type, item.id) ??
+    audioSettings.preferredLanguage;
+  const wantedAudioLanguageRef = useRef(wantedAudioLanguage);
+  wantedAudioLanguageRef.current = wantedAudioLanguage;
   const toast = useToast();
   const { note: noteWatchSession } = useWatchSession(item, season, episode);
   const {
@@ -429,10 +459,46 @@ export const PlayerCore = ({
   // than useless the next time something plays here. `PlayerScreen` remounts
   // `PlayerCore` on any source or episode change, which is what resets it.
   const [locked, setLocked] = useState(false);
-  // Session-only: resets to Normal every time a new video/PlayerCore mounts,
-  // rather than persisting app-wide — see the flick-player-controls skill's
-  // "session-only vs per-server vs persisted" table.
+  // Persisted app-wide (`flick.playbackSpeed`): the speed picked in the
+  // settings drawer carries into the next video. Hydrated once per mount
+  // below; hold-to-2x stays a transient override on top of this base rate.
   const [playbackRate, setPlaybackRate] = useState<PlaybackSpeed>(1);
+  // Set when the user picks a speed this mount, so a late hydration read
+  // (or joining a watch party) never stomps their explicit choice.
+  const speedTouchedRef = useRef(false);
+  const partyRoleRef = useRef(partyRole);
+  partyRoleRef.current = partyRole;
+  useEffect(() => {
+    let cancelled = false;
+    AsyncStorage.getItem(PLAYBACK_SPEED_STORAGE_KEY)
+      .then((raw) => {
+        if (cancelled || speedTouchedRef.current) return;
+        // Watch party playback is clock-synced to the host: a persisted
+        // personal rate would fight the sync, so party mounts stay Normal.
+        if (partyRoleRef.current) return;
+        const stored = parseStoredSpeed(raw);
+        if (stored != null) setPlaybackRate(stored);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // Joining a party after the persisted rate was applied: fall back to
+  // Normal for sync, unless the user explicitly picked a speed this mount.
+  useEffect(() => {
+    if (partyRole && !speedTouchedRef.current) setPlaybackRate(1);
+  }, [partyRole]);
+  const handleSelectSpeed = useCallback((speed: PlaybackSpeed) => {
+    speedTouchedRef.current = true;
+    setPlaybackRate(speed);
+    const serialized = serializePlaybackSpeed(speed);
+    if (serialized != null) {
+      AsyncStorage.setItem(PLAYBACK_SPEED_STORAGE_KEY, serialized).catch(
+        () => {},
+      );
+    }
+  }, []);
   const [sleepTimerMinutes, setSleepTimerMinutes] =
     useState<SleepTimerMinutes>(0);
   useEffect(() => {
@@ -548,10 +614,17 @@ export const PlayerCore = ({
   const longRebufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  const stallFailoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const clearLongRebufferTimer = useCallback(() => {
     if (longRebufferTimerRef.current) {
       clearTimeout(longRebufferTimerRef.current);
       longRebufferTimerRef.current = null;
+    }
+    if (stallFailoverTimerRef.current) {
+      clearTimeout(stallFailoverTimerRef.current);
+      stallFailoverTimerRef.current = null;
     }
   }, []);
   useEffect(() => clearLongRebufferTimer, [clearLongRebufferTimer]);
@@ -748,7 +821,7 @@ export const PlayerCore = ({
       }
 
       const targetLang =
-        claimedSourceLanguageRef.current || audioSettings.preferredLanguage;
+        wantedAudioLanguageRef.current || claimedSourceLanguageRef.current;
       if (!manualAudioPickRef.current && targetLang) {
         const preferred = findPreferredAudioTrackIndex(tracks, targetLang);
         if (preferred !== null) {
@@ -761,7 +834,6 @@ export const PlayerCore = ({
       evaluateAudioMismatch();
     },
     [
-      audioSettings.preferredLanguage,
       clearPendingAudioSwitch,
       evaluateAudioMismatch,
       restoreAudioSelection,
@@ -776,19 +848,20 @@ export const PlayerCore = ({
     if (
       manualAudioPickRef.current ||
       selectedAudioIndex != null ||
-      !audioSettings.preferredLanguage ||
+      !audioSettingsLoaded ||
+      !wantedAudioLanguage ||
       !audioTracks.length ||
       !hlsAudioRenditions.length
     ) {
       return;
     }
-    const targetCode = normalizeAudioLanguageCode(
-      audioSettings.preferredLanguage,
-    );
+    const targetCode = normalizeAudioLanguageCode(wantedAudioLanguage);
     if (!targetCode) return;
     const enriched = enrichAudioTrackOptions(audioTracks, hlsAudioRenditions);
     const match = enriched.find(
-      (opt) => normalizeAudioLanguageCode(opt.label) === targetCode,
+      (opt) =>
+        opt.languageCode === targetCode ||
+        normalizeAudioLanguageCode(opt.label) === targetCode,
     );
     if (match != null) {
       selectedAudioIndexRef.current = match.index;
@@ -797,9 +870,27 @@ export const PlayerCore = ({
   }, [
     audioTracks,
     hlsAudioRenditions,
-    audioSettings.preferredLanguage,
+    audioSettingsLoaded,
+    wantedAudioLanguage,
     selectedAudioIndex,
   ]);
+
+  // Settings/memory may hydrate after native tracks were already reported
+  // (cold start straight into the player): re-run auto-selection once the
+  // wanted language is known, unless the user already picked manually.
+  useEffect(() => {
+    if (!audioSettingsLoaded || manualAudioPickRef.current) return;
+    const tracks = audioTracksRef.current;
+    if (!tracks.length || !wantedAudioLanguage) return;
+    const preferred = findPreferredAudioTrackIndex(
+      tracks,
+      wantedAudioLanguage,
+    );
+    if (preferred !== null && preferred !== selectedAudioIndexRef.current) {
+      selectedAudioIndexRef.current = preferred;
+      setSelectedAudioIndex(preferred);
+    }
+  }, [audioSettingsLoaded, wantedAudioLanguage]);
 
   const handleSelectAudio = useCallback(
     (index: number | null) => {
@@ -836,16 +927,36 @@ export const PlayerCore = ({
         clearPendingAudioSwitch();
         selectedAudioIndexRef.current = index;
         setSelectedAudioIndex(index);
+        if (!privateVault) {
+          const proven = enrichAudioTrackOptions(
+            audioTracksRef.current,
+            hlsAudioRenditionsRef.current,
+          ).find((opt) => opt.index === index);
+          rememberTitleLanguage(
+            item.media_type,
+            item.id,
+            proven?.languageCode,
+          );
+        }
         return;
       }
       selectedAudioIndexRef.current = index;
       setSelectedAudioIndex(index);
+      if (!privateVault) {
+        const proven = enrichAudioTrackOptions(
+          audioTracksRef.current,
+          hlsAudioRenditionsRef.current,
+        ).find((opt) => opt.index === index);
+        // Only a language the stream itself declared is remembered —
+        // never the source's claimed dub language.
+        rememberTitleLanguage(item.media_type, item.id, proven?.languageCode);
+      }
       const label = formatAudioTrackLabel(
         target?.title || target?.language || `Track ${index + 1}`,
       );
       beginAudioSwitch(index, previousSelected, label);
     },
-    [beginAudioSwitch, clearPendingAudioSwitch, showAudioSwitchProblem],
+    [beginAudioSwitch, clearPendingAudioSwitch, item.id, item.media_type, privateVault, rememberTitleLanguage, showAudioSwitchProblem],
   );
 
   // What the Audio row reports and highlights. `selectedAudioIndex` is only the
@@ -988,11 +1099,19 @@ export const PlayerCore = ({
   const selectedVariantUriRef = useRef<string | null>(null);
   selectedVariantUriRef.current = selectedVariantUri;
   const droppedPinForStallRef = useRef(false);
+  // Stall escalation (see `stallPolicy`): cap-down applies once until the
+  // user picks a quality manually; failover fires at most once per mount.
+  const stallCapDownAppliedRef = useRef(false);
+  const stallFailoverFiredRef = useRef(false);
+  const variantsRef = useRef<NativeVariant[]>([]);
+  const nativeVideoTracksRef = useRef<VideoTrack[]>([]);
   const [isBuffering, setIsBuffering] = useState(false);
   const variants = useMemo<NativeVariant[]>(
     () => mergeVideoVariants(hlsVariants, nativeVideoTracks, masterUri),
     [hlsVariants, nativeVideoTracks, masterUri],
   );
+  variantsRef.current = variants;
+  nativeVideoTracksRef.current = nativeVideoTracks;
   /**
    * Fingerprint of the request headers. Using the header *contents* rather
    * than the object identity keeps the manifest effect from re-running (and
@@ -1049,7 +1168,15 @@ export const PlayerCore = ({
     ],
   );
   const didApplyInitialQualityRef = useRef(false);
-  const { pickInitial: pickInitialVariant } = useVideoQuality();
+  // Retired once the initial pin lands, the user picks a quality, or a
+  // stall drops the pin — after that, "no selected variant" means the user
+  // (or the stall path) chose Auto and the mount cap must not re-apply.
+  const [mountCapRetired, setMountCapRetired] = useState(false);
+  const {
+    pickInitial: pickInitialVariant,
+    hydrated: qualityHydrated,
+    effectiveTargetHeight: qualityTargetHeight,
+  } = useVideoQuality();
 
   // Settings > "Buffering" — user-editable forward-buffer window, defaulting
   // to a recommendation derived from the device's RAM (see
@@ -1490,6 +1617,10 @@ export const PlayerCore = ({
   }, [paused]);
   const isPlaying = !paused;
   const [status, setStatus] = useState<PlaybackStatus>('loading');
+  const statusRef = useRef<PlaybackStatus>('loading');
+  statusRef.current = status;
+  const onPlaybackFailedRef = useRef(onPlaybackFailed);
+  onPlaybackFailedRef.current = onPlaybackFailed;
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // Latch for the native error handler: ExoPlayer can emit onError repeatedly
   // for one failure, and each emission used to re-fire the failover callback
@@ -1588,6 +1719,11 @@ export const PlayerCore = ({
     !seriesEnded &&
     remaining <= UP_NEXT_LEAD_SECONDS &&
     remaining > 0;
+
+  const showSkipIntro =
+    shouldShowSkipIntro({ currentTime, duration, isTVShow }) &&
+    !seriesEnded &&
+    partyRole !== 'guest';
 
   const playNextEpisode = useCallback(() => {
     if (nextEpisodeInfo) {
@@ -1825,9 +1961,26 @@ export const PlayerCore = ({
     [variants, selectedVariantUri],
   );
 
+  // Before variants land (and before the initial pin), cap ABR at the
+  // persisted preference/data-saver height so the first segments are not
+  // fetched at full height only to be pinned down a moment later.
+  const mountCapHeight = mountQualityCapHeight({
+    hydrated: qualityHydrated,
+    effectiveTargetHeight: qualityTargetHeight,
+    skipInitialQualityPin,
+    hasSelectedVariant: selectedVariant != null,
+    mountCapRetired,
+  });
+
   const selectedVideoTrack = useMemo(() => {
     if (Platform.OS !== 'android') return undefined;
     if (!selectedVariant) {
+      if (isHls && mountCapHeight != null) {
+        return {
+          type: SelectedVideoTrackType.RESOLUTION,
+          value: mountCapHeight,
+        };
+      }
       return isHls ? { type: SelectedVideoTrackType.AUTO } : undefined;
     }
     if (typeof selectedVariant.trackIndex === 'number') {
@@ -1843,7 +1996,7 @@ export const PlayerCore = ({
       };
     }
     return isHls ? { type: SelectedVideoTrackType.AUTO } : undefined;
-  }, [isHls, selectedVariant]);
+  }, [isHls, selectedVariant, mountCapHeight]);
 
   const maxBitRate =
     Platform.OS === 'ios' && isHls
@@ -1851,23 +2004,37 @@ export const PlayerCore = ({
       : undefined;
 
   // Apply the persisted preferred quality once variants land. `pickInitial`
-  // returns null for `auto` so we leave ABR on the master URI.
+  // returns null for `auto` so we leave ABR on the master URI. The latch
+  // waits for quality hydration: variants can land before the stored
+  // preference read settles, and latching then would pin the `auto`
+  // default and never apply the user's stored choice.
   useEffect(() => {
-    if (didApplyInitialQualityRef.current) return;
-    if (!variants.length) return;
-    // Pinned-quality retry mount: the preferred rendition just errored, so
-    // start this mount on adaptive quality instead of pinning it again.
-    if (skipInitialQualityPin) {
-      didApplyInitialQualityRef.current = true;
+    if (
+      !shouldApplyInitialQuality({
+        hydrated: qualityHydrated,
+        variantCount: variants.length,
+        alreadyApplied: didApplyInitialQualityRef.current,
+      })
+    ) {
       return;
     }
-    const initial = pickInitialVariant(variants);
     didApplyInitialQualityRef.current = true;
+    setMountCapRetired(true);
+    // Pinned-quality retry mount: the preferred rendition just errored, so
+    // start this mount on adaptive quality instead of pinning it again.
+    if (skipInitialQualityPin) return;
+    const initial = pickInitialVariant(variants);
     if (!initial) return;
     setSelectedVariantUri(initial.uri);
-  }, [variants, pickInitialVariant, skipInitialQualityPin]);
+  }, [variants, pickInitialVariant, skipInitialQualityPin, qualityHydrated]);
 
   const onSelectQuality = useCallback((variant: Variant | null) => {
+    // A manual pick (including Auto) wins over the pending initial pin
+    // and retires the mount cap, so Auto really means Auto.
+    didApplyInitialQualityRef.current = true;
+    setMountCapRetired(true);
+    // A fresh manual choice also re-arms stall cap-down for the new pin.
+    stallCapDownAppliedRef.current = false;
     setSelectedVariantUri(variant?.uri ?? null);
   }, []);
 
@@ -1983,6 +2150,57 @@ export const PlayerCore = ({
     },
     [resumeFrom, finishSidecarResume, onPlaybackConfirmed],
   );
+
+  // Live rendition updates: ABR switches (and pins taking effect) report
+  // through `onVideoTracks` long after `onLoad`, so the settings drawer's
+  // "current resolution" label and the merged variant list track the
+  // rendition actually playing instead of the one at load time.
+  const onVideoTracks = useCallback((data: OnVideoTracksData) => {
+    const rawTracks: unknown = data?.videoTracks;
+    if (!Array.isArray(rawTracks) || rawTracks.length === 0) return;
+    // Guard malformed payloads: only object entries reach state, so
+    // `mergeVideoVariants` never dereferences a null/garbage track.
+    const tracks = rawTracks.filter(
+      (track): track is VideoTrack =>
+        track != null && typeof track === 'object',
+    );
+    if (tracks.length === 0) return;
+    // Skip identical re-reports so the merged variant list (and every
+    // consumer keyed on it) does not churn on duplicate native events.
+    const previous = nativeVideoTracksRef.current;
+    const unchanged =
+      previous.length === tracks.length &&
+      tracks.every((track, index) => {
+        const prev = previous[index];
+        return (
+          prev != null &&
+          prev.index === track.index &&
+          prev.selected === track.selected &&
+          prev.width === track.width &&
+          prev.height === track.height &&
+          prev.bitrate === track.bitrate
+        );
+      });
+    if (!unchanged) setNativeVideoTracks(tracks);
+    const selected = tracks.find((track) => track.selected);
+    if (!selected) return; // No selection reported: keep the last label.
+    const width =
+      typeof selected.width === 'number' && Number.isFinite(selected.width)
+        ? Math.max(0, selected.width)
+        : 0;
+    const height =
+      typeof selected.height === 'number' && Number.isFinite(selected.height)
+        ? Math.max(0, selected.height)
+        : 0;
+    const bitrate =
+      typeof selected.bitrate === 'number' &&
+      Number.isFinite(selected.bitrate)
+        ? Math.max(0, selected.bitrate)
+        : 0;
+    if (width > 0 || height > 0 || bitrate > 0) {
+      setDetectedResolutionLabel(formatResolutionLabel(width, height, bitrate));
+    }
+  }, []);
 
   // -------------------------------------------------------------------------
   // Truncated-stream guard. A scraped source can hand back a file that only
@@ -2331,6 +2549,28 @@ export const PlayerCore = ({
       recordPlaybackBufferState(buffering);
       clearLongRebufferTimer();
       if (buffering) {
+        // Captured at stall start: escalation only owns stalls that began
+        // on Auto. A stall that began pinned keeps the existing
+        // drop-to-Auto behaviour below and never failovers from here.
+        const pinnedByUserAtStallStart =
+          selectedVariantUriRef.current != null &&
+          !stallCapDownAppliedRef.current;
+        const stallInput = (stallMs: number) => ({
+          stallMs,
+          paused: pausedRef.current,
+          inParty: partyRoleRef.current != null,
+          isLocalDownload,
+          ready: statusRef.current === 'ready',
+          pinnedByUserAtStallStart,
+          capDownApplied: stallCapDownAppliedRef.current,
+          failoverFired: stallFailoverFiredRef.current,
+          currentHeight:
+            nativeVideoTracksRef.current.find((track) => track.selected)
+              ?.height ?? null,
+          availableHeights: variantsRef.current.map(
+            (variant) => variant.height,
+          ),
+        });
         longRebufferTimerRef.current = setTimeout(() => {
           longRebufferTimerRef.current = null;
           onLongRebufferRef.current?.(LONG_BUFFERING_REBUFFER_MS);
@@ -2338,17 +2578,43 @@ export const PlayerCore = ({
           // drop to adaptive once per mount instead of rebuffering forever.
           if (
             selectedVariantUriRef.current != null &&
-            !droppedPinForStallRef.current
+            !droppedPinForStallRef.current &&
+            !stallCapDownAppliedRef.current
           ) {
             droppedPinForStallRef.current = true;
+            setMountCapRetired(true);
             setSelectedVariantUri(null);
+            return;
+          }
+          // Auto stall: cap one tier down through the normal pin
+          // mechanism instead of spinning at a height the link cannot
+          // sustain. The pin is ours, so the drop-to-Auto branch above
+          // must not immediately undo it on a later stall.
+          const action = decideStallAction(stallInput(STALL_CAP_DOWN_MS));
+          if (action.type === 'cap-down') {
+            const target = variantsRef.current
+              .filter((variant) => variant.height === action.targetHeight)
+              .sort((a, b) => b.bandwidth - a.bandwidth)[0];
+            if (target) {
+              stallCapDownAppliedRef.current = true;
+              setMountCapRetired(true);
+              setSelectedVariantUri(target.uri);
+            }
           }
         }, LONG_BUFFERING_REBUFFER_MS);
+        stallFailoverTimerRef.current = setTimeout(() => {
+          stallFailoverTimerRef.current = null;
+          const action = decideStallAction(stallInput(STALL_FAILOVER_MS));
+          if (action.type === 'failover') {
+            stallFailoverFiredRef.current = true;
+            onPlaybackFailedRef.current?.(currentTimeRef.current);
+          }
+        }, STALL_FAILOVER_MS);
       }
       if (!partyRole) return;
       sendParty({ type: 'buffering', buffering });
     },
-    [partyRole, sendParty, clearLongRebufferTimer],
+    [partyRole, sendParty, clearLongRebufferTimer, isLocalDownload],
   );
 
   useEffect(() => {
@@ -2690,6 +2956,7 @@ export const PlayerCore = ({
             markPlayback('first_frame');
           }}
           onAudioTracks={onAudioTracks}
+          onVideoTracks={onVideoTracks}
           onTextTracks={onTextTracks}
           selectedAudioTrack={
             selectedAudioIndex != null
@@ -2765,6 +3032,36 @@ export const PlayerCore = ({
           onPlayNow={playNextEpisode}
           onCancel={() => setUpNextDismissed(true)}
         />
+      )}
+
+      {!pipActive && !locked && showSkipIntro && (
+        <Pressable
+          onPress={() => seekBy(SKIP_INTRO_SECONDS)}
+          focusable
+          accessibilityRole="button"
+          accessibilityLabel="Skip Intro"
+          style={({ pressed }) => ({
+            position: 'absolute',
+            right: 24,
+            bottom: 96,
+            zIndex: 40,
+            backgroundColor: pressed
+              ? 'rgba(229, 9, 20, 0.85)'
+              : 'rgba(10, 10, 12, 0.86)',
+            borderColor: 'rgba(255, 255, 255, 0.35)',
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 18,
+            paddingVertical: 10,
+          })}
+        >
+          <HStack space="xs" className="items-center">
+            <Text size="sm" bold className="text-white">
+              Skip Intro
+            </Text>
+            <Icon as={FastForward} size="sm" className="text-white" />
+          </HStack>
+        </Pressable>
       )}
 
       {/* `locked` is tested before the Up Next / Watch Next / series-end
@@ -2975,7 +3272,7 @@ export const PlayerCore = ({
         audioTracksNotice={audioTracksNotice(audioTracks.length, audioTracksReported)}
         selectedAudioIndex={activeAudioIndex}
         onSelectAudio={handleSelectAudio}
-        preferredAudioLanguage={audioSettings.preferredLanguage}
+        preferredAudioLanguage={wantedAudioLanguage}
         variants={variants}
         selectedVariantUri={selectedVariantUri}
         onSelectQuality={onSelectQuality}
@@ -2987,7 +3284,7 @@ export const PlayerCore = ({
         aspect={aspect}
         onSelectAspect={setAspect}
         playbackRate={playbackRate}
-        onSelectSpeed={setPlaybackRate}
+        onSelectSpeed={handleSelectSpeed}
         sleepTimerMinutes={sleepTimerMinutes}
         onSelectSleepTimer={partyRole ? undefined : setSleepTimerMinutes}
         subtitleTracks={allSubtitleOptions}

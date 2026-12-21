@@ -5,6 +5,7 @@ import { getExistingDownloadTasks } from '@kesha-antonov/react-native-background
 import type { ReactVideoSource } from 'react-native-video';
 import { getTitle, type MediaItem } from '@/src/types';
 import { originOf } from '@/src/utils/streamUrl';
+import { downloadRetryDelayMs } from '@/src/utils/downloadRetry';
 import type { PlaybackServer } from '@/src/hooks/useServers';
 import {
   WEBVIEW_USER_AGENT,
@@ -1027,7 +1028,7 @@ class DownloadServiceImpl {
           e,
         );
         if (this.cancelled.has(id)) return;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }
@@ -1458,7 +1459,7 @@ class DownloadServiceImpl {
         }
         log('sidecar download failed', `attempt ${attempt}/${SEGMENT_RETRIES}`, url, e);
         if (this.cancelled.has(id)) return false;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }
@@ -1585,7 +1586,7 @@ class DownloadServiceImpl {
           e,
         );
         if (this.cancelled.has(id)) return;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }
