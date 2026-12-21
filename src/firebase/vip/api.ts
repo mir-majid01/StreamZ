@@ -336,7 +336,22 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
     };
   }
   const db = getFirestore();
-  const snap = await getDoc(doc(db, 'vipConfig', 'catalog'));
+  // Bound the config read so a hanging Firestore getDoc cannot stall the
+  // Telegram/Terabox extras or the custom-playlist load indefinitely.
+  // Callers treat a throw as "config unavailable" (extras fall back to
+  // local/default sources; the streams tab shows a load error).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const snap = await Promise.race([
+    getDoc(doc(db, 'vipConfig', 'catalog')),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('VIP catalog config timed out')),
+        8_000,
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
   if (!snap.exists()) {
     return {
       enabled: false,

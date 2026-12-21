@@ -16,6 +16,74 @@ export interface SubtitleProviderOutcome {
   vdrkError: string | null;
 }
 
+/**
+ * Provider error strings that are known-safe to show in the subtitle drawer:
+ * fixed sentences our own services produce (status codes only, no hosts, IPs,
+ * env var names, or raw exception text). Anything else — a future provider
+ * leaking a raw `err.message`, a server-supplied detail string — is replaced
+ * with a generic failure rather than passed through to the UI.
+ */
+const SAFE_SUBTITLE_ERROR_PATTERNS: RegExp[] = [
+  /^search timed out\.?$/i,
+  /^timed out\.?$/i,
+  /^could not be reached\.?$/i,
+  /^search failed\.?$/i,
+  /^request failed \(\d{3}\)\.?$/i,
+  /^returned (?:an? )?(?:unreadable|empty|unexpected) response\.?$/i,
+  /^returned subtitle tracks with no usable URL\.?$/i,
+  /^Wyzie search timed out\.$/,
+  /^Wyzie request failed \(\d{3}\)$/,
+  /^Wyzie returned an unexpected response\.$/,
+  /^Subtitle download timed out\.$/,
+  /^Couldn't reach the subtitle service\. Check your connection and try again\.$/,
+  /^Subtitles aren't available in this build\.$/,
+];
+
+/** Map a provider error to drawer-safe text; null stays null. */
+export const sanitizeSubtitleErrorMessage = (
+  message: string | null | undefined,
+): string | null => {
+  const trimmed = message?.trim();
+  if (!trimmed) return null;
+  return SAFE_SUBTITLE_ERROR_PATTERNS.some((pattern) => pattern.test(trimmed))
+    ? trimmed
+    : 'search failed';
+};
+
+/** The one generic subtitle-failure toast text — never a raw error message. */
+export const SUBTITLE_TOAST_MESSAGE =
+  "Couldn't load subtitles — playback continues without them.";
+
+/**
+ * Media identities already toasted this app session. Module-level on purpose:
+ * `PlayerCore` remounts on every server failover, and a per-mount ref let the
+ * same title re-toast its subtitle failure on each remount. Keyed by
+ * `subtitleMediaKey`, so a different title/episode still gets its one toast.
+ */
+const toastedSubtitleMediaKeys = new Set<string>();
+const MAX_TOASTED_SUBTITLE_MEDIA = 100;
+
+/**
+ * Claim the one subtitle-failure toast for a media identity. Returns true
+ * exactly once per key per app session; later calls (including from remounted
+ * players) return false.
+ */
+export const claimSubtitleToast = (mediaKey: string): boolean => {
+  if (!mediaKey || toastedSubtitleMediaKeys.has(mediaKey)) return false;
+  if (toastedSubtitleMediaKeys.size >= MAX_TOASTED_SUBTITLE_MEDIA) {
+    // Bound the cache: forgetting the oldest identities only risks one repeat
+    // toast for a title revisited much later in the session.
+    const oldest = toastedSubtitleMediaKeys.values().next().value;
+    if (oldest != null) toastedSubtitleMediaKeys.delete(oldest);
+  }
+  toastedSubtitleMediaKeys.add(mediaKey);
+  return true;
+};
+
+export const __resetSubtitleToastDedupeForTests = (): void => {
+  toastedSubtitleMediaKeys.clear();
+};
+
 export interface SubtitleSearchMerge {
   tracks: WyzieSubtitle[];
   /** Set only when no tracks were found and at least one provider failed. */
@@ -51,8 +119,10 @@ export const mergeSubtitleSearchResults = (
   maxTracks = 80,
 ): SubtitleSearchMerge => {
   const errors: string[] = [];
-  if (outcome.wyzieError) errors.push(`Wyzie: ${outcome.wyzieError}`);
-  if (outcome.vdrkError) errors.push(`VDRK: ${outcome.vdrkError}`);
+  const wyzieError = sanitizeSubtitleErrorMessage(outcome.wyzieError);
+  const vdrkError = sanitizeSubtitleErrorMessage(outcome.vdrkError);
+  if (wyzieError) errors.push(`Wyzie: ${wyzieError}`);
+  if (vdrkError) errors.push(`VDRK: ${vdrkError}`);
 
   const seen = new Map<string, number>();
   const unique: WyzieSubtitle[] = [];

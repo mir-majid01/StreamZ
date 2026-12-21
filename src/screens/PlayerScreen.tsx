@@ -58,7 +58,7 @@ import {
   type HandoffReason,
   type HandoffState,
 } from '@/src/utils/playbackHandoff';
-import { playbackHeadersFor } from '@/src/services/playbackHeaders';
+import { playbackHeadersFor, mergePlaybackHeaders, hostOfUri } from '@/src/services/playbackHeaders';
 import {
   STREAMFLIX_SERVER_ID,
   StreamflixService,
@@ -82,6 +82,7 @@ import {
 import { resolveFirstAiredEpisode } from '@/src/hooks/useWatchNextRecommendation';
 import {
   budgetForAttempt,
+  budgetForExtractor,
   CANDIDATE_CONCURRENCY,
   deriveStage,
   isBudgetFailure,
@@ -618,7 +619,7 @@ export const PlayerScreen = ({
         type: 'source',
         uri: url.slice(0, PARTY_URI_MAX),
         kind: kind ?? partySourceKind(url),
-        referer: headers.Referer.slice(0, PARTY_URI_MAX),
+        referer: (headers.Referer ?? '').slice(0, PARTY_URI_MAX),
         origin: headers.Origin.slice(0, PARTY_URI_MAX),
         ...(sourceId ? { sourceId: sourceId.slice(0, 80) } : {}),
         ...(isStreamflixServer(activeServer)
@@ -959,7 +960,11 @@ export const PlayerScreen = ({
   // on to the first server not yet tried this cycle without persisting the
   // fallback over the user's primary server.
   const tryNextServer = useCallback(
-    (resumeFromSeconds: number, extraTriedIds: readonly string[] = []) => {
+    (
+      resumeFromSeconds: number,
+      extraTriedIds: readonly string[] = [],
+      opts?: { clearSource?: boolean },
+    ) => {
       if (!smartPlayEnabled) {
         abandonReplacement(extraTriedIds);
         return;
@@ -974,6 +979,10 @@ export const PlayerScreen = ({
       }
       switchToServer(next.id, resumeFromSeconds, {
         reason: 'automatic_failover',
+        // A source that just failed in ExoPlayer must be unmounted or
+        // webviewBatch stays [] (source truthy) and the next WebView server
+        // is never scraped — failover exhausted every server unscraped.
+        retainPlaying: opts?.clearSource ? false : undefined,
       });
     },
     [
@@ -1101,7 +1110,7 @@ export const PlayerScreen = ({
         {
           uri: resolved.uri,
           type: inferredType,
-          headers: resolved.headers ?? playbackHeadersFor(activeServer),
+          headers: mergePlaybackHeaders(playbackHeadersFor(activeServer), resolved.headers),
         },
         epoch,
       );
@@ -1368,6 +1377,21 @@ export const PlayerScreen = ({
           }
           if (cancelled || resolvedRef.current) return 'stop';
           if (resolved?.uri) {
+            // FlixQuest/extractor URIs used to mount in ExoPlayer unprobed;
+            // a dead CDN then cost a full player failure + toast serially.
+            const probeStatus = await StreamflixService.probeStreamUrl(
+              resolved.uri,
+              mergePlaybackHeaders(
+                playbackHeadersFor(currentServer),
+                resolved.headers,
+              ),
+              effectController.signal,
+            ).catch(() => 'uncertain' as const);
+            if (cancelled || resolvedRef.current) return 'stop';
+            if (probeStatus === 'dead') {
+              markTriedStreamflixRef.current(candidate.id);
+              return 'next';
+            }
             setTryingStreamflixSource(null);
             playResolvedSourceRef.current(resolved, attemptEpoch);
             return 'stop';
@@ -1598,9 +1622,18 @@ export const PlayerScreen = ({
                   ),
                   batchSignal,
                 );
-                return resolved?.uri
-                  ? { status: 'ok', value: resolved }
-                  : { status: 'miss' };
+                if (!resolved?.uri) return { status: 'miss' };
+                const probeStatus = await StreamflixService.probeStreamUrl(
+                  resolved.uri,
+                  mergePlaybackHeaders(
+                    playbackHeadersFor(currentServer),
+                    resolved.headers,
+                  ),
+                  batchSignal,
+                ).catch(() => 'uncertain' as const);
+                return probeStatus === 'dead'
+                  ? { status: 'miss' }
+                  : { status: 'ok', value: resolved };
               } catch (error) {
                 if (isBudgetFailure(error)) return { status: 'retry' };
                 return {
@@ -1663,20 +1696,6 @@ export const PlayerScreen = ({
           cursor = end;
         }
 
-        const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;
-        if (directFallback && !cancelled && !resolvedRef.current) {
-          if (explicitDubAttemptRef.current) {
-            explicitDubAttemptRef.current = null;
-            notifySelectedDubUnavailableRef.current(
-              'The selected stream could not be verified. Trying a fallback stream.',
-              pickUnavailableTitleRef.current(picked),
-            );
-          }
-          setTryingStreamflixSource(null);
-          playResolvedSourceRef.current(directFallback, attemptEpoch);
-          return;
-        }
-
         // Then patient, for the best-ranked candidate our own deadline cut off.
         // One, because "alive but slow" is a single cold host; giving every
         // timed-out candidate its old 60s would rebuild the wall this shortens.
@@ -1693,6 +1712,20 @@ export const PlayerScreen = ({
           );
           if (outcome === 'stop') return;
         }
+        const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;
+        if (directFallback && !cancelled && !resolvedRef.current) {
+          if (explicitDubAttemptRef.current) {
+            explicitDubAttemptRef.current = null;
+            notifySelectedDubUnavailableRef.current(
+              'The selected stream could not be verified. Trying a fallback stream.',
+              pickUnavailableTitleRef.current(picked),
+            );
+          }
+          setTryingStreamflixSource(null);
+          playResolvedSourceRef.current(directFallback, attemptEpoch);
+          return;
+        }
+
         if (explicitDubAttemptRef.current && !cancelled && !resolvedRef.current) {
           explicitDubAttemptRef.current = null;
           notifySelectedDubUnavailableRef.current(
@@ -2028,9 +2061,15 @@ export const PlayerScreen = ({
         activeStreamflixSourceId
       ) {
         markTriedStreamflix(activeStreamflixSourceId);
-        const next = streamflixSources.find(
+        const failedHost = hostOfUri(failing?.uri);
+        const untried = streamflixSources.filter(
           (s) => !triedStreamflixIdsRef.current.has(s.id),
         );
+        // Connection-failed hosts rarely recover for a sibling quality on
+        // the same host; prefer a different host first.
+        const next =
+          untried.find((s) => !failedHost || hostOfUri(s.uri) !== failedHost) ??
+          untried[0];
         if (next) {
           // Never substitute silently: the user watched something switch out
           // from under them with no explanation (a pinned 1080p rendition
@@ -2054,17 +2093,26 @@ export const PlayerScreen = ({
           return;
         }
       }
+      const hasNextServer =
+        smartPlayEnabled &&
+        servers.some(
+          (srv) => srv.id !== activeServer.id && !triedServerIds.has(srv.id),
+        );
       toast.show({
         placement: 'top',
         duration: 3200,
         render: ({ id }) => (
           <Toast nativeID={id} action="warning" variant="solid">
             <ToastTitle>This stream could not play</ToastTitle>
-            <ToastDescription>Switching to another server.</ToastDescription>
+            <ToastDescription>
+              {hasNextServer
+                ? 'Switching to another server.'
+                : 'No other source is available for this title.'}
+            </ToastDescription>
           </Toast>
         ),
       });
-      tryNextServer(resumeFromSeconds);
+      tryNextServer(resumeFromSeconds, [], { clearSource: true });
     },
     [
       smartPlayEnabled,
@@ -2075,6 +2123,9 @@ export const PlayerScreen = ({
       tryNextServer,
       markTriedStreamflix,
       toast,
+      servers,
+      activeServer.id,
+      triedServerIds,
     ],
   );
 
@@ -2161,9 +2212,15 @@ export const PlayerScreen = ({
         activeStreamflixSourceId
       ) {
         markTriedStreamflix(activeStreamflixSourceId);
-        const next = streamflixSources.find(
+        const failedHost = hostOfUri(streamflixSources.find((x)=>x.id===activeStreamflixSourceId)?.uri);
+        const untried = streamflixSources.filter(
           (s) => !triedStreamflixIdsRef.current.has(s.id),
         );
+        // Connection-failed hosts rarely recover for a sibling quality on
+        // the same host; prefer a different host first.
+        const next =
+          untried.find((s) => !failedHost || hostOfUri(s.uri) !== failedHost) ??
+          untried[0];
         if (next) {
           setTruncatedFailoverCount((n) => n + 1);
           toast.show({

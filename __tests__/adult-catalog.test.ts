@@ -217,3 +217,189 @@ describe('AdultCatalogService', () => {
     expect(entries[0].isLive).toBe(true);
   });
 });
+
+describe('fetchAdultVideos empty-result fallback', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  const epornerEmpty = () =>
+    ({
+      ok: true,
+      json: async () => ({ total_pages: 1, videos: [] }),
+    }) as unknown as Response;
+
+  const epornerItem = (id: string) =>
+    ({
+      ok: true,
+      json: async () => ({
+        total_pages: 2,
+        videos: [
+          {
+            id,
+            title: `${id} title`,
+            keywords: 'hd',
+            views: 10,
+            rate: '4.50',
+            length_sec: 60,
+            length_min: '1:00',
+            embed: `https://www.eporner.com/embed/${id}/`,
+            default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+          },
+        ],
+      }),
+    }) as unknown as Response;
+
+  const redTubeEmpty = () =>
+    ({
+      ok: true,
+      json: async () => ({ count: 0, videos: [] }),
+    }) as unknown as Response;
+
+  const redTubeItem = () =>
+    ({
+      ok: true,
+      json: async () => ({
+        count: 20,
+        videos: [
+          {
+            video: {
+              video_id: '42',
+              title: 'RedTube fallback item',
+              duration: '1:00',
+              views: 10,
+              rating: '80',
+              default_thumb: 'https://cdn.example.com/rt.jpg',
+              embed_url: 'https://embed.redtube.com/?id=42',
+            },
+          },
+        ],
+      }),
+    }) as unknown as Response;
+
+  const isRedTube = (input: RequestInfo | URL) =>
+    String(input).includes('api.redtube.com');
+
+  it('mixed feed: empty Eporner success still falls back to RedTube', async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) =>
+      isRedTube(input) ? redTubeItem() : epornerEmpty(),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await fetchAdultVideos({ categoryQuery: '__mixed__', page: 1 });
+
+    // Same RedTube item from all three streams is deduped by interleaving.
+    expect(res.items.map((i) => i.id)).toEqual(['rt:42']);
+    expect(fetchMock.mock.calls.some(([input]) => isRedTube(input))).toBe(true);
+  });
+
+  it('mixed feed: one non-empty Eporner stream is enough, no RedTube call', async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      if (isRedTube(input)) return redTubeItem();
+      const query = new URL(String(input)).searchParams.get('query');
+      return query === 'all' ? epornerItem('ep1') : epornerEmpty();
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await fetchAdultVideos({ page: 1 });
+
+    expect(res.items.map((i) => i.id)).toEqual(['ep1']);
+    expect(fetchMock.mock.calls.some(([input]) => isRedTube(input))).toBe(false);
+  });
+
+  it('single category: empty Eporner success falls back to RedTube', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) =>
+      isRedTube(input) ? redTubeItem() : epornerEmpty(),
+    ) as unknown as typeof fetch;
+
+    const res = await fetchAdultVideos({ categoryQuery: 'milf', page: 1 });
+
+    expect(res.items.map((i) => i.id)).toEqual(['rt:42']);
+  });
+
+  it('hentai multi-feed: all feeds empty falls back to RedTube', async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) =>
+      isRedTube(input) ? redTubeItem() : epornerEmpty(),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await fetchAdultVideos({ categoryQuery: 'hentai 18+', page: 1 });
+
+    expect(res.items.map((i) => i.id)).toEqual(['rt:42']);
+    expect(fetchMock.mock.calls.some(([input]) => isRedTube(input))).toBe(true);
+  });
+
+  it('all sources empty: throws aggregate error with per-source reasons', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) =>
+      isRedTube(input) ? redTubeEmpty() : epornerEmpty(),
+    ) as unknown as typeof fetch;
+
+    await expect(
+      fetchAdultVideos({ categoryQuery: 'milf', page: 1 }),
+    ).rejects.toThrow(/Eporner: no results · RedTube: no results/);
+  });
+
+  it('all sources fail: aggregate error keeps sanitized reasons, no URLs', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      if (isRedTube(input)) {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return { ok: false, status: 403, json: async () => ({}) } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const err = (await fetchAdultVideos({ categoryQuery: 'milf', page: 1 }).catch(
+      (e: unknown) => e as Error,
+    )) as Error;
+    expect(err.message).toMatch(/Eporner: HTTP 403 · RedTube: timeout/);
+    expect(err.message).not.toMatch(/https?:\/\//);
+  });
+
+  it('mixed feed all fail: aggregate error instead of generic message', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) =>
+      isRedTube(input)
+        ? redTubeEmpty()
+        : ({ ok: false, status: 503, json: async () => ({}) } as unknown as Response),
+    ) as unknown as typeof fetch;
+
+    await expect(fetchAdultVideos({ page: 1 })).rejects.toThrow(
+      /Eporner: HTTP 503 · RedTube: no results/,
+    );
+  });
+});
+
+describe('VIP vault explore/streams error states (source guards)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { readFileSync } = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { resolve } = require('node:path') as typeof import('node:path');
+  const read = (rel: string) => readFileSync(resolve(__dirname, '..', rel), 'utf8');
+
+  it('explore error/loading branches key off displayedVideos so extras stay visible', () => {
+    const screen = read('src/screens/AdultVaultScreen.tsx');
+    expect(screen).toContain('loadingVideos && displayedVideos.length === 0');
+    expect(screen).toContain('error && displayedVideos.length === 0');
+    expect(screen).not.toContain('error && videos.length === 0');
+    // Error banner + retry above the merged list, and retry reloads extras too.
+    expect(screen).toContain('void loadTelegramSection();');
+    expect(screen).toContain('void loadTeraboxSection();');
+    expect(screen).toContain("'No videos returned by the catalog'");
+  });
+
+  it('streams tab distinguishes load error from not-configured', () => {
+    const screen = read('src/screens/AdultVaultScreen.tsx');
+    expect(screen).toContain('streamsError');
+    expect(screen).toContain("Couldn't load VIP playlist");
+    expect(screen).toContain('No custom VIP playlist configured');
+  });
+
+  it('vip catalog config read is time-bounded', () => {
+    const api = read('src/firebase/vip/api.ts');
+    expect(api).toContain('VIP catalog config timed out');
+    expect(api).toContain('8_000');
+  });
+});

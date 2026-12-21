@@ -94,11 +94,17 @@ import {
   parseSubtitleText,
 } from '@/src/utils/subtitles';
 import {
+  SUBTITLE_TOAST_MESSAGE,
+  claimSubtitleToast,
   combineSubtitleErrors,
   loadFirstReadableSubtitle,
   subtitleCandidateUrls,
   subtitleMediaKey,
 } from '@/src/utils/subtitleSearch';
+import {
+  playbackErrorMessage,
+  shouldRetryPinnedQuality,
+} from '@/src/utils/playbackErrorMessage';
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
   sleepTimerDeadlineMs,
@@ -188,7 +194,7 @@ import type {
 } from '@/src/services/StreamflixService';
 import type { WyzieSubtitle } from '@/src/services/WyzieService';
 import { writeNativeVttCache } from '@/src/utils/nativeSubtitleCache';
-import { WyzieService } from '@/src/services/WyzieService';
+import { WyzieError, WyzieService } from '@/src/services/WyzieService';
 import type { LocalDownloadedSubtitle } from '@/src/services/DownloadService';
 import type { Episode, MediaItem } from '@/src/types';
 import { isTV } from '@/src/utils/tv';
@@ -1336,7 +1342,14 @@ export const PlayerCore = ({
           setNativeVttUri(null);
           setNativeVttTrackId(null);
           setNativeSubtitleLoading(false);
-          setNativeSubtitleError(err instanceof Error ? err.message : 'Subtitle download failed.');
+          // Only WyzieError messages are drawer-safe (fixed friendly strings);
+          // a local file read or parser failure can carry raw paths/exception
+          // text, so those collapse to a generic download failure.
+          setNativeSubtitleError(
+            err instanceof WyzieError
+              ? err.message
+              : 'Subtitle download failed.',
+          );
         }
       }
     })();
@@ -1375,12 +1388,13 @@ export const PlayerCore = ({
             subtitleOffsetSeconds,
           );
           if (!cancelled) setNativeVttUri(uri);
-        } catch (err) {
+        } catch {
           if (!cancelled) {
             setNativeVttUri(null);
-            setNativeSubtitleError(
-              err instanceof Error ? err.message : 'Could not write the subtitle file.',
-            );
+            // Filesystem errors carry cache paths and platform exception
+            // text — never show them; one generic sentence is all the
+            // drawer needs.
+            setNativeSubtitleError('Could not write the subtitle file.');
           }
         }
       })();
@@ -1438,28 +1452,32 @@ export const PlayerCore = ({
 
   // Subtitle failures otherwise only surface inside the settings drawer, so
   // "nothing shows up" looks like a broken player rather than a subtitle
-  // problem. Toast the first failure of each kind; the ref resets when the
-  // error clears (e.g. the user picks a track that works).
-  const lastSubtitleToastRef = useRef<string | null>(null);
+  // problem. Toast once per media identity per app session — deduped at
+  // module level (`claimSubtitleToast`) because server failover remounts this
+  // component and a per-mount ref re-toasted the same failure every time.
+  // The toast text is fixed and generic; the (sanitized) detail stays in the
+  // settings drawer, never in a toast.
   useEffect(() => {
     const message = nativeSubtitleError ?? wyzieCueError ?? wyzieError;
-    if (!message) {
-      lastSubtitleToastRef.current = null;
-      return;
-    }
-    if (lastSubtitleToastRef.current === message) return;
-    lastSubtitleToastRef.current = message;
+    if (!message) return;
+    if (!claimSubtitleToast(subtitleSyncMediaKey)) return;
     toast.show({
       placement: 'top',
       duration: 3600,
       render: ({ id }) => (
         <Toast nativeID={id} action="warning" variant="solid">
           <ToastTitle>Subtitles unavailable</ToastTitle>
-          <ToastDescription>{message}</ToastDescription>
+          <ToastDescription>{SUBTITLE_TOAST_MESSAGE}</ToastDescription>
         </Toast>
       ),
     });
-  }, [nativeSubtitleError, wyzieCueError, wyzieError, toast]);
+  }, [
+    nativeSubtitleError,
+    wyzieCueError,
+    wyzieError,
+    subtitleSyncMediaKey,
+    toast,
+  ]);
 
   // -------------------------------------------------------------------------
   // Player state (mirrors what expo-video's `useEvent`/`player.*` used to
@@ -1473,6 +1491,20 @@ export const PlayerCore = ({
   const isPlaying = !paused;
   const [status, setStatus] = useState<PlaybackStatus>('loading');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Latch for the native error handler: ExoPlayer can emit onError repeatedly
+  // for one failure, and each emission used to re-fire the failover callback
+  // (stacked server-switch toasts). One handling per mount; reset when a load
+  // succeeds (`onLoad`) or the playback identity changes without a remount,
+  // so a later, genuinely new failure is still handled.
+  const playbackErrorLatchedRef = useRef(false);
+  useEffect(() => {
+    playbackErrorLatchedRef.current = false;
+  }, [playbackIdentityKey]);
+  // A manual quality switch is a new rendition attempt: if the previous one
+  // errored (latched), this one's failure must still be handled.
+  useEffect(() => {
+    playbackErrorLatchedRef.current = false;
+  }, [selectedVariantUri]);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [playableDuration, setPlayableDuration] = useState(0);
@@ -1913,6 +1945,9 @@ export const PlayerCore = ({
   const onLoad = useCallback(
     (e: OnLoadData) => {
       markPlayback('native_load');
+      // A successful load ends any previous failure episode: a mid-playback
+      // error after this is a new failure, not a repeat of the latched one.
+      playbackErrorLatchedRef.current = false;
       setStatus('ready');
       setDuration(e.duration);
       if (Array.isArray(e.videoTracks) && e.videoTracks.length > 0) {
@@ -2041,6 +2076,10 @@ export const PlayerCore = ({
 
   const onError = useCallback(
     (e: OnVideoErrorData) => {
+      // Once per mount (see `playbackErrorLatchedRef`): repeat emissions for
+      // the same failure must not re-fire failover or re-toast.
+      if (playbackErrorLatchedRef.current) return;
+      playbackErrorLatchedRef.current = true;
       recordPlaybackError(e);
       if (isLocalDownload) {
         setStatus('error');
@@ -2053,8 +2092,14 @@ export const PlayerCore = ({
       // fine (1080p segments 404 while 480/720 are healthy). Failing the
       // whole source over here is how "switched to 1080p, ended up watching
       // 480p from somewhere else" happens — hand the screen a chance to
-      // remount this SAME stream on adaptive quality first.
-      if (selectedVariantUri != null && onPinnedQualityFailed) {
+      // remount this SAME stream on adaptive quality first. Connection/IO
+      // failures are excluded: the stream itself could not be reached or
+      // read, so replaying it at another quality only delays failing over.
+      if (
+        selectedVariantUri != null &&
+        onPinnedQualityFailed &&
+        shouldRetryPinnedQuality(e.error)
+      ) {
         const failedLabel = selectedVariant?.label ?? 'That quality';
         setStatus('loading');
         setErrorMessage(null);
@@ -2062,13 +2107,10 @@ export const PlayerCore = ({
         return;
       }
       setStatus('error');
-      const err = e.error;
-      setErrorMessage(
-        err?.localizedDescription ||
-          err?.errorString ||
-          err?.error ||
-          'The source could not be loaded.',
-      );
+      // Fixed friendly sentence per failure kind — never the raw native
+      // errorString/localizedDescription (ExoPlayer codes, Java exception
+      // names, hosts/IPs).
+      setErrorMessage(playbackErrorMessage(e.error));
       // Let `PlayerScreen` fail over to another server — this inline error
       // card gets unmounted anyway once it nulls `source` and remounts a
       // fresh `PlayerCore` against the next one.

@@ -33,17 +33,16 @@ export class WyzieError extends Error {
  * with a plain TypeError for everything else the platform could not do. Naming
  * the timeout as a timeout is what makes "the CDN was slow" distinguishable from
  * "the request was blocked" on a screen that shows one line.
+ *
+ * The raw rejection is never shown: its message can carry the host, an IP, or
+ * a platform exception string, none of which the user can act on. Every
+ * non-timeout failure maps to the same fixed friendly sentence.
  */
-const failureFor = (err: unknown, url: string, timeoutMessage: string): WyzieError => {
+const failureFor = (err: unknown, timeoutMessage: string): WyzieError => {
   if (err instanceof Error && err.name === 'AbortError') return new WyzieError(timeoutMessage);
-  const host = (() => {
-    try {
-      return new URL(url).host;
-    } catch {
-      return 'the subtitle server';
-    }
-  })();
-  return new WyzieError(`Could not reach ${host}. ${err instanceof Error ? err.message : ''}`.trim());
+  return new WyzieError(
+    "Couldn't reach the subtitle service. Check your connection and try again.",
+  );
 };
 
 /** Browser-like UA so Cloudflare (vdrk) does not 403 RN/okhttp fetches. */
@@ -115,25 +114,22 @@ class WyzieServiceImpl {
     language,
     format = 'srt',
   }: SearchParams): Promise<WyzieSubtitle[]> {
+    // Missing build-time configuration is not something the user can fix, so
+    // it is reported generically — env var names and rebuild instructions are
+    // developer detail that must not reach the subtitle drawer.
     if (!this.apiKey) {
-      throw new WyzieError(
-        'No Wyzie API key is configured. Set EXPO_PUBLIC_WYZIE_API_KEY and rebuild — ' +
-          'EXPO_PUBLIC_* values are inlined into the bundle at build time.',
-      );
+      throw new WyzieError("Subtitles aren't available in this build.");
     }
 
     // `required()` yields '' for an unset env var, and `new URL('/search')`
     // would then throw a bare `TypeError: Invalid URL` — which reads like a
-    // parsing bug rather than a missing environment variable. Name the
-    // variable instead, the same way the TMDB client does.
+    // parsing bug rather than missing configuration. Report it as the same
+    // generic unavailable state instead.
     let url: URL;
     try {
       url = new URL(`${this.baseUrl}/search`);
     } catch {
-      throw new WyzieError(
-        'EXPO_PUBLIC_WYZIE_BASE_URL is not a valid URL. Set it and rebuild — ' +
-          'EXPO_PUBLIC_* values are inlined into the bundle at build time.',
-      );
+      throw new WyzieError("Subtitles aren't available in this build.");
     }
     url.searchParams.set('id', String(tmdbId));
     url.searchParams.set('key', this.apiKey);
@@ -180,16 +176,12 @@ class WyzieServiceImpl {
       ) {
         return [data as WyzieSubtitle];
       }
-      const detail =
-        data &&
-        typeof data === 'object' &&
-        typeof (data as { error?: unknown }).error === 'string'
-          ? `: ${(data as { error: string }).error}`
-          : '';
-      throw new WyzieError(`Wyzie returned an unexpected response${detail}.`);
+      // Any server-supplied error detail is dropped: it is untrusted text
+      // that can carry hosts, keys, or stack detail into the UI.
+      throw new WyzieError('Wyzie returned an unexpected response.');
     } catch (err) {
       if (err instanceof WyzieError) throw err;
-      throw failureFor(err, requestUrl, 'Wyzie search timed out.');
+      throw failureFor(err, 'Wyzie search timed out.');
     } finally {
       clearTimeout(timer);
     }
@@ -235,7 +227,7 @@ class WyzieServiceImpl {
       return text;
     } catch (err) {
       if (err instanceof WyzieError) throw err;
-      throw failureFor(err, url, 'Subtitle download timed out.');
+      throw failureFor(err, 'Subtitle download timed out.');
     } finally {
       clearTimeout(timer);
     }

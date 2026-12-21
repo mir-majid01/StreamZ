@@ -450,6 +450,65 @@ export function interleaveAdultFeeds(lists: AdultVideoItem[][]): AdultVideoItem[
   return out;
 }
 
+/**
+ * Short, user-safe reason for a catalog source failure. Raw error text can
+ * carry request URLs / query strings, so only a status, a timeout/network
+ * label, or a stripped, truncated message is ever surfaced.
+ */
+const sanitizeCatalogReason = (err: unknown): string => {
+  const name =
+    err && typeof err === 'object' ? String((err as { name?: unknown }).name ?? '') : '';
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (name === 'AbortError' || /abort|timed?\s*out/i.test(message)) return 'timeout';
+  const http = message.match(/HTTP\s+(\d{3})/i);
+  if (http) return `HTTP ${http[1]}`;
+  if (/fetch failed|network|connection|offline/i.test(message)) return 'network error';
+  const stripped = message
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return stripped || 'unavailable';
+};
+
+type SettledCatalog = PromiseSettledResult<AdultVideoSearchResult>[];
+
+/** Fulfilled pages that actually contain videos; an empty page is a failure for fallback purposes. */
+const nonEmptyPages = (settled: SettledCatalog): AdultVideoSearchResult[] =>
+  settled
+    .filter(
+      (r): r is PromiseFulfilledResult<AdultVideoSearchResult> =>
+        r.status === 'fulfilled' && r.value.items.length > 0,
+    )
+    .map((r) => r.value);
+
+/** Deduped per-source failure reasons (empty success counts as "no results"). */
+const settledFailureReasons = (settled: SettledCatalog): string[] => {
+  const reasons: string[] = [];
+  for (const r of settled) {
+    const reason =
+      r.status === 'rejected'
+        ? sanitizeCatalogReason(r.reason)
+        : r.value.items.length === 0
+          ? 'no results'
+          : null;
+    if (reason && !reasons.includes(reason)) reasons.push(reason);
+  }
+  return reasons;
+};
+
+const catalogAggregateError = (parts: Array<[string, string[]]>): Error => {
+  const detail = parts
+    .filter(([, reasons]) => reasons.length > 0)
+    .map(([source, reasons]) => `${source}: ${reasons.join(', ')}`)
+    .join(' · ');
+  return new Error(
+    detail ? `Unable to load catalog (${detail}).` : 'Unable to load catalog.',
+  );
+};
+
+const mergeReasons = (...lists: string[][]): string[] => [...new Set(lists.flat())];
+
 export async function fetchAdultVideos(options: {
   query?: string;
   categoryQuery?: string;
@@ -465,9 +524,7 @@ export async function fetchAdultVideos(options: {
     const epornerSettled = await Promise.allSettled(
       MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 12)),
     );
-    const epornerOk = epornerSettled
-      .filter((r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled')
-      .map((r) => r.value);
+    const epornerOk = nonEmptyPages(epornerSettled);
     if (epornerOk.length > 0) {
       return {
         items: interleaveAdultFeeds(epornerOk.map((s) => s.items)),
@@ -475,14 +532,13 @@ export async function fetchAdultVideos(options: {
         totalPages: Math.max(...epornerOk.map((s) => s.totalPages)),
       };
     }
+    // Empty-but-successful Eporner pages must not suppress the RedTube fallback.
     const rtSettled = await Promise.allSettled([
       fetchRedTubeSearchPage('american', order, page),
       fetchRedTubeSearchPage('european', order, page),
       fetchRedTubeSearchPage('milf', order, page),
     ]);
-    const rtOk = rtSettled
-      .filter((r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled')
-      .map((r) => r.value);
+    const rtOk = nonEmptyPages(rtSettled);
     if (rtOk.length > 0) {
       return {
         items: interleaveAdultFeeds(rtOk.map((s) => s.items)),
@@ -490,22 +546,22 @@ export async function fetchAdultVideos(options: {
         totalPages: Math.max(...rtOk.map((s) => s.totalPages)),
       };
     }
-    throw new Error('Unable to load feed.');
+    throw catalogAggregateError([
+      ['Eporner', settledFailureReasons(epornerSettled)],
+      ['RedTube', settledFailureReasons(rtSettled)],
+    ]);
   }
 
   const q = (rawQuery || catQuery || 'all').slice(0, 80);
   const multiFeeds = !rawQuery && catQuery
     ? ADULT_CATEGORY_MULTI_FEEDS[catQuery.toLowerCase()]
     : undefined;
+  let epornerReasons: string[] = [];
   if (multiFeeds && multiFeeds.length > 0) {
     const settled = await Promise.allSettled(
       multiFeeds.map((feed) => fetchEpornerSearchPage(feed, order, page, 12)),
     );
-    const ok = settled
-      .filter(
-        (r): r is PromiseFulfilledResult<AdultVideoSearchResult> => r.status === 'fulfilled',
-      )
-      .map((r) => r.value);
+    const ok = nonEmptyPages(settled);
     if (ok.length > 0) {
       return {
         items: interleaveAdultFeeds(ok.map((result) => result.items)),
@@ -513,12 +569,31 @@ export async function fetchAdultVideos(options: {
         totalPages: Math.max(...ok.map((result) => result.totalPages)),
       };
     }
+    // All multi-feed pages empty/failed: fall through to the single-query
+    // Eporner attempt and then RedTube instead of returning an empty feed.
+    epornerReasons = settledFailureReasons(settled);
   }
+
   try {
-    return await fetchEpornerSearchPage(q, order, page, 30);
-  } catch {
-    return await fetchRedTubeSearchPage(q, order, page);
+    const eporner = await fetchEpornerSearchPage(q, order, page, 30);
+    if (eporner.items.length > 0) return eporner;
+    epornerReasons = mergeReasons(epornerReasons, ['no results']);
+  } catch (e) {
+    epornerReasons = mergeReasons(epornerReasons, [sanitizeCatalogReason(e)]);
   }
+
+  let redTubeReasons: string[];
+  try {
+    const redTube = await fetchRedTubeSearchPage(q, order, page);
+    if (redTube.items.length > 0) return redTube;
+    redTubeReasons = ['no results'];
+  } catch (e) {
+    redTubeReasons = [sanitizeCatalogReason(e)];
+  }
+  throw catalogAggregateError([
+    ['Eporner', epornerReasons],
+    ['RedTube', redTubeReasons],
+  ]);
 }
 
 async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultStreams> {

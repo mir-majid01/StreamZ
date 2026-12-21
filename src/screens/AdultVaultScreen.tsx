@@ -179,6 +179,9 @@ export const AdultVaultScreen = ({
   const [streamsTitle, setStreamsTitle] = useState('VIP Streams');
   const [streamsConfigured, setStreamsConfigured] = useState(false);
   const [streamsRefreshing, setStreamsRefreshing] = useState(false);
+  // Non-null only when the config/playlist load itself failed; a successful
+  // load with streamsConfigured=false means "not configured", not an error.
+  const [streamsError, setStreamsError] = useState<string | null>(null);
 
   const [telegramChannels, setTelegramChannels] = useState<string[]>([]);
   const [telegramStored, setTelegramStored] = useState<string[]>([]);
@@ -290,20 +293,29 @@ export const AdultVaultScreen = ({
     [],
   );
 
-  const loadCustomStreams = useCallback(async (withSpinner = false) => {
-    if (withSpinner) setStreamsRefreshing(true);
+  const loadCustomStreams = useCallback(async (_withSpinner = false) => {
+    // Always flag loading so the empty state can tell "still loading" apart
+    // from "not configured" / "load failed".
+    setStreamsRefreshing(true);
     try {
       const feed = await loadVipCustomFeed();
       if (!mountedRef.current) return;
       setStreams(feed.items);
       setStreamsTitle(feed.title);
       setStreamsConfigured(feed.configured);
-    } catch {
+      setStreamsError(null);
+    } catch (e) {
       if (!mountedRef.current) return;
-      setStreams([]);
-      setStreamsConfigured(false);
+      // Config/playlist failure is distinct from "not configured": keep any
+      // streams already shown and surface the error instead of clearing to
+      // the not-configured empty state.
+      setStreamsError(
+        e instanceof Error && e.message
+          ? e.message
+          : 'Unable to load the VIP playlist.',
+      );
     } finally {
-      if (mountedRef.current && withSpinner) setStreamsRefreshing(false);
+      if (mountedRef.current) setStreamsRefreshing(false);
     }
   }, []);
 
@@ -370,6 +382,18 @@ export const AdultVaultScreen = ({
       if (mountedRef.current) setTeraboxLoading(false);
     }
   }, []);
+
+  // Explore retry reloads the main catalog and the merged Telegram/Terabox
+  // extras together, so a catalog failure doesn't leave stale extras (and
+  // vice versa).
+  const retryExplore = useCallback(
+    (isRefresh = false) => {
+      void loadVideosPage(1, false, query, selectedCategory.query, sortOrder, isRefresh);
+      void loadTelegramSection();
+      void loadTeraboxSection();
+    },
+    [loadVideosPage, loadTelegramSection, loadTeraboxSection, query, selectedCategory, sortOrder],
+  );
 
   const verifyAndInit = useCallback(async () => {
     setVerifying(true);
@@ -1027,14 +1051,14 @@ export const AdultVaultScreen = ({
 
       {tab === 'videos' ? (
         <View style={{ flex: 1 }}>
-          {loadingVideos && videos.length === 0 ? (
+          {loadingVideos && displayedVideos.length === 0 ? (
             <View style={{ flex: 1 }}>
               {feedHeader}
               <View style={styles.centered}>
                 <ActivityIndicator color="#E50914" size="large" />
               </View>
             </View>
-          ) : error && videos.length === 0 ? (
+          ) : error && displayedVideos.length === 0 ? (
             <View style={{ flex: 1 }}>
               {feedHeader}
               <View style={styles.centered}>
@@ -1042,9 +1066,7 @@ export const AdultVaultScreen = ({
                   {error}
                 </Text>
                 <Pressable
-                  onPress={() =>
-                    void loadVideosPage(1, false, query, selectedCategory.query, sortOrder)
-                  }
+                  onPress={() => retryExplore()}
                   style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
                 >
                   <Text size="xs" bold className="text-white">
@@ -1059,13 +1081,38 @@ export const AdultVaultScreen = ({
               data={displayedVideos}
               keyExtractor={(item) => item.id}
               numColumns={cols}
-              ListHeaderComponent={feedHeader}
+              ListHeaderComponent={
+                <>
+                  {feedHeader}
+                  {error ? (
+                    <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
+                      <Text size="xs" style={{ color: '#FCA5A5', flex: 1 }}>
+                        {error}
+                      </Text>
+                      <Pressable
+                        onPress={() => retryExplore()}
+                        hitSlop={8}
+                        style={[styles.tabPill, styles.tabPillActive]}
+                      >
+                        <Text size="xs" bold className="text-white">
+                          Retry
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : loadingVideos ? (
+                    <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
+                      <ActivityIndicator color="#E50914" size="small" />
+                      <Text size="xs" style={{ color: '#9CA3AF', flex: 1 }}>
+                        Loading catalog…
+                      </Text>
+                    </View>
+                  ) : null}
+                </>
+              }
               refreshControl={
                 <RefreshControl
                   refreshing={refreshing}
-                  onRefresh={() =>
-                    void loadVideosPage(1, false, query, selectedCategory.query, sortOrder, true)
-                  }
+                  onRefresh={() => retryExplore(true)}
                   tintColor="#E50914"
                 />
               }
@@ -1074,9 +1121,21 @@ export const AdultVaultScreen = ({
               renderItem={renderVideoCard}
               ListEmptyComponent={
                 <View style={styles.emptyBox}>
-                  <Text size="sm" style={{ color: '#9CA3AF' }}>
-                    No videos matched your search.
+                  <Text size="sm" style={{ color: '#9CA3AF', textAlign: 'center' }}>
+                    {query.trim()
+                      ? 'No videos matched your search.'
+                      : 'No videos returned by the catalog'}
                   </Text>
+                  {!query.trim() ? (
+                    <Pressable
+                      onPress={() => retryExplore()}
+                      style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
+                    >
+                      <Text size="xs" bold className="text-white">
+                        Retry
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               }
               ListFooterComponent={
@@ -1127,18 +1186,65 @@ export const AdultVaultScreen = ({
           data={displayedStreams}
           keyExtractor={(item) => item.id}
           contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
+          ListHeaderComponent={
+            streamsError && displayedStreams.length > 0 ? (
+              <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
+                <Text size="xs" style={{ color: '#FCA5A5', flex: 1 }}>
+                  Couldn't refresh the VIP playlist: {streamsError}
+                </Text>
+                <Pressable
+                  onPress={() => void loadCustomStreams(true)}
+                  hitSlop={8}
+                  style={[styles.tabPill, styles.tabPillActive]}
+                >
+                  <Text size="xs" bold className="text-white">
+                    Retry
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null
+          }
           ListEmptyComponent={
-            <View style={styles.emptyBox}>
-              <Radio size={28} color="#6B7280" />
-              <Text size="sm" bold className="text-white mt-3">
-                {streamsConfigured ? 'No streams matched' : 'No custom VIP playlist configured'}
-              </Text>
-              <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                {streamsConfigured
-                  ? 'Try clearing the search filter.'
-                  : 'Admins can attach a custom VIP M3U or JSON feed in StreamZ Admin.'}
-              </Text>
-            </View>
+            streamsRefreshing && !streamsError ? (
+              <View style={styles.centered}>
+                <ActivityIndicator color="#E50914" size="large" />
+                <Text size="xs" style={{ color: '#9CA3AF', marginTop: 10 }}>
+                  Loading VIP playlist…
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.emptyBox}>
+                <Radio size={28} color="#6B7280" />
+                <Text size="sm" bold className="text-white mt-3">
+                  {streamsError
+                    ? "Couldn't load VIP playlist"
+                    : streamsConfigured
+                      ? query.trim()
+                        ? 'No streams matched'
+                        : 'Playlist returned no streams'
+                      : 'No custom VIP playlist configured'}
+                </Text>
+                <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
+                  {streamsError
+                    ? streamsError
+                    : streamsConfigured
+                      ? query.trim()
+                        ? 'Try clearing the search filter.'
+                        : 'The configured playlist is empty right now.'
+                      : 'Admins can attach a custom VIP M3U or JSON feed in StreamZ Admin.'}
+                </Text>
+                {streamsError ? (
+                  <Pressable
+                    onPress={() => void loadCustomStreams(true)}
+                    style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
+                  >
+                    <Text size="xs" bold className="text-white">
+                      Retry
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            )
           }
           renderItem={({ item }) => (
             <Pressable onPress={() => openStreamDetail(item)} style={styles.streamRow}>

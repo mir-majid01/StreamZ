@@ -350,6 +350,22 @@ const probeStreamUrl = async (
             try {
               const childText = await childRes.text();
               playlistBodyOk = childText.includes('#EXTM3U');
+              // Segment-deep: master+variant answering is not proof of
+              // playback (anime CDNs often serve manifests from a live host
+              // and segments from a dead one -> Exo connection-failed).
+              // Probe the variant's first segment too.
+              if (playlistBodyOk) {
+                const segLine = childText.split(/\r?\n/).map((l)=>l.trim()).find((l)=>l && !l.startsWith('#'));
+                if (segLine) {
+                  let segUrl: string|null = null;
+                  try { segUrl = new URL(segLine, childRes.url || childUrl).toString(); } catch { segUrl = null; }
+                  if (segUrl && /^https?:\/\//i.test(segUrl)) {
+                    const segRes = await fetch(segUrl, { headers: { 'User-Agent': USER_AGENT, Accept: '*/*', Range: 'bytes=0-1023', ...headers }, signal: controller.signal });
+                    void segRes.body?.cancel?.().catch(() => {});
+                    if (!segRes.ok && segRes.status !== 416) playlistBodyOk = false;
+                  }
+                }
+              }
             } catch {
               playlistBodyOk = false;
             }
@@ -1398,10 +1414,11 @@ const extractMeowTv = async (
   const subtitles = (decJson.result?.subtitles ?? [])
     .filter((t): t is { url: string; label?: string; lang?: string } => Boolean(t?.url))
     .map((t) => ({ label: t.label || t.lang || 'Unknown', file: t.url }));
-  const resultHeaders =
-    decJson.result?.headers && Object.keys(decJson.result.headers).length > 0
-      ? { 'User-Agent': USER_AGENT, ...decJson.result.headers }
-      : { 'User-Agent': USER_AGENT };
+  const resultHeaders = {
+    ...(source.headers ?? {}),
+    'User-Agent': USER_AGENT,
+    ...(decJson.result?.headers ?? {}),
+  };
   log('meowtv: ok', source.name, shortUrl(url));
   return {
     ...source,
@@ -1915,7 +1932,8 @@ const extractTooniboy = async (
 
       const vmOrigin = originOfUrl(vmRes.url || vidmolyUrl) || 'https://vidmoly.net';
       const vmHeaders: Record<string, string> = {
-        Referer: `${vmOrigin}/`,
+        Referer: vidmolyUrl,
+        Origin: vmOrigin,
         'User-Agent': USER_AGENT,
       };
       let vmMasterRes: Response;
