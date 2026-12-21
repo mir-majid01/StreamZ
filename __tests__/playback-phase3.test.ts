@@ -335,7 +335,7 @@ describe('performance instrumentation wiring', () => {
     expect(screen).toContain('recordPlaybackFailover(reason)');
     expect(screen).toContain("recordPlaybackFailover('audio_mismatch')");
     expect(screen).toContain('recordPlaybackError(error)');
-    expect(core).toContain("markPlayback('player_mount')");
+    expect(core).toContain('recordPlayerMount()');
     expect(core).toContain("markPlayback('manifest')");
     expect(core).toContain("markPlayback('native_load_start')");
     expect(core).toContain("markPlayback('native_load')");

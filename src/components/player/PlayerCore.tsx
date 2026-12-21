@@ -43,6 +43,7 @@ import {
   markPlayback,
   recordPlaybackBufferState,
   recordPlaybackError,
+  recordPlayerMount,
 } from '@/src/utils/playbackTelemetry';
 import { LONG_BUFFERING_REBUFFER_MS } from '@/src/utils/issueReport';
 import {
@@ -462,7 +463,10 @@ export const PlayerCore = ({
   }, []);
 
   useEffect(() => {
-    markPlayback('player_mount');
+    // Count every mount: `player_mount` keeps its first-occurrence meaning for
+    // the startup timeline, while the session summary reports how many times
+    // this target actually mounted the player (audit finding F1).
+    recordPlayerMount();
   }, []);
 
   const handleSelectServer = useCallback(

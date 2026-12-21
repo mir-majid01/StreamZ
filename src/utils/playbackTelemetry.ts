@@ -45,6 +45,13 @@ export interface PlaybackTelemetrySnapshot {
   rebufferTotalMs: number;
   errorCount: number;
   errorCodes: string[];
+  /**
+   * How many times a player was mounted for this session (1 = the first
+   * mount). `player_mount` is a first-occurrence mark, so a remount storm —
+   * the player being torn down and rebuilt repeatedly on one target — was
+   * invisible in the summary. Audit finding F1.
+   */
+  playerMounts: number;
   endedReason: string | null;
 }
 
@@ -161,6 +168,11 @@ export const formatPlaybackSummary = (
     `resolution=${valueOrDash(span(snapshot, 'resolution_start', 'resolution_done'))}`,
     `probe=${valueOrDash(markRelative(snapshot, 'probe_done'))}`,
     `player_mount=${valueOrDash(markRelative(snapshot, 'player_mount'))}`,
+    `mounts=${snapshot.playerMounts}`,
+    `resolution_done=${valueOrDash(markRelative(snapshot, 'resolution_done'))}`,
+    `resolution_to_mount=${valueOrDash(
+      span(snapshot, 'resolution_done', 'player_mount'),
+    )}`,
     `manifest=${valueOrDash(markRelative(snapshot, 'manifest'))}`,
     `native_load=${valueOrDash(markRelative(snapshot, 'native_load'))}`,
     `ready=${valueOrDash(markRelative(snapshot, 'ready'))}`,
@@ -187,6 +199,7 @@ interface ActivePlaybackSession {
   rebufferTotalMs: number;
   errorCount: number;
   errorCodes: string[];
+  playerMounts: number;
   endedReason: string | null;
 }
 
@@ -225,6 +238,7 @@ export class PlaybackTelemetry {
       rebufferTotalMs: 0,
       errorCount: 0,
       errorCodes: [],
+      playerMounts: 0,
       endedReason: null,
     };
     this.log(
@@ -256,6 +270,26 @@ export class PlaybackTelemetry {
     if (name === 'first_frame' || name === 'first_progress') {
       this.log(`[playback] ${formatPlaybackSummary(this.snapshot())}`);
     }
+  }
+
+  /**
+   * Count a player mount and mark the first one.
+   *
+   * `player_mount` stays a first-occurrence mark (it is what the startup
+   * timeline measures), but every later mount is counted separately, so a
+   * repeated remount of the same target is visible in the summary instead of
+   * looking like a healthy single mount.
+   */
+  recordPlayerMount(): void {
+    const session = this.active;
+    if (!session) return;
+    session.playerMounts += 1;
+    const first = session.marks.player_mount == null;
+    if (first) session.marks.player_mount = this.now();
+    this.log(
+      `[playback] id=${session.id} player_mount=${session.playerMounts} ` +
+        `+${Math.max(0, this.now() - session.startedAt)}ms`,
+    );
   }
 
   recordFailover(reason?: string): void {
@@ -334,6 +368,7 @@ export class PlaybackTelemetry {
       rebufferTotalMs: session.rebufferTotalMs + ongoing,
       errorCount: session.errorCount,
       errorCodes: [...session.errorCodes],
+      playerMounts: session.playerMounts,
       endedReason: session.endedReason,
     };
   }
@@ -367,6 +402,8 @@ export const recordPlaybackError = (error: unknown): void =>
   playbackTelemetry.recordError(error);
 export const recordPlaybackBufferState = (isBuffering: boolean): void =>
   playbackTelemetry.recordBufferState(isBuffering);
+export const recordPlayerMount = (): void =>
+  playbackTelemetry.recordPlayerMount();
 export const peekPlaybackSnapshot = (): PlaybackTelemetrySnapshot | null =>
   playbackTelemetry.peek();
 export const endPlaybackSession = (
