@@ -166,9 +166,12 @@ describe('preferred audio language matching', () => {
     expect(buildPreferredAudioOrder('')).toEqual(['en', 'hi']);
   });
 
-  it('enriches generic native labels using HLS #EXT-X-MEDIA audio renditions while preserving native index', () => {
+  it('enriches a declared-language track from the HLS renditions and never guesses by position', () => {
     const native = [
+      // Generic label: the positional fallback used to rename this one after
+      // the first rendition in the manifest, which is a guess, not evidence.
       track({ index: 2, title: 'Track 1', language: 'und' }),
+      // Declared language: matched for real.
       track({ index: 5, title: 'Track 2', language: 'hin' }),
     ];
     const enriched = enrichAudioTrackOptions(native, [
@@ -176,7 +179,7 @@ describe('preferred audio language matching', () => {
       { groupId: 'aud', name: 'Hindi Dub', language: 'hi', uri: 'https://x/hi.m3u8', isDefault: false, autoselect: false },
     ]);
     expect(enriched).toEqual([
-      { index: 2, label: 'English' },
+      { index: 2, label: 'Track 1' },
       { index: 5, label: 'Hindi · Hindi Dub' },
     ]);
   });

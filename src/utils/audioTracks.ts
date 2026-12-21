@@ -319,6 +319,16 @@ export const isGenericAudioLabel = (raw?: string | null): boolean => {
  * Enrich native `<Video onAudioTracks>` entries with HLS `#EXT-X-MEDIA:TYPE=AUDIO`
  * rendition metadata when the native player only exposed a generic label
  * ("Track 1", "und") or raw language code. Always preserves native `index`.
+ *
+ * Matching is by declared language only. The previous version fell back to
+ * "same position in the rendition list as in the native track list" whenever
+ * both lists had the same length, which assumed two independent orderings
+ * agreed. They do not: ExoPlayer orders tracks by its own selection rules and
+ * the manifest orders renditions by declaration, so a positional guess could
+ * label a Japanese track "Hindi" and — because the label then looks verified —
+ * the audio picker would offer a language the stream never carried (audit
+ * finding A2). A track we cannot match by language keeps its honest generic
+ * label.
  */
 export const enrichAudioTrackOptions = (
   tracks: AudioTrack[],
@@ -332,18 +342,12 @@ export const enrichAudioTrackOptions = (
     const trackCode =
       normalizeAudioLanguageCode(track?.language) ||
       normalizeAudioLanguageCode(track?.title);
-    const matched =
-      (trackCode
-        ? renditions.find(
-            (r) =>
-              normalizeAudioLanguageCode(r.language) === trackCode ||
-              normalizeAudioLanguageCode(r.name) === trackCode,
-          )
-        : undefined) ??
-      (isGenericAudioLabel(option.label) &&
-      renditions.length === tracks.length
-        ? renditions[position]
-        : undefined);
+    if (!trackCode) return option;
+    const matched = renditions.find(
+      (r) =>
+        normalizeAudioLanguageCode(r.language) === trackCode ||
+        normalizeAudioLanguageCode(r.name) === trackCode,
+    );
 
     // The channel count only exists in the manifest, so the quality readout
     // is rebuilt once the rendition is known.

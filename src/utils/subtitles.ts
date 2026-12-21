@@ -247,6 +247,14 @@ export const toWebVtt = (raw: string): string => {
   if (/^WEBVTT(?:[\s\t]|$)/i.test(normalized)) return normalized;
   const cues = parseSubtitleText(normalized);
   if (cues.length > 0) return cuesToWebVtt(cues);
+  // An ASS/SSA file that parsed to nothing is malformed (no `[Events]`
+  // section, a `Format:` line whose field order we could not honour, timings
+  // that never increase). Wrapping its raw body in a WEBVTT header — the old
+  // fallback — hands ExoPlayer `Dialogue: 0,0:00:01.00,...` lines as caption
+  // text, so the viewer sees control data instead of subtitles. Emit an empty
+  // (valid) document instead: no text is more honest than garbage, and the
+  // caller's "no readable cues" path can report it (audit finding C1).
+  if (hasAssMarkers(normalized)) return 'WEBVTT\n\n';
   // Unrecognized text: keep the legacy timestamp normalisation fallback so
   // callers still get a syntactically wrapped document.
   const body = normalized.replace(
