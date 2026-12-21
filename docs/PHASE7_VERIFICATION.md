@@ -123,3 +123,69 @@ which is the mission's rule applied literally.
   was only visible there.
 - **Device:** exercised on the virtual screen. Hentai and VIP screens are not
   opened on device by policy.
+
+## Phase 1.3 — the "server silently changed to ScreenScape" report
+
+**Classification: physical-device test (virtual screen), plus static inspection.**
+
+### What was claimed
+
+That automatic failover was persisting a fallback server over the user's saved
+preference, so Settings began reporting ScreenScape after a session in which the
+user had chosen Streamflix.
+
+### Static inspection — the claim is not reproducible in code
+
+`useServers().setActive` is the only writer of the persisted preference, and it
+is called from exactly one place in the player: `switchToServer(id, …)` when the
+caller passes `{ persist: true }`. Only `handleSelectServer` (an explicit user
+tap on a server row) passes it. `tryNextServer` — the automatic failover path —
+calls `switchToServer(next.id, …)` with no `persist`, and sets the session-only
+`sessionServerId` instead.
+
+### Device experiment — the persisted preference survives a full failover cycle
+
+Run on the installed 2.3.30 build, virtual screen:
+
+1. **Baseline.** Settings → Playback server read `Streamflix`.
+2. **Explicit user switch.** Tapped the `ScreenScape` row. Settings then read
+   `ScreenScape` — the one path that is supposed to persist, and it did.
+3. **Failover stress.** Force-stopped the app, relaunched (to prove the value
+   came from storage), opened the hero title, and let it play through a complete
+   failure: listing succeeded (25 candidates), every REST resolver failed
+   (`meowtv: http 410`, four WebView scrapers cancelled on the first-contact
+   deadline), the last WebView timed out after 16 s, and the app reached
+   "No video available".
+4. **Re-read Settings after the failure.** It still read `ScreenScape` — the
+   value the user set in step 2, not any of the servers failover tried.
+
+So the report was a misreading of a real symptom: the user pressed Play on
+Streamflix, the app failed over through other servers, and the *Settings screen*
+kept showing the last server they had explicitly chosen. No preference was
+written by failover.
+
+### What was actually wrong (and is now fixed)
+
+The failure was not preference corruption; it was that **nothing in the product
+could state which server was preferred, which was being attempted, which was
+playing, and why a fallback was happening.** With only "the active server" on
+screen, an automatic failover and a deliberate switch were indistinguishable —
+which is exactly why the report concluded the preference had been rewritten.
+
+- `src/utils/playbackHandoff.ts` now models preferred / attempting / playing as
+  separate values with an explicit `reason`, and `describePlaybackStatus`
+  renders them. `playing` requires an observed first frame; a resolved URL alone
+  prints `not playing`.
+- The developer rail (`ServerLoadingSideNav`) shows the four rows while
+  resolving, so the next investigation does not have to infer them from logs.
+- 5 tests in `__tests__/playback-handoff.test.ts` pin the surface, including
+  that a fallback is labelled with its reason rather than appearing as a silent
+  difference.
+
+### Not yet done
+
+The controlled public HLS harness (test assets behind a hook) has not been
+built, so audio/subtitle/quality verification against known-good streams is
+still outstanding. The failover experiment above reached failure on live
+providers, which proves the preference path but not playback integrity.
+

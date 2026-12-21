@@ -17,6 +17,7 @@ import {
   beginHandoff,
   commitHandoff,
   configuredServerId,
+  describePlaybackStatus,
   initialHandoff,
   shouldShowNoSource,
   type HandoffState,
@@ -112,6 +113,82 @@ describe('playback handoff', () => {
     // Still pending: nothing about the replacement has been confirmed.
     expect(pending.status).toBe('pending');
     expect(pending.attemptingServerId).not.toBe(pending.playingServerId);
+  });
+});
+
+describe('playback status surface', () => {
+  it('names the preferred, attempted and playing servers separately', () => {
+    const pending = beginHandoff(playingOn('streamflix'), {
+      serverId: 'screenscape',
+      reason: 'automatic_failover',
+    });
+    const rows = describePlaybackStatus({
+      preferredServerId: 'streamflix',
+      handoff: pending,
+      playing: true,
+    });
+    expect(rows.preferred).toBe('streamflix');
+    expect(rows.attempting).toBe('screenscape');
+    expect(rows.playing).toBe('streamflix');
+    expect(rows.reason).toBe('automatic_failover');
+  });
+
+  it('never reports a resolved attempt as playing before a first frame', () => {
+    const committed = commitHandoff(
+      beginHandoff(playingOn('streamflix'), {
+        serverId: 'screenscape',
+        reason: 'automatic_failover',
+      }),
+      'screenscape',
+    );
+    const rows = describePlaybackStatus({
+      preferredServerId: 'streamflix',
+      handoff: committed,
+      // No observed playback: the source resolved, which is not a picture.
+      playing: false,
+    });
+    expect(rows.playing).toBe('not playing');
+  });
+
+  it('shows a fallback as a named reason rather than a silent difference', () => {
+    const committed = commitHandoff(
+      beginHandoff(playingOn('streamflix'), {
+        serverId: 'screenscape',
+        reason: 'automatic_failover',
+      }),
+      'screenscape',
+    );
+    const rows = describePlaybackStatus({
+      preferredServerId: 'streamflix',
+      handoff: committed,
+      playing: true,
+    });
+    // Playing something other than the preference is not hidden.
+    expect(rows.playing).toBe('screenscape');
+    expect(rows.preferred).toBe('streamflix');
+    expect(rows.reason).toBe('automatic_failover');
+  });
+
+  it('falls back to the preferred server before any attempt exists', () => {
+    const rows = describePlaybackStatus({
+      preferredServerId: 'streamflix',
+      handoff: null,
+      playing: false,
+    });
+    expect(rows.preferred).toBe('streamflix');
+    expect(rows.attempting).toBe('streamflix');
+    expect(rows.playing).toBe('not playing');
+    expect(rows.reason).toBe('resolving');
+  });
+
+  it('prints a placeholder instead of inventing a server when none is known', () => {
+    const rows = describePlaybackStatus({
+      preferredServerId: null,
+      handoff: null,
+      playing: false,
+    });
+    expect(rows.preferred).toBe('—');
+    expect(rows.attempting).toBe('—');
   });
 });
 

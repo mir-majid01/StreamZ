@@ -137,3 +137,65 @@ export const configuredServerId = <TServerId extends string>(
   state.status === 'pending' || state.status === 'abandoned'
     ? state.attemptingServerId
     : state.playingServerId;
+
+/**
+ * The four facts that the Phase 1.3 investigation needed and the app could not
+ * state: which server the user *preferred*, which one is being *attempted*,
+ * which one is actually *playing*, and *why* a fallback is happening.
+ *
+ * They are separate on purpose. Conflating "preferred" with "playing" is what
+ * made a background failover look like a deliberate switch, and conflating
+ * "attempted" with "playing" is what produced the black screen A3 fixed. A
+ * diagnostics surface that showed only one of them could not have told the two
+ * apart either.
+ */
+export interface PlaybackStatusInputs<TServerId extends string> {
+  /** The server persisted as the user's preference (`useServers().activeServer`). */
+  preferredServerId: TServerId | null;
+  /** Session handoff state; null before the first attempt. */
+  handoff: HandoffState<TServerId> | null;
+  /** True while a player is mounted and has produced a first frame. */
+  playing: boolean;
+}
+
+export interface PlaybackStatusRows {
+  preferred: string;
+  attempting: string;
+  playing: string;
+  reason: string;
+}
+
+const DASH = '—';
+
+/**
+ * Render the status surface as four labelled values.
+ *
+ * Deliberately never infers: "playing" is only named when the caller has
+ * observed a mounted, playing player — a resolved URL is not playback. When
+ * the preferred server and the playing server differ, the reason line says so,
+ * so a fallback is visible rather than silent.
+ */
+export const describePlaybackStatus = <TServerId extends string>(
+  inputs: PlaybackStatusInputs<TServerId>,
+): PlaybackStatusRows => {
+  const preferred = inputs.preferredServerId ?? null;
+  const attempting = inputs.handoff?.attemptingServerId ?? preferred;
+  const playingServer = inputs.playing
+    ? (inputs.handoff?.playingServerId ?? preferred)
+    : null;
+  const reason = inputs.handoff?.reason ?? null;
+
+  const fallback =
+    playingServer != null &&
+    preferred != null &&
+    playingServer !== preferred;
+
+  return {
+    preferred: preferred ?? DASH,
+    attempting: attempting ?? DASH,
+    playing: playingServer ?? 'not playing',
+    reason: fallback
+      ? `${reason ?? 'fallback'}`
+      : reason ?? (inputs.playing ? 'direct' : 'resolving'),
+  };
+};

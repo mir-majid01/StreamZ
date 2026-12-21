@@ -52,6 +52,7 @@ import {
   abandonHandoff,
   beginHandoff,
   commitHandoff,
+  describePlaybackStatus,
   initialHandoff,
   type HandoffReason,
   type HandoffState,
@@ -2892,6 +2893,29 @@ export const PlayerScreen = ({
   // resolver debug switch is explicitly on in Settings > Playback. Normal use
   // gets the clean full-screen state below, where no provider name can appear.
   const devRailVisible = scraperDebugEnabled && !playingDownloaded;
+  /**
+   * Phase 1.3: the four facts kept separate.
+   *
+   * `preferred` is the user's persisted choice (`useServers`), never the session
+   * failover target — so the rail can state plainly that the app is playing a
+   * server the user did not pick. `playing` requires an observed first frame;
+   * a resolved source alone is not playback.
+   */
+  const playbackStatus = useMemo(() => {
+    const serverName = (id: string | null) =>
+      id ? (servers.find((s) => s.id === id)?.name ?? id) : '—';
+    const rows = describePlaybackStatus({
+      preferredServerId: configuredServer.id ?? null,
+      handoff,
+      playing: playbackConfirmed,
+    });
+    return {
+      preferred: serverName(rows.preferred === '—' ? null : rows.preferred),
+      attempting: serverName(rows.attempting === '—' ? null : rows.attempting),
+      playing: rows.playing === 'not playing' ? rows.playing : serverName(rows.playing),
+      reason: rows.reason,
+    };
+  }, [configuredServer.id, servers, handoff, playbackConfirmed]);
   const needsImdbForWebview = webviewBatch.some((srv) => {
     const pattern = type === 'tv' ? srv.tvUrlPattern : srv.movieUrlPattern;
     return Boolean(pattern?.includes('{imdbId}'));
@@ -2959,6 +2983,7 @@ export const PlayerScreen = ({
         <ServerLoadingSideNav
           servers={servers}
           activeServerId={activeServer.id}
+          status={playbackStatus}
           triedServerIds={triedServerIds}
           onSelectServer={(id) =>
             handleSelectServer(id, effectiveResumeFrom ?? 0)

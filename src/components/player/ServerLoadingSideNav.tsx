@@ -35,6 +35,19 @@ interface ServerLoadingSideNavProps {
   tryingStreamflixSourceId?: string | null;
   triedStreamflixIds?: Set<string>;
   onSelectStreamflixSource?: (id: string) => void;
+  /**
+   * Developer-only: the four separate facts the Phase 1.3 investigation needed —
+   * preferred / attempting / playing / why a fallback is happening. Rendered as a
+   * labelled block so a background failover can never look like a deliberate
+   * switch (the app used to show only "the active server", which conflated
+   * them). Values are already human labels, never URLs.
+   */
+  status?: {
+    preferred: string;
+    attempting: string;
+    playing: string;
+    reason: string;
+  };
   /** Debug-mode only: Hide collapses this list; a Show chip brings it back. */
   canHide?: boolean;
 }
@@ -64,6 +77,7 @@ export const ServerLoadingSideNav = ({
   tryingStreamflixSourceId,
   triedStreamflixIds,
   onSelectStreamflixSource,
+  status,
   canHide = false,
 }: ServerLoadingSideNavProps) => {
   const [hidden, setHidden] = useState(false);
@@ -115,6 +129,31 @@ export const ServerLoadingSideNav = ({
         ) : null}
       </HStack>
       <ScrollView>
+        {status ? (
+          <VStack space="xs" className="px-4 pb-2 pt-3">
+            {(
+              [
+                ['Preferred', status.preferred],
+                ['Attempting', status.attempting],
+                ['Playing', status.playing],
+                ['Why', status.reason],
+              ] as const
+            ).map(([label, value]) => (
+              <HStack key={label} className="items-baseline justify-between">
+                <Text size="2xs" className="text-muted-foreground">
+                  {label}
+                </Text>
+                <Text
+                  size="2xs"
+                  numberOfLines={1}
+                  className="ml-2 flex-1 text-right text-foreground"
+                >
+                  {value}
+                </Text>
+              </HStack>
+            ))}
+          </VStack>
+        ) : null}
         <VStack space="xs" className="p-2">
           {servers.map((s) => {
             const active = s.id === activeServerId;
