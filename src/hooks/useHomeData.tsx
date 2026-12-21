@@ -88,10 +88,6 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
     () => buildHomeFeed(region, getRegionName(region)),
     [region],
   );
-  const feedRef = useRef(feed);
-  feedRef.current = feed;
-  const regionRef = useRef(region);
-  regionRef.current = region;
 
   const [hero, setHero] = useState<MediaItem[]>([]);
   const [rows, setRows] = useState<HomeRow[]>([]);
@@ -112,7 +108,12 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
   const filledRef = useRef<Map<string, HomeRow>>(new Map());
   const wave1PromiseRef = useRef<Promise<void> | null>(null);
   const wave1DoneRef = useRef(false);
-  const wave2GenerationRef = useRef(0);
+  // One generation for both waves: every attempt (prefetch, refresh,
+  // region change) supersedes all earlier ones, so a slow stale wave-1
+  // can never overwrite newer hero/rows or launch wave-2 for a dead feed.
+  const generationRef = useRef(0);
+  const startedRef = useRef(false);
+  const loadedRegionRef = useRef<string | null>(null);
 
   const notice = useMemo(() => {
     const parts = [
@@ -122,20 +123,20 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
     return parts.length ? parts.join(' ') : null;
   }, [contentNotice, failedPosters]);
 
-  const commitRows = useCallback(() => {
-    setRows(assembleRows(feedRef.current, filledRef.current));
+  const commitRows = useCallback((feedSnapshot: HomeRowSpec[]) => {
+    setRows(assembleRows(feedSnapshot, filledRef.current));
   }, []);
 
   const loadWave2 = useCallback(
-    (generation: number) => {
-      const specs = feedRef.current.filter((spec) => spec.wave === 2);
+    (generation: number, feedSnapshot: HomeRowSpec[]) => {
+      const specs = feedSnapshot.filter((spec) => spec.wave === 2);
       for (const spec of specs) {
         void fetchCategoryPage(spec.query, 1)
           .then((data) => {
-            if (generation !== wave2GenerationRef.current) return;
+            if (generation !== generationRef.current) return;
             if (!data.length) return;
             filledRef.current.set(spec.id, rowFromSpec(spec, data));
-            commitRows();
+            commitRows(feedSnapshot);
           })
           .catch(() => {
             // Failed wave-2 rows are omitted; they must not fail the home feed.
@@ -146,79 +147,97 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
   );
 
   /**
-   * Movies and TV are fetched independently, so one broken half of the feed can
-   * no longer hide the other. Never throws: a blocked feed is reported through
-   * `error` with the reason TMDB or the network actually gave.
+   * Returns blocked, or null when superseded by a newer attempt.
+   * Region/feed are snapshots captured at attempt start — never refs,
+   * which may already hold the next region.
    */
-  const loadWave1 = useCallback(async (): Promise<boolean> => {
-    const wave = await fetchHomeWave1(regionRef.current);
-    const blocked = wave1IsBlocked(wave);
-    const sentence = describeWave1Failures(wave.failures);
+  const loadWave1 = useCallback(
+    async (
+      generation: number,
+      regionSnapshot: string,
+      feedSnapshot: HomeRowSpec[],
+    ): Promise<boolean | null> => {
+      const wave = await fetchHomeWave1(regionSnapshot);
+      if (generation !== generationRef.current) return null;
+      const blocked = wave1IsBlocked(wave);
+      const sentence = describeWave1Failures(wave.failures);
 
-    setHero(wave.movies.slice(0, HERO_COUNT));
+      setHero(wave.movies.slice(0, HERO_COUNT));
 
-    const next = new Map<string, HomeRow>();
-    for (const spec of feedRef.current) {
-      if (spec.wave !== 1) continue;
-      const data = spec.query.kind === 'popularTv' ? wave.tv : wave.movies;
-      if (!data.length) continue;
-      next.set(spec.id, rowFromSpec(spec, data));
-    }
-    filledRef.current = next;
-    commitRows();
+      const next = new Map<string, HomeRow>();
+      for (const spec of feedSnapshot) {
+        if (spec.wave !== 1) continue;
+        const data = spec.query.kind === 'popularTv' ? wave.tv : wave.movies;
+        if (!data.length) continue;
+        next.set(spec.id, rowFromSpec(spec, data));
+      }
+      filledRef.current = next;
+      commitRows(feedSnapshot);
 
-    setError(blocked ? (sentence ?? 'No titles are available right now.') : null);
-    setContentNotice(blocked ? null : sentence);
-    setCanRetry(wave1Retryable(wave.failures));
-    return blocked;
-  }, [commitRows]);
+      setError(blocked ? (sentence ?? 'No titles are available right now.') : null);
+      setContentNotice(blocked ? null : sentence);
+      setCanRetry(wave1Retryable(wave.failures));
+      return blocked;
+    },
+    [commitRows],
+  );
+
+  const runAttempt = useCallback(
+    async (isRefresh: boolean): Promise<void> => {
+      const generation = ++generationRef.current;
+      const regionSnapshot = region;
+      const feedSnapshot = feed;
+      startedRef.current = true;
+      loadedRegionRef.current = regionSnapshot;
+      wave1DoneRef.current = false;
+      if (isRefresh) setRefreshing(true);
+      try {
+        const blocked = await loadWave1(generation, regionSnapshot, feedSnapshot);
+        if (blocked === null) return; // superseded; newer attempt owns state
+        wave1DoneRef.current = true;
+        if (!blocked) loadWave2(generation, feedSnapshot);
+      } finally {
+        if (generation === generationRef.current) {
+          setRefreshing(false);
+          setLoading(false);
+        }
+      }
+    },
+    [feed, region, loadWave1, loadWave2],
+  );
+
+  // Region change (settings pick or stored region landing after an early
+  // US prefetch) refetches for the new region. Guarded by startedRef so
+  // nothing fetches before splash/home first asks.
+  const runAttemptRef = useRef(runAttempt);
+  runAttemptRef.current = runAttempt;
+  useEffect(() => {
+    if (!startedRef.current) return;
+    if (loadedRegionRef.current === region) return;
+    setRefreshing(true);
+    void runAttemptRef.current(false);
+  }, [region]);
 
   const prefetch = useCallback(async () => {
-    if (wave1DoneRef.current) return;
-    if (wave1PromiseRef.current) return wave1PromiseRef.current;
-
-    const run = (async () => {
-      try {
-        const blocked = await loadWave1();
-        wave1DoneRef.current = true;
-        // One attempt per session: the request layer already retried transient
-        // failures, and a key or network that is simply absent will not fix
-        // itself before the next explicit refresh.
-        if (!blocked) {
-          wave2GenerationRef.current += 1;
-          loadWave2(wave2GenerationRef.current);
-        }
-      } finally {
-        setLoading(false);
-      }
-    })();
-
+    if (wave1DoneRef.current && loadedRegionRef.current === region) return;
+    if (wave1PromiseRef.current && loadedRegionRef.current === region) {
+      return wave1PromiseRef.current;
+    }
+    const run = runAttempt(false);
     wave1PromiseRef.current = run;
     try {
       await run;
     } finally {
-      wave1PromiseRef.current = null;
+      if (wave1PromiseRef.current === run) wave1PromiseRef.current = null;
     }
-  }, [loadWave1, loadWave2]);
+  }, [region, runAttempt]);
 
   const refresh = useCallback(() => {
-    setRefreshing(true);
-    wave1DoneRef.current = false;
-    wave2GenerationRef.current += 1;
     // The metadata cache would otherwise serve this gesture its own answer from
     // minutes ago: a refresh that shows the same rows did nothing, visibly.
     tmdbMetadataCache.clear();
-    void (async () => {
-      try {
-        const blocked = await loadWave1();
-        wave1DoneRef.current = true;
-        if (!blocked) loadWave2(wave2GenerationRef.current);
-      } finally {
-        setRefreshing(false);
-        setLoading(false);
-      }
-    })();
-  }, [loadWave1, loadWave2]);
+    void runAttempt(true);
+  }, [loadWave1, runAttempt]);
 
   const value = useMemo(
     () => ({

@@ -1,6 +1,9 @@
 import { getFirestoreDoc } from './firestoreRest.js';
 import { getGoogleAccessToken } from './googleAuth.js';
 import type { Env } from './types.js';
+import { consumeRateLimit } from './rateLimit.js';
+
+export { consumeRateLimit } from './rateLimit.js';
 
 export const DEFAULT_AI_MODEL = 'minimaxai/minimax-m3.1-flash';
 
@@ -66,7 +69,6 @@ export interface StoredAiConfig {
 export const AI_CONFIG_DOC_PATH = 'notificationState/aiConfig';
 const CONFIG_CACHE_TTL_MS = 60_000;
 const USER_STATUS_CACHE_TTL_MS = 60_000;
-const RATE_WINDOW_MS = 60_000;
 const MAX_REQUESTS_PER_MIN_UID = 20;
 const MAX_REQUESTS_PER_MIN_IP = 40;
 const MAX_MESSAGES = 20;
@@ -103,30 +105,6 @@ export function maskApiKey(key: string): string {
   if (!key) return '';
   if (key.length <= 12) return '••••';
   return `••••${key.slice(-4)}`;
-}
-
-export function consumeRateLimit(
-  bucketMap: Map<string, number[]>,
-  key: string,
-  limit: number,
-  nowMs = Date.now(),
-): { allowed: boolean; retryAfterSec: number } {
-  const cutoff = nowMs - RATE_WINDOW_MS;
-  const list = (bucketMap.get(key) ?? []).filter((ts) => ts > cutoff);
-  if (list.length >= limit) {
-    const oldest = list[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_WINDOW_MS - nowMs) / 1000));
-    bucketMap.set(key, list);
-    return { allowed: false, retryAfterSec };
-  }
-  list.push(nowMs);
-  bucketMap.set(key, list);
-  // Prevent unbounded map growth in long-lived isolates.
-  if (bucketMap.size > 5_000) {
-    const firstKey = bucketMap.keys().next().value;
-    if (firstKey !== undefined) bucketMap.delete(firstKey);
-  }
-  return { allowed: true, retryAfterSec: 0 };
 }
 
 export function checkAiRateLimits(
@@ -337,7 +315,7 @@ const ALLOWED_RESEARCH_HOSTS = new Set([
   'api.themoviedb.org',
 ]);
 
-async function safeJsonGet(url: string, fetchFn: typeof fetch, timeoutMs = RESEARCH_TIMEOUT_MS): Promise<unknown | null> {
+async function safeJsonGet(url: string, fetchFn: typeof fetch, timeoutMs = RESEARCH_TIMEOUT_MS, clientSignal?: AbortSignal): Promise<unknown | null> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -347,8 +325,11 @@ async function safeJsonGet(url: string, fetchFn: typeof fetch, timeoutMs = RESEA
   if (parsed.protocol !== 'https:' || !ALLOWED_RESEARCH_HOSTS.has(parsed.hostname)) {
     return null;
   }
+  if (clientSignal?.aborted) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onClientAbort = () => controller.abort();
+  clientSignal?.addEventListener('abort', onClientAbort, { once: true });
   try {
     const res = await fetchFn(parsed.toString(), {
       method: 'GET',
@@ -364,6 +345,7 @@ async function safeJsonGet(url: string, fetchFn: typeof fetch, timeoutMs = RESEA
     return null;
   } finally {
     clearTimeout(timer);
+    clientSignal?.removeEventListener('abort', onClientAbort);
   }
 }
 
@@ -390,6 +372,7 @@ export async function runEntertainmentResearch(
   env: Env,
   fetchFn: typeof fetch = fetch,
   onStage?: (stage: string, label: string, status: 'active' | 'done' | 'failed', detail?: string) => void,
+  clientSignal?: AbortSignal,
 ): Promise<{
   sources: AiSourceRef[];
   contextBlock: string;
@@ -406,10 +389,12 @@ export async function runEntertainmentResearch(
 
   const enc = encodeURIComponent(primaryQuery);
   const tasks: Array<Promise<{ provider: 'tmdb' | 'tvmaze' | 'wikipedia'; data: unknown }>> = [
-    safeJsonGet(`https://api.tvmaze.com/search/shows?q=${enc}`, fetchFn).then((data) => ({ provider: 'tvmaze' as const, data })),
+    safeJsonGet(`https://api.tvmaze.com/search/shows?q=${enc}`, fetchFn, RESEARCH_TIMEOUT_MS, clientSignal).then((data) => ({ provider: 'tvmaze' as const, data })),
     safeJsonGet(
       `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(`${primaryQuery} film OR series OR actor`)}&format=json&srlimit=3`,
       fetchFn,
+      RESEARCH_TIMEOUT_MS,
+      clientSignal,
     ).then((data) => ({ provider: 'wikipedia' as const, data })),
   ];
   if (env.TMDB_API_KEY?.trim()) {
@@ -417,6 +402,8 @@ export async function runEntertainmentResearch(
       safeJsonGet(
         `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(env.TMDB_API_KEY.trim())}&query=${enc}&include_adult=false&page=1`,
         fetchFn,
+        RESEARCH_TIMEOUT_MS,
+        clientSignal,
       ).then((data) => ({ provider: 'tmdb' as const, data })),
     );
   }
@@ -495,7 +482,7 @@ export async function runEntertainmentResearch(
     onStage?.('reading', 'Reading relevant pages', 'active', wikiTitles.join(', '));
     const wikiSummaries = await Promise.allSettled(
       wikiTitles.map((t) =>
-        safeJsonGet(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t.replace(/\s+/g, '_'))}`, fetchFn),
+        safeJsonGet(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t.replace(/\s+/g, '_'))}`, fetchFn, RESEARCH_TIMEOUT_MS, clientSignal),
       ),
     );
     for (let i = 0; i < wikiSummaries.length; i += 1) {
@@ -599,17 +586,91 @@ export function isRequestTooLarge(contentLengthHeader: string | null): boolean {
   return Number.isFinite(n) && n > MAX_REQUEST_BYTES;
 }
 
+/**
+ * Deadline covering headers AND body. Streaming callers touch() on each
+ * chunk (idle timeout — a flat total cap would kill legit long thinking
+ * streams); non-streaming callers never touch (total deadline). Client
+ * disconnect aborts immediately so generation/quota stops burning.
+ */
+export interface UpstreamDeadline {
+  signal: AbortSignal;
+  touch: () => void;
+  abort: () => void;
+  dispose: () => void;
+  readonly timedOut: boolean;
+}
+
+export function createUpstreamDeadline(
+  clientSignal?: AbortSignal,
+  idleMs = NVIDIA_TIMEOUT_MS,
+): UpstreamDeadline {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Upstream timed out'));
+    }, idleMs);
+  };
+  const onClientAbort = () => controller.abort(clientSignal?.reason);
+  if (clientSignal?.aborted) controller.abort(clientSignal.reason);
+  else clientSignal?.addEventListener('abort', onClientAbort, { once: true });
+  arm();
+  return {
+    signal: controller.signal,
+    touch: arm,
+    abort: () => controller.abort(new Error('Client disconnected')),
+    dispose: () => {
+      if (timer) clearTimeout(timer);
+      clientSignal?.removeEventListener('abort', onClientAbort);
+    },
+    get timedOut() {
+      return timedOut;
+    },
+  };
+}
+
+const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
 export async function callNvidiaWithRetry(
   apiKey: string,
   payload: Record<string, unknown>,
   fetchFn: typeof fetch = fetch,
   retries = 2,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<Response> {
+  const timeoutMs = opts.timeoutMs ?? NVIDIA_TIMEOUT_MS;
   let lastRes: Response | null = null;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason ?? new Error('Aborted');
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), NVIDIA_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Upstream timed out'));
+    }, timeoutMs);
+    const onClientAbort = () => controller.abort(opts.signal?.reason);
+    opts.signal?.addEventListener('abort', onClientAbort, { once: true });
     try {
       const res = await fetchFn('https://integrate.api.nvidia.com/v1/chat/completions', {
         method: 'POST',
@@ -623,19 +684,24 @@ export async function callNvidiaWithRetry(
       });
       if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < retries) {
         lastRes = res;
-        await new Promise((r) => setTimeout(r, 350 * 2 ** attempt));
+        // Free the connection before retrying; never retry after abort.
+        await res.body?.cancel().catch(() => undefined);
+        await abortableSleep(350 * 2 ** attempt, opts.signal);
         continue;
       }
       return res;
     } catch (err) {
       lastErr = err;
-      if (attempt >= retries) break;
-      await new Promise((r) => setTimeout(r, 350 * 2 ** attempt));
+      // Never retry a client abort or our own timeout: the same payload
+      // would likely stall again and triple quota burn.
+      if (opts.signal?.aborted || timedOut || attempt >= retries) break;
+      await abortableSleep(350 * 2 ** attempt, opts.signal);
     } finally {
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onClientAbort);
     }
   }
-  if (lastRes) return lastRes;
+  if (lastRes && !opts.signal?.aborted) return lastRes;
   throw lastErr instanceof Error ? lastErr : new Error('Upstream NVIDIA request failed');
 }
 

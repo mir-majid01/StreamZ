@@ -918,7 +918,11 @@ export const PlayerCore = ({
   // inside the hook is exactly what caused next-episode lookups to always
   // resolve to "nothing" even when more episodes existed.
   const autoplayNextEnabled = isTVShow && !!onSelectEpisode;
-  const { nextEpisode: nextEpisodeInfo, loading: nextEpisodeLoading } =
+  const {
+    nextEpisode: nextEpisodeInfo,
+    loading: nextEpisodeLoading,
+    error: nextEpisodeError,
+  } =
     useNextEpisode(item, season, episode, autoplayNextEnabled);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [seriesEnded, setSeriesEnded] = useState(false);
@@ -1583,6 +1587,9 @@ export const PlayerCore = ({
     setPendingAdvance(false);
     if (nextEpisodeInfo) {
       if (!upNextDismissed) playNextEpisode();
+    } else if (nextEpisodeError) {
+      // Fetch failed: unknown, not a finale. Stay on the ended player
+      // (controls/back still work) instead of declaring series end.
     } else if (!watchNextEnabled || !offerWatchNext()) {
       setSeriesEnded(true);
     }
@@ -1590,6 +1597,7 @@ export const PlayerCore = ({
     pendingAdvance,
     nextEpisodeLoading,
     nextEpisodeInfo,
+    nextEpisodeError,
     upNextDismissed,
     playNextEpisode,
     watchNextEnabled,

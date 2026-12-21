@@ -33,6 +33,7 @@ import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
+import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
 import { clearReopenResume } from '@/src/utils/reopenResume';
 import {
   endPlaybackSession,
@@ -184,9 +185,17 @@ export const PlayerScreen = ({
     resumeFrom,
     localSourceId,
     privateVault = false,
-    isAnime,
+    isAnime: routeIsAnime,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
+  // Derive from the current item's metadata; route hint only applies
+  // while the item is still the routed one (party swaps change item).
+  const isAnime = resolveAnimeIdentity(
+    item,
+    item.id === routeItem.id && item.media_type === routeItem.media_type
+      ? routeIsAnime
+      : undefined,
+  );
 
   // Hold a wake lock while the Player screen is mounted so the device won't
   // sleep during playback (or while paused/buffering). Released on unmount.

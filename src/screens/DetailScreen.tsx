@@ -126,6 +126,7 @@ import { partyContentFromItem } from '@/src/party/content';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import { BRAND } from '@/src/config/brand';
+import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
 
 const AnimatedBox = Animated.createAnimatedComponent(Box);
 const RESOLVING_DOWNLOAD_STATE: EpisodeDownloadState = { status: 'resolving' };
@@ -138,11 +139,10 @@ export const DetailScreen = ({
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
   const privateVault = route.params.privateVault === true;
-  // Preserve the tri-state: true = anime/VIP catalog entry, false = explicitly
-  // non-anime entry, undefined = unknown (Tooniboy Hindi is allowed, mismatch
-  // handling stays non-anime). Coercing undefined to false disabled the
-  // verified Hindi provider for anime opened from Search/Home.
-  const isAnime = route.params.isAnime;
+  // Route hint only; definitive identity is derived from metadata below
+  // (anime opened from Search/Home carried no hint and auto-switched on
+  // language mismatch). Tri-state preserved when metadata is missing.
+  const routeIsAnime = route.params.isAnime;
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const deviceKind = useDeviceKind();
@@ -163,6 +163,7 @@ export const DetailScreen = ({
     logoPath,
     watchProviders,
   } = useDetailData(item, region);
+  const isAnime = resolveAnimeIdentity(item, routeIsAnime, details);
   const { isInList, toggle } = useMyList();
   const { servers, activeServer } = useServers();
   const { jobs, enqueue, getJobFor, resume, remove, pause } = useDownloads();
@@ -773,6 +774,7 @@ export const DetailScreen = ({
     movie,
     year,
     audioSettings.preferredLanguage,
+    isAnime,
   ]);
 
   useEffect(() => {
@@ -1037,8 +1039,13 @@ export const DetailScreen = ({
   );
 
   const openSimilar = useCallback(
-    (picked: MediaItem) => navigation.push('Detail', { item: picked, privateVault, isAnime }),
-    [navigation, privateVault, isAnime],
+    (picked: MediaItem) =>
+      navigation.push('Detail', {
+        item: picked,
+        privateVault,
+        isAnime: resolveAnimeIdentity(picked),
+      }),
+    [navigation, privateVault],
   );
   const playEpisode = useCallback(
     (ep: Episode) =>
@@ -1244,7 +1251,11 @@ export const DetailScreen = ({
         similarLoadingMore={similarLoadingMore}
         onLoadMoreSimilar={loadMoreSimilar}
         onPressSimilar={(picked) =>
-          navigation.push('Detail', { item: picked, privateVault, isAnime })
+          navigation.push('Detail', {
+            item: picked,
+            privateVault,
+            isAnime: resolveAnimeIdentity(picked),
+          })
         }
         watchProviders={privateVault ? [] : watchProviders}
         onOpenProvider={(pid) =>

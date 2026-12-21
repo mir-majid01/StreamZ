@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -85,10 +86,13 @@ const CatalogRegionContext = createContext<CatalogRegionContextValue>({
 export const CatalogRegionProvider = ({ children }: { children: ReactNode }) => {
   const [region, setRegionState] = useState(DEFAULT_REGION);
   const [loaded, setLoaded] = useState(false);
+  const userSetRef = useRef(false);
 
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY)
       .then((raw) => {
+        // A user pick that landed before storage resolved wins.
+        if (userSetRef.current) return;
         if (isCatalogRegion(raw)) {
           setRegionState(raw as string);
           return;
@@ -104,6 +108,7 @@ export const CatalogRegionProvider = ({ children }: { children: ReactNode }) => 
 
   const setRegion = useCallback((code: string) => {
     if (!isCatalogRegion(code)) return;
+    userSetRef.current = true;
     setRegionState(code);
     AsyncStorage.setItem(STORAGE_KEY, code).catch(() => {});
   }, []);

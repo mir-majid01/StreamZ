@@ -11,7 +11,12 @@ import {
   unsubscribeTokenFromTopic,
 } from '../dist/fcm.js';
 import { compareSemver, runScheduledChecks, utcDayBounds } from '../dist/checks.js';
-import { timingSafeEqualSecret, verifyFirebaseIdToken } from '../dist/googleAuth.js';
+import {
+  authorizeAdminRequest,
+  resetAdminAuthThrottleForTest,
+  timingSafeEqualSecret,
+  verifyFirebaseIdToken,
+} from '../dist/googleAuth.js';
 import { decodeValue, encodeValue } from '../dist/firestoreRest.js';
 import {
   generateCanonicalVipBody,
@@ -23,6 +28,8 @@ import {
 import {
   DEFAULT_AI_MODEL,
   buildNvidiaPayload,
+  callNvidiaWithRetry,
+  createUpstreamDeadline,
   checkAiRateLimits,
   classifyIntent,
   resetAiCachesForTest,
@@ -633,6 +640,130 @@ test('Worker security headers, unauth /ai-chat rejection, and console HTML escap
     baseEnv,
   );
   assert.equal(aiUnauth.status, 401);
+});
+
+test('admin routes are not CORS-readable; public routes keep wildcard', async () => {
+  for (const path of ['/vip/overview', '/broadcast', '/admin/status', '/telegram/overview']) {
+    const res = await worker.fetch(new Request(`https://w.test${path}`, { method: 'OPTIONS' }), baseEnv);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, path);
+  }
+  const pub = await worker.fetch(new Request('https://w.test/ai-chat', { method: 'OPTIONS' }), baseEnv);
+  assert.equal(pub.headers.get('access-control-allow-origin'), '*');
+  assert.ok(!pub.headers.get('access-control-allow-headers')?.includes('X-Admin-Secret'));
+
+  const unauthBroadcast = await worker.fetch(
+    new Request('https://w.test/broadcast', { method: 'POST', body: '{}' }),
+    baseEnv,
+  );
+  assert.equal(unauthBroadcast.status, 401);
+  assert.equal(unauthBroadcast.headers.get('access-control-allow-origin'), null);
+
+  const pubConfig = await worker.fetch(new Request('https://w.test/ai/config'), {
+    ...baseEnv,
+    NVIDIA_API_KEY: 'nvapi-test-only-not-real',
+  });
+  assert.equal(pubConfig.headers.get('access-control-allow-origin'), '*');
+});
+
+test('admin auth throttle: failure-only, credential-present only, success clears', async () => {
+  resetAdminAuthThrottleForTest();
+  const bad = (ip) =>
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': 'wrong', 'cf-connecting-ip': ip },
+    });
+  // Credential-less requests never fill the bucket (app /ai/config safety).
+  for (let i = 0; i < 20; i += 1) {
+    const res = await authorizeAdminRequest(
+      new Request('https://w.test/ai/config', { headers: { 'cf-connecting-ip': '1.2.3.4' } }),
+      baseEnv,
+    );
+    assert.equal(res.throttled, undefined);
+  }
+  for (let i = 0; i < 10; i += 1) {
+    const res = await authorizeAdminRequest(bad('1.2.3.4'), baseEnv);
+    assert.equal(res.authorized, false);
+    assert.equal(res.throttled, undefined);
+  }
+  const throttled = await authorizeAdminRequest(bad('1.2.3.4'), baseEnv);
+  assert.equal(throttled.throttled, true);
+  assert.ok(throttled.retryAfterSec >= 1);
+  // Even the correct secret is refused while throttled; other IPs unaffected.
+  const correct = await authorizeAdminRequest(
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET, 'cf-connecting-ip': '1.2.3.4' },
+    }),
+    baseEnv,
+  );
+  assert.equal(correct.authorized, false);
+  const otherIp = await authorizeAdminRequest(
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET, 'cf-connecting-ip': '5.6.7.8' },
+    }),
+    baseEnv,
+  );
+  assert.equal(otherIp.authorized, true);
+  resetAdminAuthThrottleForTest();
+});
+
+test('NVIDIA retry: no retry on timeout/client abort, retries 503, deadline covers body', async () => {
+  // Timeout during headers: exactly one attempt.
+  let calls = 0;
+  const hangingFetch = (url, init) =>
+    new Promise((resolve, reject) => {
+      calls += 1;
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+  await assert.rejects(
+    callNvidiaWithRetry('k', {}, hangingFetch, 2, { timeoutMs: 20 }),
+  );
+  assert.equal(calls, 1);
+
+  // Client abort during backoff: no second attempt.
+  const client = new AbortController();
+  calls = 0;
+  const busyFetch = async () => {
+    calls += 1;
+    setTimeout(() => client.abort(new Error('client gone')), 10);
+    return new Response('busy', { status: 503 });
+  };
+  await assert.rejects(
+    callNvidiaWithRetry('k', {}, busyFetch, 2, { signal: client.signal }),
+  );
+  assert.equal(calls, 1);
+
+  // 503 then 200 still retries.
+  calls = 0;
+  const flakyFetch = async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response('busy', { status: 503 })
+      : new Response('{}', { status: 200 });
+  };
+  const ok = await callNvidiaWithRetry('k', {}, flakyFetch, 2, {});
+  assert.equal(ok.status, 200);
+  assert.equal(calls, 2);
+
+  // Deadline aborts a stalled body read; touch() resets the idle timer.
+  const deadline = createUpstreamDeadline(undefined, 30);
+  const stalled = new ReadableStream({
+    start(controller) {
+      deadline.signal.addEventListener(
+        'abort',
+        () => controller.error(deadline.signal.reason),
+        { once: true },
+      );
+    },
+  });
+  await assert.rejects(stalled.getReader().read());
+  assert.equal(deadline.timedOut, true);
+  deadline.dispose();
+
+  const idle = createUpstreamDeadline(undefined, 40);
+  await new Promise((r) => setTimeout(r, 25));
+  idle.touch();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(idle.signal.aborted, false);
+  idle.dispose();
 });
 
 function createInMemoryFirestoreFetch(initialDocs = {}, extraHandler = null) {

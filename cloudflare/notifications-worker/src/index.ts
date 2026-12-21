@@ -8,6 +8,7 @@ import {
   checkAiRateLimits,
   checkUserAllowedForAi,
   classifyIntent,
+  createUpstreamDeadline,
   invalidateAiConfigCache,
   isRequestTooLarge,
   maskApiKey,
@@ -117,7 +118,7 @@ const ADMIN_TOPICS: NotificationTopic[] = ['keys-stock', 'expirations', 'abuse-s
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Secret',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 const adminCorsHeaders = {
@@ -185,14 +186,33 @@ async function writeStoredAiConfig(env: Env, config: StoredAiConfig): Promise<vo
   invalidateAiConfigCache();
 }
 
+// Admin surface is same-origin console / non-browser only: it must never
+// be CORS-readable or preflightable from arbitrary websites. Public app
+// routes keep wildcard CORS (native fetch ignores it; web builds may not).
+const isAdminRoute = (path: string, method: string): boolean =>
+  path === '/admin/status' ||
+  path === '/broadcast' ||
+  path === '/cron/run' ||
+  path.startsWith('/vip/') ||
+  path.startsWith('/release-policy/admin') ||
+  (path.startsWith('/telegram/') && path !== '/telegram/webhook') ||
+  path.startsWith('/integrity/admin/') ||
+  path.startsWith('/free-key/admin/') ||
+  (path === '/ai/config' && method !== 'GET');
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders });
-    }
-
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (request.method === 'OPTIONS') {
+      // No Access-Control-Allow-Origin for admin paths: preflight fails in
+      // browsers, same-origin console and curl are unaffected.
+      return new Response(null, {
+        status: 204,
+        headers: isAdminRoute(path, request.method) ? adminCorsHeaders : corsHeaders,
+      });
+    }
 
     if (request.method === 'GET' && (path === '/' || path === '/console')) {
       return new Response(renderConsoleHtml(env.FIREBASE_PROJECT_ID), {
@@ -333,20 +353,20 @@ export default {
 
     if (request.method === 'POST' && path === '/broadcast') {
       const auth = await authorizeAdminRequest(request, env);
-      if (!auth.authorized) return json({ error: 'Unauthorized' }, 401);
+      if (!auth.authorized) return adminJson({ error: 'Unauthorized' }, 401);
 
       let reqBody: Partial<BroadcastRequest>;
       try {
         reqBody = (await request.json()) as Partial<BroadcastRequest>;
       } catch {
-        return json({ error: 'Invalid JSON body' }, 400);
+        return adminJson({ error: 'Invalid JSON body' }, 400);
       }
 
       const title = typeof reqBody.title === 'string' ? reqBody.title.trim() : '';
       const msgBody = typeof reqBody.body === 'string' ? reqBody.body.trim() : '';
       const target = reqBody.target;
       if (!title || !msgBody) {
-        return json({ error: 'Both title and body are required' }, 400);
+        return adminJson({ error: 'Both title and body are required' }, 400);
       }
 
       const targets: NotificationTopic[] =
@@ -356,7 +376,7 @@ export default {
             ? [target as NotificationTopic]
             : [];
       if (targets.length === 0) {
-        return json({ error: 'Unsupported target topic' }, 400);
+        return adminJson({ error: 'Unsupported target topic' }, 400);
       }
 
       try {
@@ -376,7 +396,7 @@ export default {
             return { topic, messageId: sent.name };
           }),
         );
-        return json({ ok: true, actor: auth.actor, dryRun: Boolean(reqBody.dryRun), results });
+        return adminJson({ ok: true, actor: auth.actor, dryRun: Boolean(reqBody.dryRun), results });
       } catch (err) {
         console.error('[worker] /broadcast error:', err);
         return adminJson({ error: 'Broadcast failed' }, 502);
@@ -978,7 +998,8 @@ export default {
       const activeKey = envKey || kvKey;
       const source = envKey ? 'env' : kvKey ? 'kv' : 'none';
       const defaultModel = validateModelSelection(stored.defaultModel, DEFAULT_AI_MODEL);
-      return json({
+      const respond = auth.authorized ? adminJson : json;
+      return respond({
         configured: Boolean(activeKey),
         source,
         defaultModel,
@@ -1126,10 +1147,18 @@ export default {
       // Streaming NDJSON response emitting real pipeline stages + live NVIDIA SSE deltas.
       if (wantsStream) {
         const encoder = new TextEncoder();
+        // Idle deadline (45s without a chunk) covering headers + body;
+        // client disconnect aborts upstream generation immediately.
+        const deadline = createUpstreamDeadline(request.signal, 45_000);
+        let upstreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
             const send = (event: Record<string, unknown>) => {
-              controller.enqueue(encoder.encode(`${JSON.stringify({ ...event, requestId })}\n`));
+              try {
+                controller.enqueue(encoder.encode(`${JSON.stringify({ ...event, requestId })}\n`));
+              } catch {
+                // Stream already cancelled by the client.
+              }
             };
             try {
               send({ type: 'stage', stage: 'understanding', label: 'Understanding your request', status: 'done', detail: intentInfo.intent });
@@ -1143,6 +1172,7 @@ export default {
                   env,
                   fetch,
                   (stage, label, status, detail) => send({ type: 'stage', stage, label, status, detail }),
+                  deadline.signal,
                 );
                 contextBlock = res.contextBlock;
                 sources = res.sources;
@@ -1163,7 +1193,9 @@ export default {
                 stream: true,
               });
 
-              const upstream = await callNvidiaWithRetry(sharedKey, payload);
+              const upstream = await callNvidiaWithRetry(sharedKey, payload, fetch, 2, {
+                signal: deadline.signal,
+              });
               if (!upstream.ok || !upstream.body) {
                 const code = upstream.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_ERROR';
                 send({ type: 'stage', stage: 'preparing', label: 'Preparing your results', status: 'failed', detail: `HTTP ${upstream.status}` });
@@ -1172,6 +1204,7 @@ export default {
               }
 
               const reader = upstream.body.getReader();
+              upstreamReader = reader;
               const decoder = new TextDecoder();
               let buffer = '';
               let totalContent = '';
@@ -1181,6 +1214,7 @@ export default {
               while (true) {
                 const { value, done } = await reader.read();
                 if (done) break;
+                deadline.touch();
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\n');
                 buffer = lines.pop() ?? '';
@@ -1230,11 +1264,25 @@ export default {
               send({ type: 'stage', stage: 'preparing', label: 'Preparing your results', status: 'done' });
               send({ type: 'done', usedModel: chosenModel, finishReason, hasReasoning: Boolean(totalReasoning) });
             } catch (err) {
-              console.error('[worker] /ai-chat stream error:', requestId, err);
-              send({ type: 'error', code: 'UPSTREAM_ERROR', message: 'Connection interrupted while generating response.' });
+              if (!deadline.signal.aborted) {
+                console.error('[worker] /ai-chat stream error:', requestId, err);
+                send({ type: 'error', code: 'UPSTREAM_ERROR', message: 'Connection interrupted while generating response.' });
+              } else if (deadline.timedOut) {
+                send({ type: 'error', code: 'UPSTREAM_TIMEOUT', message: 'AI provider stalled. Please retry.' });
+              }
+              // Client disconnect: nothing to send, upstream already aborted.
             } finally {
-              controller.close();
+              deadline.dispose();
+              try {
+                controller.close();
+              } catch {
+                // Already cancelled.
+              }
             }
+          },
+          cancel() {
+            deadline.abort();
+            void upstreamReader?.cancel().catch(() => undefined);
           },
         });
         return new Response(stream, {
@@ -1253,7 +1301,14 @@ export default {
         let sources: unknown[] = [];
         let matches: unknown[] = [];
         if (enableResearch && intentInfo.needsResearch && lastUser?.content) {
-          const res = await runEntertainmentResearch(lastUser.content, intentInfo.intent, env);
+          const res = await runEntertainmentResearch(
+            lastUser.content,
+            intentInfo.intent,
+            env,
+            fetch,
+            undefined,
+            request.signal,
+          );
           contextBlock = res.contextBlock;
           sources = res.sources;
           matches = res.matches;
@@ -1268,8 +1323,19 @@ export default {
           temperature,
           stream: false,
         });
-        const upstream = await callNvidiaWithRetry(sharedKey, payload);
-        const text = await upstream.text();
+        // Total deadline covering headers + body read.
+        const deadline = createUpstreamDeadline(request.signal, 60_000);
+        let text: string;
+        let upstream: Response;
+        try {
+          upstream = await callNvidiaWithRetry(sharedKey, payload, fetch, 2, {
+            signal: deadline.signal,
+            timeoutMs: 60_000,
+          });
+          text = await upstream.text();
+        } finally {
+          deadline.dispose();
+        }
         let parsed: Record<string, unknown> | null = null;
         try {
           parsed = JSON.parse(text) as Record<string, unknown>;

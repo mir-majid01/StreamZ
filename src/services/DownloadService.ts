@@ -42,6 +42,11 @@ import {
   type DownloadedKind,
 } from '@/src/utils/downloadIntegrity';
 import { WyzieService } from './WyzieService';
+import {
+  downloadSourceFingerprint,
+  extForUrl,
+  sniffContainerExt,
+} from '@/src/utils/downloadSource';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -104,6 +109,8 @@ export interface DownloadJob {
   audioRenditionUri?: string;
   /** Human-readable name for the selected HLS audio rendition. */
   audioRenditionName?: string;
+  /** Fingerprint of the encode/dub the on-disk segments belong to. */
+  segmentSourceFingerprint?: string;
   subtitleLanguage?: string;
   /** Local subtitle files written next to the video (default language). */
   subtitles?: LocalDownloadedSubtitle[];
@@ -210,15 +217,6 @@ const pad = (n: number, width = 5) => n.toString().padStart(width, '0');
 const inferKind = (url: string): 'hls' | 'file' => {
   if (/\.m3u8/i.test(url) || /[?&]type=m3u8\b/i.test(url)) return 'hls';
   return 'file';
-};
-
-const extForUrl = (url: string, fallback = 'ts'): string => {
-  const lower = url.split('?')[0].toLowerCase();
-  const dot = lower.lastIndexOf('.');
-  if (dot === -1) return fallback;
-  const ext = lower.slice(dot + 1);
-  if (ext.length > 5) return fallback;
-  return ext;
 };
 
 const assertPlausibleDownload = async (
@@ -925,7 +923,7 @@ class DownloadServiceImpl {
       totalBytes: 0,
     });
 
-    const ext = extForUrl(url, 'mp4');
+    const ext = extForUrl(url, 'file');
     if (Platform.OS === 'ios' && IOS_UNSUPPORTED_EXTS.has(ext)) {
       this.updateJob(id, {
         status: 'failed',
@@ -952,6 +950,7 @@ class DownloadServiceImpl {
     // floor alone would wave through as "complete".
     let reportedTotal = 0;
     for (let attempt = 1; attempt <= SEGMENT_RETRIES; attempt++) {
+      reportedTotal = 0;
       if (this.cancelled.has(id)) return;
       const controller = new AbortController();
       this.trackAbort(id, controller);
@@ -970,13 +969,34 @@ class DownloadServiceImpl {
           },
         });
         await assertPlausibleDownload(partFile, 'file');
-        // Server told us how big the file is; if what landed is materially
-        // smaller, the connection dropped mid-transfer. Treat that as a failure
-        // (retryable) rather than a completed-but-corrupt download.
+        // Container sniff on a bounded head read: an error page or wrong
+        // content must not complete as a movie. (assertPlausibleDownload
+        // reads the whole file; head slice keeps this cheap.)
+        try {
+          const head = new Uint8Array(
+            await partFile.slice(0, 8192).arrayBuffer(),
+          );
+          const sniffed = sniffContainerExt(head);
+          if (!sniffed) {
+            throw new Error('Downloaded file is not a recognised media container');
+          }
+          if (Platform.OS === 'ios' && IOS_UNSUPPORTED_EXTS.has(sniffed)) {
+            throw new Error(
+              `${sniffed.toUpperCase()} cannot be played offline on iOS`,
+            );
+          }
+        } catch (e) {
+          if (e instanceof Error && /container|iOS/.test(e.message)) throw e;
+          // Slice unsupported on this platform build: size checks below
+          // still apply; do not fail a good download for a probe error.
+        }
+        // Server told us how big the file is; anything smaller is a
+        // truncated transfer (the old 95% rule waved through a missing
+        // trailing moov). Larger stays allowed (gzip-encoded bodies).
         if (
           reportedTotal > 0 &&
           partFile.size != null &&
-          partFile.size < reportedTotal * 0.95
+          partFile.size < reportedTotal
         ) {
           throw new Error(
             `Incomplete download (${partFile.size} of ${reportedTotal} bytes)`,
@@ -1114,13 +1134,73 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 3) Build URL maps and prepare the segments folder.
+    // 3) Source-identity gate: on-disk segments are positional files.
+    // If this pass resolved a different encode/dub than the partial on
+    // disk, reusing them splices two streams into one corrupt file.
+    // Mismatch (or legacy partial with no provenance) purges segments.
     const segmentsDirUri = `${job.localDir}/segments`;
+    const fingerprint = downloadSourceFingerprint({
+      qualityHeight,
+      audioLanguage: job.audioLanguage,
+      variant: chosenVariant,
+      audio: chosenAudio,
+      video: media,
+      audioPlaylist: audioMedia,
+    });
+    const markerFile = new File(`${segmentsDirUri}/.source-fingerprint`);
+    let storedFingerprint: string | null = null;
+    try {
+      if (markerFile.exists) storedFingerprint = (await markerFile.text()).trim();
+    } catch {
+      storedFingerprint = null;
+    }
+    storedFingerprint = storedFingerprint || job.segmentSourceFingerprint || null;
+    let existingSegmentFiles = 0;
+    try {
+      const dir = new Directory(segmentsDirUri);
+      if (dir.exists) {
+        existingSegmentFiles = dir
+          .list()
+          .filter((entry) => !entry.uri.endsWith('.source-fingerprint')).length;
+      }
+    } catch {
+      existingSegmentFiles = 0;
+    }
+    if (
+      existingSegmentFiles > 0 &&
+      storedFingerprint !== fingerprint
+    ) {
+      log('download source changed; purging partial segments', id);
+      try {
+        const dir = new Directory(segmentsDirUri);
+        if (dir.exists) dir.delete();
+      } catch {
+        /* recreated below */
+      }
+      for (const stale of ['video.m3u8', 'audio.m3u8', 'local.m3u8']) {
+        try {
+          const f = new File(job.localDir, stale);
+          if (f.exists) f.delete();
+        } catch {
+          /* noop */
+        }
+      }
+    }
     try {
       new Directory(segmentsDirUri).create({ intermediates: true });
     } catch {
       /* exists */
     }
+    try {
+      if (markerFile.exists) markerFile.delete();
+      markerFile.create();
+      markerFile.write(fingerprint);
+    } catch {
+      /* job record below is the fallback */
+    }
+    this.updateJob(id, { segmentSourceFingerprint: fingerprint });
+
+    // 4) Build URL maps.
 
     const absLocal = (rel: string): string => {
       const dir = job.localDir.endsWith('/')
@@ -1134,7 +1214,7 @@ class DownloadServiceImpl {
     const segmentTasks: { uri: string; destRel: string }[] = [];
 
     media.mapInits.forEach((uri, i) => {
-      const rel = `segments/init-${i}.${extForUrl(uri, 'mp4')}`;
+      const rel = `segments/init-${i}.${extForUrl(uri, 'init')}`;
       urlMap.set(uri, rel);
       sidecars.push({ uri, destRel: rel, kind: 'init' });
     });
@@ -1144,7 +1224,7 @@ class DownloadServiceImpl {
       sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
     });
     media.segments.forEach((seg, idx) => {
-      const rel = `segments/${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+      const rel = `segments/${pad(idx)}.${extForUrl(seg.uri, 'segment')}`;
       urlMap.set(seg.uri, rel);
       segmentTasks.push({ uri: seg.uri, destRel: rel });
     });
@@ -1153,7 +1233,7 @@ class DownloadServiceImpl {
     if (audioMedia) {
       const map = new Map<string, string>();
       audioMedia.mapInits.forEach((uri, i) => {
-        const rel = `segments/aud-init-${i}.${extForUrl(uri, 'mp4')}`;
+        const rel = `segments/aud-init-${i}.${extForUrl(uri, 'init')}`;
         map.set(uri, rel);
         sidecars.push({ uri, destRel: rel, kind: 'init' });
       });
@@ -1163,7 +1243,7 @@ class DownloadServiceImpl {
         sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
       });
       audioMedia.segments.forEach((seg, idx) => {
-        const rel = `segments/aud-${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+        const rel = `segments/aud-${pad(idx)}.${extForUrl(seg.uri, 'segment')}`;
         map.set(seg.uri, rel);
         segmentTasks.push({ uri: seg.uri, destRel: rel });
       });
@@ -1180,7 +1260,7 @@ class DownloadServiceImpl {
       totalBytes: 0,
     });
 
-    // 4) Download every sidecar (init + key) first.
+    // 5) Download every sidecar (init + key) first.
     for (const sc of sidecars) {
       const ok = await this.downloadSidecar(id, sc.uri, absLocal(sc.destRel));
       if (!ok) {
@@ -1196,7 +1276,7 @@ class DownloadServiceImpl {
       if (this.cancelled.has(id)) return;
     }
 
-    // 5) Segments — concurrent with a small pool.
+    // 6) Segments — concurrent with a small pool.
     let cursor = 0;
 
     const runner = async () => {
@@ -1226,7 +1306,7 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 6) Rewrite playlist(s) to relative local paths and save local.m3u8.
+    // 7) Rewrite playlist(s) to relative local paths and save local.m3u8.
     try {
       const { playlist: rewrittenVideo, leftoverRemoteUris } =
         rewriteMediaPlaylist(media.rawText, variantUri, urlMap);
@@ -1444,12 +1524,14 @@ class DownloadServiceImpl {
       const controller = new AbortController();
       this.trackAbort(id, controller);
       let last = 0;
+      let segmentTotal = 0;
       try {
         await File.downloadFileAsync(url, partFile, {
           headers: job.headers,
           idempotent: true,
           signal: controller.signal,
-          onProgress: ({ bytesWritten }) => {
+          onProgress: ({ bytesWritten, totalBytes }) => {
+            if (totalBytes > 0) segmentTotal = totalBytes;
             const delta = bytesWritten - last;
             last = bytesWritten;
             if (delta <= 0) return;
@@ -1464,6 +1546,15 @@ class DownloadServiceImpl {
         // still exceed the size floor, so only a body that parses as a media
         // segment is promoted.
         await assertPlausibleSegment(partFile, idx);
+        if (
+          segmentTotal > 0 &&
+          partFile.size != null &&
+          partFile.size < segmentTotal
+        ) {
+          throw new Error(
+            `Segment ${idx} truncated (${partFile.size} of ${segmentTotal} bytes)`,
+          );
+        }
         try {
           if (destFile.exists) destFile.delete();
         } catch {
