@@ -101,6 +101,10 @@ import {
 } from '@/src/utils/subtitleSearch';
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
+  sleepTimerDeadlineMs,
+  type SleepTimerMinutes,
+} from '@/src/utils/sleepTimer';
+import {
   AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
   AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS,
   audioTracksNotice,
@@ -423,6 +427,17 @@ export const PlayerCore = ({
   // rather than persisting app-wide — see the flick-player-controls skill's
   // "session-only vs per-server vs persisted" table.
   const [playbackRate, setPlaybackRate] = useState<PlaybackSpeed>(1);
+  const [sleepTimerMinutes, setSleepTimerMinutes] =
+    useState<SleepTimerMinutes>(0);
+  useEffect(() => {
+    const deadline = sleepTimerDeadlineMs(sleepTimerMinutes, Date.now());
+    if (deadline == null) return;
+    const timer = setTimeout(() => {
+      setSleepTimerMinutes(0);
+      setPaused(true);
+    }, deadline - Date.now());
+    return () => clearTimeout(timer);
+  }, [sleepTimerMinutes]);
   const [holding2x, setHolding2x] = useState(false);
   const [seekFeedback, setSeekFeedback] = useState<SeekFeedbackState | null>(null);
   const seekFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -964,6 +979,10 @@ export const PlayerCore = ({
   const [selectedVariantUri, setSelectedVariantUri] = useState<string | null>(
     null,
   );
+  const selectedVariantUriRef = useRef<string | null>(null);
+  selectedVariantUriRef.current = selectedVariantUri;
+  const droppedPinForStallRef = useRef(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const variants = useMemo<NativeVariant[]>(
     () => mergeVideoVariants(hlsVariants, nativeVideoTracks, masterUri),
     [hlsVariants, nativeVideoTracks, masterUri],
@@ -1742,9 +1761,19 @@ export const PlayerCore = ({
   const sidecarWasPlayingRef = useRef(false);
 
   const buildSource = useCallback(
-    (uri: string, textTracks: TextTracks | undefined): ReactVideoSource => ({
+    (
+      uri: string,
+      textTracks: TextTracks | undefined,
+      startPositionSec?: number,
+    ): ReactVideoSource => ({
       ...(sourceObj ?? {}),
       uri,
+      // Start buffering at the resume point instead of buffering from 0 and
+      // seeking after load (which rebuffers and clears the startup watchdog
+      // before the resume point has any data).
+      ...(startPositionSec != null && startPositionSec > 0
+        ? { startPosition: Math.round(startPositionSec * 1000) }
+        : {}),
       bufferConfig: androidBufferConfigRef.current,
       // Chunkless preparation (RNV default) never registers subtitle/audio
       // renditions whose codec is absent from the master CODECS attribute,
@@ -1756,7 +1785,7 @@ export const PlayerCore = ({
   );
 
   const [initialSource] = useState<ReactVideoSource>(() =>
-    buildSource(masterUri ?? '', undefined),
+    buildSource(masterUri ?? '', undefined, resumeFrom),
   );
 
   const selectedVariant = useMemo(
@@ -1871,7 +1900,9 @@ export const PlayerCore = ({
         setPaused(true);
       }
 
-      videoRef.current?.setSource(buildSource(uri, tracks));
+      videoRef.current?.setSource(
+        buildSource(uri, tracks, resumeAt > 1 ? resumeAt : undefined),
+      );
     })();
 
     return () => {
@@ -2254,12 +2285,22 @@ export const PlayerCore = ({
   const onBuffer = useCallback(
     (e: { isBuffering?: boolean }) => {
       const buffering = Boolean(e.isBuffering);
-      recordPlaybackBufferState(Boolean(e.isBuffering));
+      setIsBuffering(buffering);
+      recordPlaybackBufferState(buffering);
       clearLongRebufferTimer();
       if (buffering) {
         longRebufferTimerRef.current = setTimeout(() => {
           longRebufferTimerRef.current = null;
           onLongRebufferRef.current?.(LONG_BUFFERING_REBUFFER_MS);
+          // A pinned rendition that stalls this long is beyond the link:
+          // drop to adaptive once per mount instead of rebuffering forever.
+          if (
+            selectedVariantUriRef.current != null &&
+            !droppedPinForStallRef.current
+          ) {
+            droppedPinForStallRef.current = true;
+            setSelectedVariantUri(null);
+          }
         }, LONG_BUFFERING_REBUFFER_MS);
       }
       if (!partyRole) return;
@@ -2625,7 +2666,8 @@ export const PlayerCore = ({
         />
       )}
 
-      {status === 'loading' && (
+      {(status === 'loading' ||
+        (status === 'ready' && isBuffering && !paused)) && (
         <Center style={StyleSheet.absoluteFill} pointerEvents="none">
           <PlaybackOrb />
         </Center>
@@ -2904,6 +2946,8 @@ export const PlayerCore = ({
         onSelectAspect={setAspect}
         playbackRate={playbackRate}
         onSelectSpeed={setPlaybackRate}
+        sleepTimerMinutes={sleepTimerMinutes}
+        onSelectSleepTimer={partyRole ? undefined : setSleepTimerMinutes}
         subtitleTracks={allSubtitleOptions}
         selectedSubtitleId={selectedSubtitleId}
         subtitlesLoading={loadingWyzieTracks}

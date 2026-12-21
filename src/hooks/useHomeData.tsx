@@ -162,6 +162,17 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
       const blocked = wave1IsBlocked(wave);
       const sentence = describeWave1Failures(wave.failures);
 
+      // A failed refresh/region change must not destroy a good feed:
+      // keep hero/rows and surface the failure as a notice instead.
+      if (blocked && filledRef.current.size > 0) {
+        setError(null);
+        setContentNotice(
+          sentence ?? 'Could not refresh. Showing saved results.',
+        );
+        setCanRetry(wave1Retryable(wave.failures));
+        return blocked;
+      }
+
       setHero(wave.movies.slice(0, HERO_COUNT));
 
       const next = new Map<string, HomeRow>();

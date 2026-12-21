@@ -55,10 +55,12 @@ export const formatMemoryGb = (totalMemoryBytes: number | null): string => {
  * On a 2 GB handset that is a straightforward route to the OS killing the app
  * mid-film (audit finding B1).
  *
- * These ceilings still leave a generous window (a 2 GB device keeps 1 minute of
- * read-ahead; 4 GB+ keeps 4 minutes) while bounding the resident cost.
+ * These ceilings still leave a generous window (<2 GB: 60 s; 2-3 GB: 120 s;
+ * 3-6 GB: 240 s; 6 GB+: 480 s) while bounding the resident cost. Note this
+ * caps buffer *duration*, not bytes: resident memory still scales with the
+ * stream bitrate (react-native-video does not expose targetBufferBytes).
  */
-const maxBufferMsForDevice = (totalMemoryBytes: number | null): number => {
+export const maxBufferMsForDevice = (totalMemoryBytes: number | null): number => {
   if (!totalMemoryBytes || totalMemoryBytes <= 0) return 120_000;
   const gb = totalMemoryBytes / BYTES_PER_GB;
   if (gb < 2) return 60_000;
@@ -91,8 +93,11 @@ export const getAndroidBufferConfigValues = (
 ): AndroidBufferConfigValues => {
   const ceiling = maxBufferMsForDevice(totalMemoryBytes);
   const requested = Math.round(Math.max(1, forwardBufferSeconds) * 1000);
-  const minBufferMs = Math.min(requested, ceiling);
-  const maxBufferMs = Math.min(Math.max(minBufferMs * 2, 50_000), ceiling);
+  // Preserve the existing 2x hysteresis under the cap: when the request
+  // exceeds the ceiling, min must stay below max or DefaultLoadControl
+  // loads near-continuously instead of burst-then-coast.
+  const maxBufferMs = Math.min(Math.max(requested * 2, 50_000), ceiling);
+  const minBufferMs = Math.min(requested, Math.floor(maxBufferMs / 2));
   const gb =
     totalMemoryBytes && totalMemoryBytes > 0
       ? totalMemoryBytes / BYTES_PER_GB

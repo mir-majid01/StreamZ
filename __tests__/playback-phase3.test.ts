@@ -342,7 +342,7 @@ describe('performance instrumentation wiring', () => {
     expect(core).toContain("markPlayback('ready')");
     expect(core).toContain("markPlayback('first_frame')");
     expect(core).toContain("markPlayback('first_progress')");
-    expect(core).toContain('recordPlaybackBufferState(Boolean(e.isBuffering))');
+    expect(core).toContain('recordPlaybackBufferState(buffering)');
     expect(core).toContain('recordPlaybackError(e)');
   });
 });

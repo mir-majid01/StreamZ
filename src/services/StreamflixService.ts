@@ -200,7 +200,7 @@ const streamflixFetch = async (
   signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...init,
       headers: {
         'User-Agent': USER_AGENT,
@@ -209,9 +209,31 @@ const streamflixFetch = async (
       },
       signal: controller.signal,
     });
-  } finally {
+    // Keep the deadline armed until the body is consumed: clearing it at
+    // headers left every caller's res.json()/res.text() unbounded, so a
+    // host that sends headers then stalls hung resolution indefinitely.
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const wrap = <T>(read: () => Promise<T>) => async (): Promise<T> => {
+      try {
+        return await read();
+      } finally {
+        done();
+      }
+    };
+    if (typeof res.text === 'function') {
+      res.text = wrap(res.text.bind(res));
+    }
+    if (typeof res.json === 'function') {
+      res.json = wrap(res.json.bind(res));
+    }
+    return res;
+  } catch (err) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
+    throw err;
   }
 };
 

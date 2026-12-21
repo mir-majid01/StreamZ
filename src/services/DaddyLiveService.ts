@@ -366,10 +366,12 @@ const resolveFromEmbed = async (
       },
       signal: controller.signal,
     });
-    clearTimeout(timeout);
     if (!res.ok) return null;
     const html = await res.text();
-    const candidates = extractM3u8Urls(html, apiStream.embedUrl);
+    clearTimeout(timeout);
+    // Bound sequential candidate probing (15s each) so one embed page
+    // cannot stall channel tuning for minutes.
+    const candidates = extractM3u8Urls(html, apiStream.embedUrl).slice(0, 5);
     for (const url of candidates) {
       if (await isPlayable(url, apiStream.headers)) {
         return { ...apiStream, url };

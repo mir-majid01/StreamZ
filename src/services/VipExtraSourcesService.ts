@@ -154,17 +154,27 @@ const formatBytesCompact = (bytes: number): string | undefined => {
   return `${mb.toFixed(1)} MB`;
 };
 
-const withTimeout = async <T>(promise: Promise<T>, ms: number, message: string): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+/**
+ * Fetch + body read under one abort deadline. The old Promise.race timeout
+ * left the underlying request running and the body read unbounded.
+ */
+const fetchTextWithTimeout = async (
+  url: string,
+  init: RequestInit,
+  ms: number,
+  message: string,
+): Promise<{ ok: boolean; status: number; text: string }> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
-      }),
-    ]);
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const text = res.ok ? await res.text() : '';
+    return { ok: res.ok, status: res.status, text };
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error(message);
+    throw err;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 };
 
@@ -291,20 +301,21 @@ export async function fetchTelegramChannelVideos(
   if (!channel) {
     throw new Error('Enter a public channel like @channelname or t.me/channelname.');
   }
-  const res = await withTimeout(
-    fetch(`https://t.me/s/${encodeURIComponent(channel)}`, {
+  const res = await fetchTextWithTimeout(
+    `https://t.me/s/${encodeURIComponent(channel)}`,
+    {
       headers: {
         'User-Agent': BROWSER_UA,
         Accept: 'text/html,application/xhtml+xml',
       },
-    }),
+    },
     15_000,
     'Telegram channel request timed out.',
   );
   if (!res.ok) {
     throw new Error(`Telegram responded HTTP ${res.status}.`);
   }
-  const html = await res.text();
+  const html = res.text;
   return parseTelegramChannelHtml(html, channel);
 }
 
@@ -493,18 +504,19 @@ async function fetchTeraboxSharePage(surl: string): Promise<TeraboxShortInfo | n
   ];
   for (const url of urls) {
     try {
-      const res = await withTimeout(
-        fetch(url, {
+      const res = await fetchTextWithTimeout(
+        url,
+        {
           headers: {
             'User-Agent': BROWSER_UA,
             Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           },
-        }),
+        },
         12_000,
         'Terabox request timed out.',
       );
       if (!res.ok) continue;
-      const parsed = parseTeraboxSharePageHtml(await res.text());
+      const parsed = parseTeraboxSharePageHtml(res.text);
       if (!parsed) continue;
       const raw: Record<string, unknown> = {
         ...parsed.raw,
@@ -529,8 +541,9 @@ async function fetchTeraboxShortInfo(surl: string): Promise<TeraboxShortInfo> {
     for (const candidate of candidates) {
       try {
         const url = `${host}/api/shorturlinfo?app_id=250528&web=1&channel=dubox&clienttype=0&shorturl=${encodeURIComponent(candidate)}&root=1`;
-        const res = await withTimeout(
-          fetch(url, { headers: TERABOX_API_HEADERS }),
+        const res = await fetchTextWithTimeout(
+          url,
+          { headers: TERABOX_API_HEADERS },
           12_000,
           'Terabox request timed out.',
         );
@@ -538,7 +551,7 @@ async function fetchTeraboxShortInfo(surl: string): Promise<TeraboxShortInfo> {
           lastError = `Terabox responded HTTP ${res.status}.`;
           continue;
         }
-        const data = parseJsonObject(await res.text());
+        const data = parseJsonObject(res.text);
         if (!data) {
           lastError = 'Terabox returned an unreadable response.';
           continue;

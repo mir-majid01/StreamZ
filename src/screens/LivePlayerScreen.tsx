@@ -118,6 +118,7 @@ export const LivePlayerScreen = ({
   const [firstFrameReceived, setFirstFrameReceived] = useState(false);
   const [audioOnlyBroadcast, setAudioOnlyBroadcast] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [volume, setVolume] = useState(1);
   const { aspect } = useVideoAspect();
   useLiveWatchSession(
@@ -547,12 +548,30 @@ export const LivePlayerScreen = ({
     handlePlaybackError,
   ]);
 
+  // Post-first-frame stall watchdog: a live feed that buffers forever with
+  // no error event must enter the same bounded retry path as startup.
+  useEffect(() => {
+    if (!isBuffering || !firstFrameReceived || paused || error || loading) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handlePlaybackError({
+        error: {
+          errorString: 'ExoPlaybackException: Live stream stalled',
+          errorCode: '22001',
+        },
+      });
+    }, LIVE_STARTUP_WATCHDOG_MS);
+    return () => clearTimeout(timer);
+  }, [isBuffering, firstFrameReceived, paused, error, loading, handlePlaybackError]);
+
   /**
    * A buffer event before the first frame is the tune still filling, not a rebuffer. Only
    * stalls after a frame has been shown are counted — that is the number a viewer would
    * recognise as "it froze".
    */
   const handleBuffer = useCallback(({ isBuffering }: { isBuffering: boolean }) => {
+    setIsBuffering(isBuffering);
     if (isBuffering) {
       if (bufferingSinceRef.current !== null) return;
       bufferingSinceRef.current = Date.now();
@@ -658,7 +677,7 @@ export const LivePlayerScreen = ({
 
       {!loading &&
       source &&
-      !firstFrameReceived &&
+      (!firstFrameReceived || (isBuffering && !paused)) &&
       !audioOnlyBroadcast &&
       !error &&
       !retryNotice ? (

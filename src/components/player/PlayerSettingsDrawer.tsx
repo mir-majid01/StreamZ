@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Gauge,
   Layers,
+  Moon,
   Ratio,
   Server,
   Settings2,
@@ -38,6 +39,11 @@ import {
 } from '@/src/utils/subtitleSync';
 import type { StreamQualitySourceOption } from '@/src/utils/streamQuality';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
+import {
+  formatSleepTimer,
+  SLEEP_TIMER_OPTIONS_MINUTES,
+  type SleepTimerMinutes,
+} from '@/src/utils/sleepTimer';
 
 /** Session-only — resets to `1` (Normal) every time a new video is opened,
  * matching the `PlayerCore` state it backs. See the flick-player-controls
@@ -100,7 +106,8 @@ type SettingsCategory =
   | 'aspect'
   | 'speed'
   | 'audio'
-  | 'subtitles';
+  | 'subtitles'
+  | 'sleep';
 
 const CATEGORY_LABELS: Record<SettingsCategory, string> = {
   server: 'Server',
@@ -110,6 +117,7 @@ const CATEGORY_LABELS: Record<SettingsCategory, string> = {
   speed: 'Playback speed',
   audio: 'Audio',
   subtitles: 'Subtitles',
+  sleep: 'Sleep timer',
 };
 
 export interface StreamflixSourceOption {
@@ -158,6 +166,9 @@ interface PlayerSettingsDrawerProps {
   onSelectAspect: (next: VideoAspect) => void;
   playbackRate: PlaybackSpeed;
   onSelectSpeed: (next: PlaybackSpeed) => void;
+  /** Omit to hide (e.g. watch party, where pausing syncs to everyone). */
+  sleepTimerMinutes?: SleepTimerMinutes;
+  onSelectSleepTimer?: (next: SleepTimerMinutes) => void;
   subtitleTracks: SubtitleTrackOption[];
   selectedSubtitleId: string | null;
   subtitlesLoading?: boolean;
@@ -217,6 +228,8 @@ export const PlayerSettingsDrawer = ({
   onSelectAspect,
   playbackRate,
   onSelectSpeed,
+  sleepTimerMinutes = 0,
+  onSelectSleepTimer,
   subtitleTracks,
   selectedSubtitleId,
   subtitlesLoading,
@@ -402,6 +415,14 @@ export const PlayerSettingsDrawer = ({
                   value={formatPlaybackSpeed(playbackRate)}
                   onPress={() => setActiveCategory('speed')}
                 />
+                {onSelectSleepTimer ? (
+                  <SettingsMenuRow
+                    icon={Moon}
+                    label="Sleep timer"
+                    value={formatSleepTimer(sleepTimerMinutes)}
+                    onPress={() => setActiveCategory('sleep')}
+                  />
+                ) : null}
               </SettingsSection>
             </VStack>
           )}
@@ -655,6 +676,23 @@ export const PlayerSettingsDrawer = ({
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
                     onSelectSpeed(speed);
+                    setActiveCategory(null);
+                  }}
+                />
+              ))}
+            </VStack>
+          )}
+
+          {activeCategory === 'sleep' && (
+            <VStack space="xs">
+              {SLEEP_TIMER_OPTIONS_MINUTES.map((minutes, idx) => (
+                <OptionRow
+                  key={minutes}
+                  label={formatSleepTimer(minutes)}
+                  active={sleepTimerMinutes === minutes}
+                  hasTVPreferredFocus={idx === 0}
+                  onPress={() => {
+                    onSelectSleepTimer?.(minutes);
                     setActiveCategory(null);
                   }}
                 />

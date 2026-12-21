@@ -78,7 +78,9 @@ describe('getAndroidBufferConfigValues', () => {
 
   it('uses conservative defaults when RAM is unknown', () => {
     const values = getAndroidBufferConfigValues(MAX_FORWARD_BUFFER_SECONDS, null);
-    expect(values.minBufferMs).toBe(120_000);
+    // Hysteresis preserved under the cap: min stays at half of max so the
+    // loader bursts then coasts instead of loading near-continuously.
+    expect(values.minBufferMs).toBe(60_000);
     expect(values.maxBufferMs).toBe(120_000);
   });
 
