@@ -88,6 +88,8 @@ import {
   PATIENT_RETRY_CANDIDATES,
   raceCandidateBatch,
   withinBudget,
+  remainingSelectionBudgetMs,
+  selectionDeadlineExceeded,
   type BatchCandidateOutcome,
   type FailureReason,
 } from '@/src/utils/sourceResolution';
@@ -1167,6 +1169,9 @@ export const PlayerScreen = ({
       // results from a stale attempt (started by a previous effect run).
       const attemptEpoch = resolutionAttemptEpochRef.current + 1;
       resolutionAttemptEpochRef.current = attemptEpoch;
+      const attemptStartedAt = Date.now();
+      const selectionRemainingMs = () =>
+        remainingSelectionBudgetMs(attemptStartedAt, Date.now());
       // No mutex is held during resolution: finish() is gated by the epoch
       // check above plus resolvedRef, so a resolved candidate can commit.
 
@@ -1339,7 +1344,7 @@ export const PlayerScreen = ({
                       budgetSignal,
                       imdbIdForListingRef.current,
                     ),
-                  budgetMs,
+                  Math.max(1, Math.min(budgetMs, selectionRemainingMs())),
                   signal ?? effectController.signal,
                 );
           } catch (error) {
@@ -1389,6 +1394,11 @@ export const PlayerScreen = ({
 
         while (cursor < order.length) {
           if (cancelled || resolvedRef.current) return;
+          if (selectionDeadlineExceeded(attemptStartedAt, Date.now())) {
+            // Bounded selection: stop probing, fall through to the best
+            // unverified direct fallback or server failover below.
+            break;
+          }
           const current = order[cursor];
 
           // A user who explicitly picked a non-English language (Hindi, Tamil…)
@@ -1579,7 +1589,13 @@ export const PlayerScreen = ({
                       budgetSignal,
                       imdbIdForListingRef.current,
                     ),
-                  budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                  Math.max(
+                    1,
+                    Math.min(
+                      budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS),
+                      selectionRemainingMs(),
+                    ),
+                  ),
                   batchSignal,
                 );
                 return resolved?.uri
@@ -1664,7 +1680,12 @@ export const PlayerScreen = ({
         // Then patient, for the best-ranked candidate our own deadline cut off.
         // One, because "alive but slow" is a single cold host; giving every
         // timed-out candidate its old 60s would rebuild the wall this shortens.
-        for (const candidate of owedAPatientTurn.slice(0, PATIENT_RETRY_CANDIDATES)) {
+        for (const candidate of selectionDeadlineExceeded(
+          attemptStartedAt,
+          Date.now(),
+        )
+          ? []
+          : owedAPatientTurn.slice(0, PATIENT_RETRY_CANDIDATES)) {
           const outcome = await tryCandidate(
             candidate,
             budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),

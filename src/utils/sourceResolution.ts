@@ -338,3 +338,31 @@ export function raceCandidateBatch<T, R>(
   });
 }
 
+
+/**
+ * Overall wall-clock deadline for one server's listing+selection attempt.
+ * Per-candidate budgets alone compound: IMDb wait (2.5s) + listing
+ * (5s+12s) + 30 candidates in batches of 4 at 5s (40s) + patient retry
+ * (12s) could hold "choosing the best match" for ~70s before failover.
+ * At the deadline the resolver stops probing new candidates, plays the
+ * best unverified direct fallback if one exists, else fails over to the
+ * next server. 25s keeps a slow-but-alive listing+candidate path viable
+ * while guaranteeing the user sees playback or a failover, not a spinner.
+ */
+export const SELECTION_DEADLINE_MS = 25_000;
+
+export function remainingSelectionBudgetMs(
+  startedAtMs: number,
+  nowMs: number,
+  deadlineMs: number = SELECTION_DEADLINE_MS,
+): number {
+  return Math.max(0, deadlineMs - (nowMs - startedAtMs));
+}
+
+export function selectionDeadlineExceeded(
+  startedAtMs: number,
+  nowMs: number,
+  deadlineMs: number = SELECTION_DEADLINE_MS,
+): boolean {
+  return remainingSelectionBudgetMs(startedAtMs, nowMs, deadlineMs) <= 0;
+}

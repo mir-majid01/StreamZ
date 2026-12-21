@@ -611,3 +611,42 @@ describe('the IMDb lookup cannot hold the player', () => {
     expect(source).toContain('imdbIdForListingRef.current = res.imdb_id ?? null;');
   });
 });
+
+describe('selection deadline (P0: choosing-best hang)', () => {
+  const {
+    SELECTION_DEADLINE_MS,
+    remainingSelectionBudgetMs,
+    selectionDeadlineExceeded,
+    CANDIDATE_CONCURRENCY,
+    FIRST_CONTACT_BUDGET_MS,
+  } = require('@/src/utils/sourceResolution');
+
+  it('bounds 30 hanging candidates well under the old ~70s worst case', () => {
+    // Old worst case: batches of 4 at first-contact budget for 30
+    // candidates, plus listing and patient retry, with no overall cap.
+    const batches = Math.ceil(30 / CANDIDATE_CONCURRENCY);
+    const oldWorstMs = batches * FIRST_CONTACT_BUDGET_MS + 12_000 + 17_000;
+    expect(oldWorstMs).toBeGreaterThan(60_000);
+    expect(SELECTION_DEADLINE_MS).toBeLessThan(oldWorstMs);
+    expect(SELECTION_DEADLINE_MS).toBeLessThanOrEqual(25_000);
+  });
+
+  it('remaining budget shrinks to zero and then reports exceeded', () => {
+    const start = 1_000_000;
+    expect(remainingSelectionBudgetMs(start, start)).toBe(SELECTION_DEADLINE_MS);
+    expect(selectionDeadlineExceeded(start, start + SELECTION_DEADLINE_MS - 1)).toBe(false);
+    expect(selectionDeadlineExceeded(start, start + SELECTION_DEADLINE_MS)).toBe(true);
+    expect(remainingSelectionBudgetMs(start, start + 999_999)).toBe(0);
+  });
+
+  it('PlayerScreen enforces the deadline in the candidate loop', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(
+      path.join(__dirname, '..', 'src/screens/PlayerScreen.tsx'),
+      'utf8',
+    );
+    expect(src).toContain('selectionDeadlineExceeded(attemptStartedAt, Date.now())');
+    expect(src).toContain('selectionRemainingMs()');
+  });
+});
