@@ -281,11 +281,29 @@ export function epornerHexHashToBase36(hexHash: string): string {
   return out;
 }
 
+/**
+ * The hash that unlocks the requested video's stream endpoint.
+ *
+ * The player's own `EP.video.player.hash` assignment is the only value on the
+ * embed page that is guaranteed to belong to the requested video. Embed pages
+ * also carry hashes for RELATED videos (widgets, previews, analytics), so the
+ * old take-the-first-32-hex-string-in-the-page approach could hand a related
+ * video's hash to the stream endpoint and play a completely different movie.
+ * The generic pattern is therefore only trusted when every match on the page
+ * agrees; when it is ambiguous, refusing beats silently playing the wrong
+ * video.
+ */
 export function extractEpornerHashFromHtml(html: string): string | null {
-  const match =
-    html.match(/hash\s*[:=]\s*['"]([a-f0-9]{32})['"]/i) ||
-    html.match(/EP\.video\.player\.hash\s*=\s*['"]([a-f0-9]{32})['"]/i);
-  return match?.[1] ?? null;
+  const specific = html.match(
+    /EP\.video\.player\.hash\s*=\s*['"]([a-f0-9]{32})['"]/i,
+  );
+  if (specific?.[1]) return specific[1];
+  const generic = [
+    ...String(html ?? '').matchAll(/hash\s*[:=]\s*['"]([a-f0-9]{32})['"]/gi),
+  ].map((m) => m[1].toLowerCase());
+  if (generic.length === 0) return null;
+  const unique = new Set(generic);
+  return unique.size === 1 ? generic[0] : null;
 }
 
 const parseHeightFromLabel = (label: string): number => {
@@ -756,6 +774,9 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
     }
     const payload = (await xhrRes.json()) as {
       available?: boolean;
+      id?: unknown;
+      video_id?: unknown;
+      vid?: unknown;
       sources?: {
         mp4?: Record<string, { labelShort?: string; src?: string }>;
         hls?: Record<string, { src?: string }>;
@@ -763,6 +784,18 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
     };
     if (payload.available === false) {
       throw new Error('This video is currently unavailable.');
+    }
+    // Identity guard: when the endpoint names the video it answered for, a
+    // mismatch must fail loudly instead of playing a different movie under
+    // this card's title.
+    const payloadId = [payload.id, payload.video_id, payload.vid].find(
+      (value): value is string => typeof value === 'string' && Boolean(value.trim()),
+    );
+    if (
+      payloadId &&
+      payloadId.trim().toLowerCase() !== cleanId.toLowerCase()
+    ) {
+      throw new Error('Stream identity mismatch for this video.');
     }
 
     const mp4Qualities: AdultStreamQuality[] = [];

@@ -140,6 +140,32 @@ describe('AdultCatalogService', () => {
     expect(extractEpornerHashFromHtml('<html>no hash</html>')).toBeNull();
   });
 
+  it('prefers the player assignment over an earlier related-video hash', () => {
+    // An embed page can carry related-video hashes anywhere in the markup; the
+    // generic first-match used to grab one of those and play a different movie.
+    const html = `
+      <script>var related = { hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1' };</script>
+      <script>EP.video.player.hash = 'ce914a2f38a085e39220ed1001698243';</script>
+      <script>var other = { hash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2' };</script>`;
+    expect(extractEpornerHashFromHtml(html)).toBe(
+      'ce914a2f38a085e39220ed1001698243',
+    );
+  });
+
+  it('accepts a generic hash only when the whole page agrees on it', () => {
+    const agreeing = `
+      <script>a.hash = 'ce914a2f38a085e39220ed1001698243';</script>
+      <script>b["hash"] = "CE914A2F38A085E39220ED1001698243";</script>`;
+    expect(extractEpornerHashFromHtml(agreeing)).toBe(
+      'ce914a2f38a085e39220ed1001698243',
+    );
+    // Several distinct hashes and no player assignment: ambiguous, refuse.
+    const ambiguous = `
+      <script>a.hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1';</script>
+      <script>b.hash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2';</script>`;
+    expect(extractEpornerHashFromHtml(ambiguous)).toBeNull();
+  });
+
   it('fetches and maps 18+ videos from Eporner API v2', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
