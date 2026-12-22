@@ -175,21 +175,48 @@ import { isCatalogExtractor } from '@/src/services/catalog/providers';
  * multi-hop stubs with top-band priors filled the first racing batches and
  * each earned a sequential patient budget, starving proven fast sources).
  * At most this many catalog candidates are ever attempted per resolution.
+ * Batch 13C: only the five catalog providers with observed probe-ok yield
+ * are listed at all (nine zero-yield providers delisted in
+ * `catalog/providers.ts`); the cap stays as the deadline guard.
  */
 export const CATALOG_FALLBACK_MAX_CANDIDATES = 3;
+
+/**
+ * Videasy is fallback-only too (Batch 13C, sweep-b12): listed on 6 movie
+ * titles across 3 runs, extract timeout/negative-cache every time, zero
+ * probe-ok. Unlike the delisted catalog nine (which answered empty), the
+ * Videasy failure shape is a connect timeout from VM egress, which may
+ * not reproduce on-device — so one candidate is retained as a last
+ * resort, behind every normal and catalog candidate, never in an early
+ * wave and never on a patient budget.
+ */
+export const VIDEASY_FALLBACK_MAX_CANDIDATES = 1;
+
+/** Extractors that may only run after every normal candidate's wave. */
+export function isFallbackOnlyExtractor(extractor: string | undefined): boolean {
+  return extractor === 'videasy' || isCatalogExtractor(extractor ?? '');
+}
 
 export function capCatalogCandidates<T extends { extractor?: string; id?: string }>(
   candidates: readonly T[],
   keepId?: string | null,
 ): T[] {
   let catalogKept = 0;
+  let videasyKept = 0;
   return candidates.filter((candidate) => {
-    if (!isCatalogExtractor(candidate.extractor ?? '')) return true;
     if (keepId && candidate.id === keepId) return true;
+    if (candidate.extractor === 'videasy') {
+      videasyKept += 1;
+      return videasyKept <= VIDEASY_FALLBACK_MAX_CANDIDATES;
+    }
+    if (!isCatalogExtractor(candidate.extractor ?? '')) return true;
     catalogKept += 1;
     return catalogKept <= CATALOG_FALLBACK_MAX_CANDIDATES;
   });
 }
+
+/** Alias naming what the cap now covers: catalog + Videasy fallback. */
+export const capFallbackCandidates = capCatalogCandidates;
 
 /** Dedupe direct candidates by host+path (volatile query stripped) before
  * probing: mirrors of the same file waste wave slots. Rank order preserved,
@@ -224,6 +251,13 @@ export function budgetForExtractor(extractor: string|undefined, attempt: number,
   // episode URL first + no_embed negative cache make the chain short,
   // and 12s sequential patience starved every other candidate (QA115).
   if (extractor==='tooniboy') return Math.min(FIRST_CONTACT_BUDGET_MS, patientMs);
+  // Batch 13C: zero-yield fallback extractors (Videasy, catalog) never
+  // earn the patient retry either — sweep-b12 showed their failures are
+  // timeouts/empty answers, and 12s of patience on one is deadline taken
+  // from candidates with observed yield. First-contact budget, any attempt.
+  if (isFallbackOnlyExtractor(extractor)) {
+    return Math.min(FIRST_CONTACT_BUDGET_MS, patientMs);
+  }
   return budgetForAttempt(attempt, patientMs);
 }
 
@@ -267,7 +301,19 @@ export function interleaveExtractorWaves<
     const idx = rest.findIndex((c) => c.id === keepFirstId);
     if (idx >= 0) head.push(...rest.splice(idx, 1));
   }
-  const out: T[] = [...head];
+  // Batch 13C: fallback-only candidates (catalog, Videasy) never fill
+  // spare slots in an early wave. Ranking already sorts them last, but
+  // with fewer than `waveSize` normal candidates they still raced in
+  // wave 1, competing for bandwidth/sockets with proven sources and
+  // burning extraction hops before the normal candidates had failed.
+  // They now form their own trailing waves (interleaved among
+  // themselves); with no normal candidates they lead, and an explicit
+  // pick (`keepFirstId`) is exempt via the head above.
+  const normal = rest.filter((c) => !isFallbackOnlyExtractor(c.extractor));
+  const fallback = rest.filter((c) => isFallbackOnlyExtractor(c.extractor));
+  const interleavePool = (pool: T[]): T[] => {
+  const out: T[] = [];
+  let rest = pool;
   while (rest.length) {
     const counts = new Map<string, number>();
     const hostCounts = new Map<string, number>();
@@ -302,6 +348,8 @@ export function interleaveExtractorWaves<
     rest = deferred;
   }
   return out;
+  };
+  return [...head, ...interleavePool(normal), ...interleavePool(fallback)];
 }
 
 /** Max concurrent candidate checks per batch so dead hosts fail together. */

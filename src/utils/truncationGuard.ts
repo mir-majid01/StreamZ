@@ -33,12 +33,50 @@ export type TruncationReason =
   /** Shorter than expected, but within the conservative tolerance. */
   | 'short-cut'
   /** Dramatically shorter than expected — treated as a partial upload. */
-  | 'truncated';
+  | 'truncated'
+  /** Dramatically LONGER than expected — likely the wrong title/episode
+   *  (Batch12 sweep: a 65-minute stream mounted for a 24-minute One Piece
+   *  episode). A longer cut is legitimate; 1.8x+ is a different work. */
+  | 'wrong-content';
 
 /** A stream shorter than this fraction of the expected runtime is suspicious. */
 export const TRUNCATION_MIN_RATIO = 0.5;
 /** ...and only when it is at least this many minutes short. */
 export const TRUNCATION_MIN_SHORT_MINUTES = 20;
+/** A stream at least this multiple of the expected runtime is suspicious. */
+export const WRONG_CONTENT_MAX_RATIO = 1.8;
+/** ...and only when it is at least this many minutes longer, so a long
+ *  special episode against a series-average runtime is not flagged. */
+export const WRONG_CONTENT_MIN_EXCESS_MINUTES = 25;
+
+export type DurationSanity = 'ok' | 'too-short' | 'too-long' | 'unknown';
+
+/**
+ * Pure duration sanity for probe/ranking callers that learn a candidate's
+ * playlist duration before mounting: same thresholds as the guard, so a
+ * pre-mount demotion and the post-mount failover can never disagree.
+ * 'unknown' when either side is missing/invalid — never guess.
+ */
+export const assessDurationSanity = (
+  actualSeconds: number | null | undefined,
+  expectedRuntimeMinutes: number | null | undefined,
+): DurationSanity => {
+  if (
+    actualSeconds == null || !Number.isFinite(actualSeconds) || actualSeconds <= 0 ||
+    expectedRuntimeMinutes == null || !Number.isFinite(expectedRuntimeMinutes) ||
+    expectedRuntimeMinutes <= 0
+  ) return 'unknown';
+  const expectedSeconds = expectedRuntimeMinutes * 60;
+  if (
+    actualSeconds < expectedSeconds * TRUNCATION_MIN_RATIO &&
+    expectedSeconds - actualSeconds >= TRUNCATION_MIN_SHORT_MINUTES * 60
+  ) return 'too-short';
+  if (
+    actualSeconds >= expectedSeconds * WRONG_CONTENT_MAX_RATIO &&
+    actualSeconds - expectedSeconds >= WRONG_CONTENT_MIN_EXCESS_MINUTES * 60
+  ) return 'too-long';
+  return 'ok';
+};
 
 export interface TruncationEvaluationInput {
   /**
@@ -74,7 +112,10 @@ export type TruncationEvaluation =
   /** A definitive non-truncation outcome. */
   | { status: 'skipped'; reason: TruncationReason }
   /** A comparison against the expected runtime was made. */
-  | { status: 'checked'; reason: 'valid-duration' | 'short-cut' | 'truncated' };
+  | {
+      status: 'checked';
+      reason: 'valid-duration' | 'short-cut' | 'truncated' | 'wrong-content';
+    };
 
 /**
  * Decide whether the loaded stream is truncated.
@@ -152,6 +193,26 @@ export const evaluateTruncation = (
       if (!playlistAlsoShort) return { status: 'pending' };
     }
     return { status: 'checked', reason: 'truncated' };
+  }
+  // Dramatically longer than expected: wrong title/episode mounted. Same
+  // playlist corroboration as truncation — a playlist summing to ~expected
+  // while the native duration claims far longer is a disagreement to wait
+  // out, not a failover trigger.
+  if (assessDurationSanity(durationSeconds, expectedRuntimeMinutes) === 'too-long') {
+    if (playlistDurationSeconds !== undefined) {
+      const playlistKnown =
+        playlistDurationSeconds != null &&
+        Number.isFinite(playlistDurationSeconds) &&
+        playlistDurationSeconds > 0;
+      if (!playlistKnown) return { status: 'pending' };
+      if (
+        assessDurationSanity(playlistDurationSeconds, expectedRuntimeMinutes) !==
+        'too-long'
+      ) {
+        return { status: 'pending' };
+      }
+    }
+    return { status: 'checked', reason: 'wrong-content' };
   }
   if (durationSeconds >= expectedSeconds) {
     return { status: 'checked', reason: 'valid-duration' };

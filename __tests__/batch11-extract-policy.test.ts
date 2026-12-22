@@ -184,7 +184,7 @@ describe('Batch11A transient retry policy', () => {
 });
 
 describe('Batch11A listing caps', () => {
-  it('delists Vidzee stubs and caps Videasy at 2', async () => {
+  it('delists Vidzee stubs and caps Videasy at 1 (Batch 13C zero-yield)', async () => {
     installFetch(() => mockResponse(404, undefined, 'not found'));
     const listed = await StreamflixService.listSources({
       tmdbId: 123,
@@ -195,7 +195,7 @@ describe('Batch11A listing caps', () => {
       isAnime: true,
     });
     expect(listed.filter((s) => s.extractor === 'vidzee')).toEqual([]);
-    expect(listed.filter((s) => s.extractor === 'videasy')).toHaveLength(2);
+    expect(listed.filter((s) => s.extractor === 'videasy')).toHaveLength(1);
     expect(listed.filter((s) => s.extractor === 'meowtv')).toHaveLength(5);
   });
 });

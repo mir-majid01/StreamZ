@@ -3954,7 +3954,7 @@ export const PlayerScreen = ({
   // position is preserved across failover via `effectiveResumeFrom`.
   // -------------------------------------------------------------------------
   const handleTruncatedStream = useCallback(
-    (durationSeconds: number, resumeFrom: number) => {
+    (durationSeconds: number, resumeFrom: number, reason: 'truncated' | 'wrong-content' = 'truncated') => {
       if (playingDownloaded || directPlayback) return;
       // Guests follow the host's stream; failing over on their own would
       // desync the room.
@@ -3971,8 +3971,8 @@ export const PlayerScreen = ({
           duration: 5000,
           render: ({ id }) => (
             <Toast nativeID={id} action="warning" variant="solid">
-              <ToastTitle>These copies look incomplete</ToastTitle>
-              <ToastDescription>{`Every source checked seems to end after about ${minutes} minutes instead of ${expectedLabel}. Keep this source or try another server.`}</ToastDescription>
+              <ToastTitle>{reason === 'wrong-content' ? `These copies look like the wrong title` : `These copies look incomplete`}</ToastTitle>
+              <ToastDescription>{reason === 'wrong-content' ? `Every source checked runs about ${minutes} minutes instead of ${expectedLabel}, so it may be a different episode or title. Keep this source or try another server.` : `Every source checked seems to end after about ${minutes} minutes instead of ${expectedLabel}. Keep this source or try another server.`}</ToastDescription>
             </Toast>
           ),
         });
@@ -4009,8 +4009,8 @@ export const PlayerScreen = ({
             duration: 3600,
             render: ({ id }) => (
               <Toast nativeID={id} action="warning" variant="solid">
-                <ToastTitle>This copy looks incomplete</ToastTitle>
-                <ToastDescription>{`It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Trying another source for the full version.`}</ToastDescription>
+                <ToastTitle>{reason === 'wrong-content' ? `This copy looks like the wrong title` : `This copy looks incomplete`}</ToastTitle>
+                <ToastDescription>{reason === 'wrong-content' ? `It runs about ${minutes} minutes instead of ${expectedLabel}. Trying another source for the right episode.` : `It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Trying another source for the full version.`}</ToastDescription>
               </Toast>
             ),
           });
@@ -4025,8 +4025,8 @@ export const PlayerScreen = ({
         duration: 5000,
         render: ({ id }) => (
           <Toast nativeID={id} action="warning" variant="solid">
-            <ToastTitle>This copy looks incomplete</ToastTitle>
-            <ToastDescription>{`It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Try another server or source for the full version.`}</ToastDescription>
+            <ToastTitle>{reason === 'wrong-content' ? `This copy looks like the wrong title` : `This copy looks incomplete`}</ToastTitle>
+            <ToastDescription>{reason === 'wrong-content' ? `It runs about ${minutes} minutes instead of ${expectedLabel}. Try another server or source for the right episode.` : `It seems to end after about ${minutes} minutes instead of ${expectedLabel}. Try another server or source for the full version.`}</ToastDescription>
           </Toast>
         ),
       });

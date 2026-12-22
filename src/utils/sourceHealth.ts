@@ -52,6 +52,11 @@ export interface SourceHealthEntry {
   successEwma: number;
   /** EWMA ms to proven (probe-ok / mount); null until first success. */
   latencyEwmaMs: number | null;
+  /**
+   * EWMA probe segment throughput (kbps); null until a success carried a
+   * measurement. Optional so pre-Batch-13C stored entries parse as-is.
+   */
+  throughputEwmaKbps?: number | null;
   /** EWMA of stall marks (1) vs clean successes (0). */
   stallEwma: number;
   attempts: number;
@@ -94,6 +99,7 @@ const hostOfUri = (uri: string | null | undefined): string | null => {
 const freshEntry = (now: number): SourceHealthEntry => ({
   successEwma: 0.5,
   latencyEwmaMs: null,
+  throughputEwmaKbps: null,
   stallEwma: 0,
   attempts: 0,
   consecutiveHardFailures: 0,
@@ -133,6 +139,12 @@ const cleanEntry = (value: unknown): SourceHealthEntry | null => {
       Number.isFinite(e.latencyEwmaMs) &&
       e.latencyEwmaMs > 0
         ? e.latencyEwmaMs
+        : null,
+    throughputEwmaKbps:
+      typeof e.throughputEwmaKbps === 'number' &&
+      Number.isFinite(e.throughputEwmaKbps) &&
+      e.throughputEwmaKbps > 0
+        ? e.throughputEwmaKbps
         : null,
     stallEwma: clamp01(num(e.stallEwma, 0)),
     attempts: Math.max(0, Math.floor(num(e.attempts, 0))),
@@ -195,6 +207,8 @@ export const recordHealthOutcome = (
   options: {
     host?: string | null;
     durationMs?: number | null;
+    /** Measured probe segment throughput (kbps); success outcomes only. */
+    throughputKbps?: number | null;
     now?: number;
   } = {},
 ): SourceHealthStore => {
@@ -223,6 +237,17 @@ export const recordHealthOutcome = (
         prev.latencyEwmaMs == null
           ? options.durationMs
           : prev.latencyEwmaMs + a * (options.durationMs - prev.latencyEwmaMs);
+    }
+    if (
+      options.throughputKbps != null &&
+      Number.isFinite(options.throughputKbps) &&
+      options.throughputKbps > 0
+    ) {
+      next.throughputEwmaKbps =
+        prev.throughputEwmaKbps == null
+          ? options.throughputKbps
+          : prev.throughputEwmaKbps +
+            a * (options.throughputKbps - prev.throughputEwmaKbps);
     }
     next.consecutiveHardFailures = 0;
     next.breakerLevel = 0;
@@ -256,7 +281,7 @@ export const recordHealthOutcome = (
 };
 
 /**
- * Ranking points for one entry. Bounded [-110, +80] when closed — sized
+ * Ranking points for one entry. Bounded [-140, +110] when closed — sized
  * below the language tiers (200–650) so health reorders within a tier
  * and breaks prior ties, but never promotes a wrong-language source
  * over a proven dub. Unknown extractors score 0 (optimistic neutral:
@@ -279,10 +304,23 @@ export const healthPoints = (
       ? 0
       : Math.min(1, Math.max(-1, (3_000 - entry.latencyEwmaMs) / 3_000)) * 20;
   const stallTerm = -entry.stallEwma * 40;
+  // Measured segment throughput (Batch 13C): log-scaled around the
+  // 1500 kbps ladder rung, ±30 — a host that probes ok but sustains
+  // 400 kbps will rebuffer on every rung above 360p, and ranking should
+  // know that before the next title, not after the stall. Unmeasured
+  // entries earn 0 here (no penalty for never having been measured).
+  const throughputTerm =
+    entry.throughputEwmaKbps == null || entry.throughputEwmaKbps <= 0
+      ? 0
+      : Math.min(
+          30,
+          Math.max(-30, Math.log2(entry.throughputEwmaKbps / 1500) * 15),
+        );
   const halfOpenPenalty = state === 'half-open' ? -30 : 0;
   const points =
-    (successTerm + latencyTerm + stallTerm) * decay + halfOpenPenalty;
-  return Math.round(Math.min(80, Math.max(-110, points)));
+    (successTerm + latencyTerm + stallTerm + throughputTerm) * decay +
+    halfOpenPenalty;
+  return Math.round(Math.min(110, Math.max(-140, points)));
 };
 
 /**

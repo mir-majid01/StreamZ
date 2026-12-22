@@ -340,7 +340,11 @@ interface PlayerCoreProps {
    * expected runtime (e.g. 20 min of a 3-hour movie). Fires once per mounted
    * source with the stream's duration and the current playhead.
    */
-  onTruncatedStream?: (durationSeconds: number, resumeFrom: number) => void;
+  onTruncatedStream?: (
+    durationSeconds: number,
+    resumeFrom: number,
+    reason?: 'truncated' | 'wrong-content',
+  ) => void;
   /**
    * Sanitized diagnostics for truncated-stream detection. Receives the
    * expected and actual runtimes plus a machine-readable reason so the screen
@@ -2434,8 +2438,15 @@ export const PlayerCore = ({
       isVod: true,
       reason: evaluation.reason,
     });
-    if (evaluation.reason === 'truncated') {
-      onTruncatedStreamRef.current?.(duration, currentTimeRef.current);
+    if (
+      evaluation.reason === 'truncated' ||
+      evaluation.reason === 'wrong-content'
+    ) {
+      onTruncatedStreamRef.current?.(
+        duration,
+        currentTimeRef.current,
+        evaluation.reason,
+      );
     }
   }, [
     duration,

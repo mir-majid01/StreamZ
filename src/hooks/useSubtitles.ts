@@ -244,47 +244,71 @@ export const useSubtitles = ({
       warning: null,
     });
 
-    void (async () => {
-      const [wyzieRes, vdrkRes] = await Promise.allSettled([
-        WyzieService.searchSubtitles({ tmdbId, season, episode, format }),
-        VdrkSubtitleService.searchSubtitlesDetailed({
-          tmdbId,
-          season,
-          episode,
-        }),
-      ]);
+    // Progressive merge: publish each provider's result as it settles
+    // instead of waiting for both. VDRK currently hangs until its timeout
+    // (Batch12/13: 16/16 titles, TLS completes, no response), and the old
+    // Promise.allSettled gate delayed working Wyzie tracks — and
+    // auto-selection — by that full timeout on every title. `loading`
+    // stays true until both settle so "searching" remains honest.
+    const outcome = {
+      wyzieTracks: [] as WyzieSubtitle[],
+      wyzieError: null as string | null,
+      wyzieSettled: false,
+      vdrkTracks: [] as WyzieSubtitle[],
+      vdrkError: null as string | null,
+      vdrkSettled: false,
+    };
+    const publish = () => {
       if (cancelled) return;
-
-      const wyzieTracks =
-        wyzieRes.status === 'fulfilled' ? wyzieRes.value : [];
-      const wyzieError =
-        wyzieRes.status === 'rejected'
-          ? errorMessage(wyzieRes.reason, 'search failed')
-          : null;
-      const vdrk =
-        vdrkRes.status === 'fulfilled'
-          ? vdrkRes.value
-          : {
-              tracks: [],
-              error: errorMessage(vdrkRes.reason, 'search failed'),
-            };
       const merged = mergeSubtitleSearchResults(
         {
-          wyzieTracks,
-          wyzieError,
-          vdrkTracks: vdrk.tracks,
-          vdrkError: vdrk.error,
+          wyzieTracks: outcome.wyzieTracks,
+          wyzieError: outcome.wyzieSettled ? outcome.wyzieError : null,
+          vdrkTracks: outcome.vdrkTracks,
+          vdrkError: outcome.vdrkSettled ? outcome.vdrkError : null,
         },
         MAX_TRACKS,
       );
       setRemoteState({
         key: mediaKey,
         tracks: merged.tracks,
-        loading: false,
-        error: merged.error,
+        loading: !(outcome.wyzieSettled && outcome.vdrkSettled),
+        // No error verdict until both providers settled: the pending one
+        // may still deliver tracks.
+        error:
+          outcome.wyzieSettled && outcome.vdrkSettled ? merged.error : null,
         warning: merged.warning,
       });
-    })();
+    };
+    void WyzieService.searchSubtitles({ tmdbId, season, episode, format }).then(
+      (tracks) => {
+        outcome.wyzieTracks = tracks;
+        outcome.wyzieSettled = true;
+        publish();
+      },
+      (reason: unknown) => {
+        outcome.wyzieError = errorMessage(reason, 'search failed');
+        outcome.wyzieSettled = true;
+        publish();
+      },
+    );
+    void VdrkSubtitleService.searchSubtitlesDetailed({
+      tmdbId,
+      season,
+      episode,
+    }).then(
+      (vdrk) => {
+        outcome.vdrkTracks = vdrk.tracks;
+        outcome.vdrkError = vdrk.error;
+        outcome.vdrkSettled = true;
+        publish();
+      },
+      (reason: unknown) => {
+        outcome.vdrkError = errorMessage(reason, 'search failed');
+        outcome.vdrkSettled = true;
+        publish();
+      },
+    );
 
     return () => {
       cancelled = true;

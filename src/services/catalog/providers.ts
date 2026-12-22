@@ -497,6 +497,33 @@ export const CATALOG_PROVIDER_IDS: readonly CatalogProviderId[] = CATALOG_PROVID
   (provider) => provider.id,
 );
 
+/**
+ * Batch 13C delist (sweep-b12, 2026-12-22, 3 runs / 16 titles): these nine
+ * providers answered `empty_sources`/`negative_cache` on every title they
+ * were listed for and produced zero probe-ok candidates in any run. A stub
+ * with no observed yield is not a fallback, it is wave/deadline tax, so
+ * they are no longer listed. Registry entries, extractor ids and priors
+ * stay so a legacy/explicit stub still resolves and re-listing is a
+ * one-line canary change here. The five providers with probe-ok yield
+ * (hdhub4u, khdhub, moviesdrive, movies4u, vegamovies) remain listed as
+ * the capped fallback wave.
+ */
+export const CATALOG_DELISTED_IDS: ReadonlySet<CatalogProviderId> = new Set([
+  'zinkmovies',
+  'uhdmovies',
+  'moviesmod',
+  'hindmoviez',
+  'hdmovie2',
+  'rogmovies',
+  'katmovieshd',
+  'filmyfly',
+  'skymovieshd',
+]);
+
+/** Providers actually listed as stubs for a title (delisted excluded). */
+export const CATALOG_LISTED_PROVIDERS: readonly CatalogProviderDef[] =
+  CATALOG_PROVIDERS.filter((provider) => !CATALOG_DELISTED_IDS.has(provider.id));
+
 export const CATALOG_EXTRACTOR_IDS = [
   'hdhub4u',
   'khdhub',

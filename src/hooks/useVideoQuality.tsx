@@ -10,6 +10,8 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Variant } from '@/src/utils/hlsVariants';
 
+export { initialHeightCapForThroughput } from '@/src/utils/streamQuality';
+
 const STORAGE_KEY = 'flick.videoQuality';
 const DATA_SAVER_KEY = 'flick.dataSaver';
 /** Data-saver caps new streams at 480p to limit mobile-data use. */

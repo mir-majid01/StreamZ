@@ -66,6 +66,18 @@ const HEXA_NEGATIVE_TTL_MS = 45000;
 // Batch 11A: MeowTV tickets are single-use — never cached/reused.
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
 const PROBE_TIMEOUT_MS = 1500;
+/**
+ * Batch 13C probe throughput: segment/file hops request a 64KB window
+ * and read it (capped, soft 400ms read budget) to measure sustained
+ * download speed, not just reachability. Sweep-b12 hosts probed ok at
+ * 2.65 Mbps while carrying 5000 kbps 1080p rungs — probe-ok alone
+ * cannot tell a rebuffer loop from a winner. The read budget caps the
+ * TTFF tax: a slow host is measured from the bytes that arrived inside
+ * the budget, then cancelled; a fast host finishes the window first.
+ */
+const PROBE_THROUGHPUT_WINDOW_BYTES = 65_536;
+const PROBE_THROUGHPUT_READ_BUDGET_MS = 400;
+const PROBE_THROUGHPUT_MIN_BYTES = 8_192;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 const DESKTOP_USER_AGENT =
@@ -404,6 +416,13 @@ export interface StreamProbeResult {
    * Null when the probe observed nothing that names a container.
    */
   container: SourceContainer | null;
+  /**
+   * Measured segment/file download throughput (kbps), or null when the
+   * deciding hop was a playlist, the body could not be read as a stream,
+   * or too few bytes arrived to measure honestly. Null is "unknown",
+   * never zero-speed evidence.
+   */
+  throughputKbps: number | null;
 }
 
 const probeHost = (url: string): string | null => {
@@ -442,10 +461,72 @@ export const firstCompletePlaylistEntry = (
   return null;
 };
 
+
+type ProbeBodyReader = {
+  read: () => Promise<{ done: boolean; value?: { byteLength: number } }>;
+  cancel: () => Promise<void> | void;
+};
+
+/**
+ * Read up to the throughput window from a segment/file response and
+ * convert bytes-over-time (fetch start → read end, TTFB included) to
+ * kbps. Returns null when streaming reads are unavailable (some RN
+ * fetch bodies), the window arrived too small to measure, or the read
+ * failed — the probe verdict never depends on this measurement.
+ */
+const measureProbeThroughputKbps = async (
+  res: Response,
+  fetchStartedAt: number,
+): Promise<number | null> => {
+  const body = res.body as
+    | { getReader?: () => ProbeBodyReader; cancel?: () => Promise<void> }
+    | null
+    | undefined;
+  if (!body || typeof body.getReader !== 'function') {
+    void body?.cancel?.().catch(() => {});
+    return null;
+  }
+  let reader: ProbeBodyReader;
+  try {
+    reader = body.getReader();
+  } catch {
+    return null;
+  }
+  let bytes = 0;
+  const readDeadline = Date.now() + PROBE_THROUGHPUT_READ_BUDGET_MS;
+  try {
+    while (bytes < PROBE_THROUGHPUT_WINDOW_BYTES) {
+      const remainingMs = readDeadline - Date.now();
+      if (remainingMs <= 0) break;
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), remainingMs),
+        ),
+      ]);
+      if (chunk === null || chunk.done) break;
+      bytes += chunk.value?.byteLength ?? 0;
+    }
+  } catch {
+    // A mid-read failure still leaves the bytes that did arrive; the
+    // verdict was already decided by the response headers/status.
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Already closed/errored — nothing to release.
+    }
+  }
+  if (bytes < PROBE_THROUGHPUT_MIN_BYTES) return null;
+  const durationMs = Math.max(20, Date.now() - fetchStartedAt);
+  return Math.min(50_000, Math.round((bytes * 8) / durationMs));
+};
+
 /**
  * Fast probe so Smart Play can skip a 502 or black-holed CDN before mounting
- * ExoPlayer. Playlists are fetched with a 64KB Range (a 1KB window truncated
- * signed child/segment URLs); segments/files keep a 1KB Range. A 403/405/416
+ * ExoPlayer. Every hop is fetched with a 64KB Range (a 1KB window truncated
+ * signed child/segment URLs, and segment/file bodies are read capped to
+ * measure throughput). A 403/405/416
  * at ANY hop is only "uncertain": CDNs routinely reject the probe's Range or
  * fingerprint while the native player succeeds, so it must never be treated
  * as proof of death. (Known weak Vidrock proxies are the one exception: they
@@ -461,6 +542,7 @@ const probeStreamUrl = async (
   // result so the player typing can use it (probe > extension > kind).
   let observedContentType: string | null = null;
   let observedContainer: SourceContainer | null = null;
+  let observedThroughputKbps: number | null = null;
   const result = (
     status: StreamProbeStatus,
     stage: StreamProbeStage,
@@ -473,6 +555,7 @@ const probeStreamUrl = async (
     host: probeHost(atUrl),
     contentType: observedContentType,
     container: observedContainer,
+    throughputKbps: observedThroughputKbps,
   });
   if (signal?.aborted) return result('timeout', 'master', null);
   const controller = new AbortController();
@@ -492,16 +575,11 @@ const probeStreamUrl = async (
       signal: controller.signal,
     });
   try {
-    // Extensionless playlist-proxy hosts (cineflix.tech / workers.dev,
-    // QA115) get the playlist-sized window up front: a 1KB window can
-    // truncate the first child/segment line and manufacture uncertainty
-    // about a manifest the probe could otherwise verify end to end.
-    const playlistSizedWindow =
-      stage === 'master' || extractedHostHintContainer(url) === 'hls';
-    const res = await fetchProbe(
-      url,
-      playlistSizedWindow ? 'bytes=0-65535' : 'bytes=0-1023',
-    );
+    // Every hop requests the 64KB window: playlists need it so a signed
+    // child/segment line is never truncated mid-URL (QA115), and
+    // segment/file hops read it to measure throughput (Batch 13C).
+    const firstFetchStartedAt = Date.now();
+    const res = await fetchProbe(url, 'bytes=0-65535');
     if (!res.ok) {
       void res.body?.cancel?.().catch(() => {});
       if (res.status === 403 && WEAK_PRIMARY_HOST_RE.test(url)) {
@@ -557,7 +635,10 @@ const probeStreamUrl = async (
       isHlsPathname(url) ||
       sniffedManifest != null;
     if (!isHlsProbe || typeof res.text !== 'function') {
-      void res.body?.cancel?.().catch(() => {});
+      observedThroughputKbps = await measureProbeThroughputKbps(
+        res,
+        firstFetchStartedAt,
+      );
       return result('ok', 'file', res.status);
     }
     stage = 'master';
@@ -581,10 +662,8 @@ const probeStreamUrl = async (
     const childIsPlaylistUrl = isHlsPathname(childUrl);
     stage = childIsPlaylistUrl ? 'child' : 'segment';
     stageUrl = childUrl;
-    const childRes = await fetchProbe(
-      childUrl,
-      childIsPlaylistUrl ? 'bytes=0-65535' : 'bytes=0-1023',
-    );
+    const childFetchStartedAt = Date.now();
+    const childRes = await fetchProbe(childUrl, 'bytes=0-65535');
     if (!childRes.ok) {
       void childRes.body?.cancel?.().catch(() => {});
       if (
@@ -614,7 +693,10 @@ const probeStreamUrl = async (
     const childLooksLikePlaylist =
       childContentType.includes('mpegurl') || childIsPlaylistUrl;
     if (!childLooksLikePlaylist || typeof childRes.text !== 'function') {
-      void childRes.body?.cancel?.().catch(() => {});
+      observedThroughputKbps = await measureProbeThroughputKbps(
+        childRes,
+        childFetchStartedAt,
+      );
       return result('ok', stage, childRes.status, childUrl);
     }
     stage = 'child';
@@ -639,11 +721,16 @@ const probeStreamUrl = async (
     }
     stage = 'segment';
     stageUrl = segUrl;
-    const segRes = await fetchProbe(segUrl, 'bytes=0-1023');
-    void segRes.body?.cancel?.().catch(() => {});
+    const segFetchStartedAt = Date.now();
+    const segRes = await fetchProbe(segUrl, 'bytes=0-65535');
     if (segRes.ok && segRes.status !== 204) {
+      observedThroughputKbps = await measureProbeThroughputKbps(
+        segRes,
+        segFetchStartedAt,
+      );
       return result('ok', 'segment', segRes.status, segUrl);
     }
+    void segRes.body?.cancel?.().catch(() => {});
     if (segRes.status === 403 || segRes.status === 405 || segRes.status === 416) {
       return result('uncertain', 'segment', segRes.status, segUrl);
     }
@@ -821,11 +908,12 @@ const listVideasy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   const title = encodeURIComponent(req.title || '');
   const year = req.year || '';
   const imdb = req.imdbId || '';
-  // Batch 11A: at most 2 Videasy stubs — the rest only flooded waves.
+  // Batch 11A cap 2, Batch 13C cap 1: zero probe-ok in sweep-b12, so a
+  // single fallback stub is all that is listed (wave cap enforces it too).
   return VIDEASY_SERVERS.filter(
     (s) => !('movieOnly' in s && s.movieOnly && req.mediaType !== 'movie'),
   )
-    .slice(0, 2)
+    .slice(0, 1)
     .map((s) => {
     const url =
       req.mediaType === 'tv' && req.season != null && req.episode != null

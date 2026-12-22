@@ -208,8 +208,8 @@ const EXTRACTOR_PRIORS: Record<string, { points: number; reason: string }> = {
     reason: 'provides language-labelled streams resolved in a single ticketed decrypt call',
   },
   videasy: {
-    points: 24,
-    reason: 'lists no URL and no subtitles; each candidate costs two extra requests before it can play',
+    points: 10,
+    reason: 'zero probe-ok in sweep-b12 (extract timeout every time); fallback-only tier, two extra requests before it can play',
   },
   vidzee: {
     points: 20,
@@ -480,6 +480,8 @@ export interface ScoreBreakdown {
   readonly history: ScoreSignal;
   /** Per-device EWMA health / circuit-breaker points; zero when unknown. */
   readonly health: ScoreSignal;
+  /** Measured probe segment throughput points; zero when unmeasured. */
+  readonly throughput: ScoreSignal;
   readonly prior: ScoreSignal;
 }
 
@@ -538,7 +540,40 @@ export interface RankingContext {
    * the language tiers; an explicit user pick still leads outright.
    */
   readonly healthPointsBySourceId?: Readonly<Record<string, number>>;
+  /**
+   * Measured probe segment throughput (kbps) by source id, from
+   * `probeStreamUrl`'s segment/file hop. Bounded ±30 like the codec
+   * signal: reorders near-ties toward hosts that can actually sustain
+   * the ladder (sweep-b12 measured 2.65–11.7 Mbps; a 1080p variant at
+   * 5000 kbps on a 2600 kbps host is a rebuffer loop, not a winner).
+   * Unknown/absent = 0, never a penalty for not having been probed.
+   */
+  readonly throughputKbpsBySourceId?: Readonly<Record<string, number>>;
 }
+
+/**
+ * Throughput points for a measured kbps value. Log-scaled around the
+ * 1500 kbps 480p ladder rung: each doubling above it earns +15 (cap
+ * +30 at ≥6000 kbps, enough headroom for the 5000 kbps 1080p rung),
+ * each halving below costs 15 (floor -30 at ≤375 kbps).
+ */
+export const throughputPoints = (kbps: number | null | undefined): number => {
+  if (kbps == null || !Number.isFinite(kbps) || kbps <= 0) return 0;
+  const points = Math.log2(kbps / 1500) * 15;
+  return Math.round(Math.min(30, Math.max(-30, points)));
+};
+
+/**
+ * Fallback tier for ordering: 0 normal, 1 catalog (observed yield, but
+ * multi-hop), 2 Videasy (zero probe-ok in sweep-b12). Tier dominates
+ * score, so no Hindi claim or prior can pull a fallback candidate into
+ * the normal order; within a tier, score decides.
+ */
+export const fallbackTierOf = (extractor: string | undefined): number => {
+  if (extractor === 'videasy') return 2;
+  if (isCatalogExtractor(extractor ?? '')) return 1;
+  return 0;
+};
 
 // ---------------------------------------------------------------------------
 // Scoring
@@ -931,6 +966,16 @@ export const rankSources = <T extends RankableSource>(
           : { points: 0, reason: 'no per-device health history' };
       const prior = scorePrior(source);
       const anime = scoreAnime(source, context.isAnime === true);
+      const throughputKbps = context.throughputKbpsBySourceId?.[source.id];
+      const throughput: ScoreSignal =
+        typeof throughputKbps === 'number' &&
+        Number.isFinite(throughputKbps) &&
+        throughputKbps > 0
+          ? {
+              points: throughputPoints(throughputKbps),
+              reason: `probe segment throughput ${Math.round(throughputKbps)} kbps`,
+            }
+          : { points: 0, reason: 'no measured probe throughput' };
       const score: ScoreBreakdown = {
         total:
           readiness.points +
@@ -940,6 +985,7 @@ export const rankSources = <T extends RankableSource>(
           codec.points +
           history.points +
           health.points +
+          throughput.points +
           prior.points +
           anime.points,
         anime,
@@ -950,19 +996,20 @@ export const rankSources = <T extends RankableSource>(
         codec,
         history,
         health,
+        throughput,
         prior,
       };
       return { source, score };
     })
     .sort(
       (a, b) =>
-        // Catalog providers are a fallback wave: every non-catalog candidate
-        // ranks ahead of every catalog stub, whatever the score. Their
-        // top-band priors + Hindi claims otherwise fill the first racing
-        // batches with multi-hop extractions and starve proven fast sources
-        // (qa-2 device regression). Within the catalog wave, score orders.
-        Number(isCatalogExtractor(a.source.extractor ?? '')) -
-          Number(isCatalogExtractor(b.source.extractor ?? '')) ||
+        // Fallback tiers dominate score: normal candidates first, then
+        // catalog (observed yield, multi-hop), then Videasy (zero
+        // probe-ok in sweep-b12). Catalog top-band priors + Hindi claims
+        // otherwise fill the first racing batches and starve proven fast
+        // sources (qa-2 device regression). Within a tier, score orders.
+        fallbackTierOf(a.source.extractor) -
+          fallbackTierOf(b.source.extractor) ||
         b.score.total - a.score.total ||
         compareStable(a.source.extractor, b.source.extractor) ||
         compareStable(a.source.id, b.source.id),
@@ -983,6 +1030,11 @@ export const formatScoreBreakdown = (score: ScoreBreakdown): string =>
     ...(score.history.points ? [`history:+${score.history.points}`] : []),
     ...(score.health.points
       ? [`health:${score.health.points > 0 ? '+' : ''}${score.health.points}`]
+      : []),
+    ...(score.throughput.points
+      ? [
+          `tput:${score.throughput.points > 0 ? '+' : ''}${score.throughput.points}`,
+        ]
       : []),
     `prior:+${score.prior.points}`,
     ...(score.anime.points ? [`anime:+${score.anime.points}`] : []),

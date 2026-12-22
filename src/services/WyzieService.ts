@@ -195,7 +195,10 @@ class WyzieServiceImpl {
    */
   async fetchSubtitleText(url: string): Promise<string> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), WYZIE_SUBS_CONFIG.TIMEOUT);
+    const timer = setTimeout(
+      () => controller.abort(),
+      WYZIE_SUBS_CONFIG.DOWNLOAD_TIMEOUT,
+    );
     try {
       const response = await fetch(url, {
         headers: SUBTITLE_FETCH_HEADERS,

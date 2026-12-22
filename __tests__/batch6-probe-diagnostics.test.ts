@@ -41,6 +41,8 @@ describe('batch6 probe classification', () => {
         // for player typing instead of being discarded.
         contentType: 'application/vnd.apple.mpegurl',
         container: 'hls',
+        // Batch 13C: no segment body was read, so throughput is unknown.
+        throughputKbps: null,
       });
     }
   });

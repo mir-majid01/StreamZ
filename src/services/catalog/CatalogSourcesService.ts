@@ -12,7 +12,7 @@
 import { CATALOG_USER_AGENT, CatalogCookieJar } from './http';
 import { parseLanguages } from './text';
 import {
-  CATALOG_PROVIDERS,
+  CATALOG_LISTED_PROVIDERS,
   getCatalogProvider,
   isCatalogExtractor,
   type CatalogExtractor,
@@ -102,7 +102,8 @@ export const parseCatalogSearchUrl = (
 };
 
 /**
- * Synchronous lister: one stub per provider for any title that has a name
+ * Synchronous lister: one stub per LISTED provider (Batch 13C: nine
+ * zero-yield providers delisted, see CATALOG_DELISTED_IDS) for any title
  * (and S/E for series). No network calls happen here.
  */
 export const listCatalogSources = (
@@ -126,7 +127,7 @@ export const listCatalogSources = (
     season: req.mediaType === 'tv' ? req.season : undefined,
     episode: req.mediaType === 'tv' ? req.episode : undefined,
   };
-  return CATALOG_PROVIDERS.map((provider) => ({
+  return CATALOG_LISTED_PROVIDERS.map((provider) => ({
     id: provider.id,
     name: provider.name,
     language: provider.language,

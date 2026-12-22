@@ -9,6 +9,8 @@ import {
 import {
   parseSearchHitsFromHtml,
   CATALOG_PROVIDERS,
+  CATALOG_DELISTED_IDS,
+  CATALOG_LISTED_PROVIDERS,
   CATALOG_EXTRACTOR_IDS,
   scoreCatalogHit,
 } from '@/src/services/catalog/providers';
@@ -292,7 +294,18 @@ describe('catalog source lister and extraction', () => {
       year: '2026',
       mediaType: 'movie',
     });
-    expect(movie.length).toBe(CATALOG_PROVIDERS.length);
+    // Batch 13C: only providers with observed probe-ok yield are listed;
+    // the nine zero-yield providers stay registered but unlisted.
+    expect(movie.length).toBe(CATALOG_LISTED_PROVIDERS.length);
+    expect(movie.map((stub) => stub.extractor).sort()).toEqual(
+      ['hdhub4u', 'khdhub', 'movies4u', 'moviesdrive', 'vegamovies'].sort(),
+    );
+    for (const stub of movie) {
+      expect(CATALOG_DELISTED_IDS.has(stub.extractor as never)).toBe(false);
+    }
+    expect(CATALOG_PROVIDERS.length).toBe(
+      CATALOG_LISTED_PROVIDERS.length + CATALOG_DELISTED_IDS.size,
+    );
     expect(mock).not.toHaveBeenCalled();
     for (const stub of movie) {
       expect(stub.uri).toBe('');
@@ -381,7 +394,9 @@ describe('catalog source lister and extraction', () => {
     });
     const ranked = rankSources(stubs).map((entry) => entry.source.extractor);
     expect(ranked.indexOf('hdhub4u')).toBeLessThan(ranked.indexOf('moviesdrive'));
-    expect(ranked.indexOf('moviesdrive')).toBeLessThan(ranked.indexOf('skymovieshd'));
+    expect(ranked.indexOf('moviesdrive')).toBeLessThan(ranked.indexOf('vegamovies'));
+    // Delisted zero-yield providers are not listed at all (Batch 13C).
+    expect(ranked).not.toContain('skymovieshd');
     for (const id of CATALOG_EXTRACTOR_IDS) {
       expect(DEFAULT_EXTRACTABLE_EXTRACTORS).toContain(id);
     }

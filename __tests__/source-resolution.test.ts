@@ -325,7 +325,7 @@ describe('StreamflixService resilience and negative caching', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       'https://cdn.example/ok.mp4',
       expect.objectContaining({
-        headers: expect.objectContaining({ Range: 'bytes=0-1023' }),
+        headers: expect.objectContaining({ Range: 'bytes=0-65535' }), // Batch 13C throughput window
       }),
     );
     await expect(

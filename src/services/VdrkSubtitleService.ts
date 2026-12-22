@@ -5,7 +5,23 @@ import {
 } from '@/src/services/WyzieService';
 
 const BASE_URL = 'https://sub.vdrk.site/v1';
-const TIMEOUT_MS = 10000;
+/**
+ * 4s, not 10s: Batch12/13 live probes (16/16 titles) show sub.vdrk.site and
+ * cache.vdrk.site completing TLS then never answering. A healthy catalog
+ * answers in well under 4s; the old 10s budget just delayed every subtitle
+ * list (the merge waited for both providers) by the full timeout.
+ */
+export const VDRK_TIMEOUT_MS = 4000;
+/**
+ * After a hang/network failure, skip VDRK for this long instead of burning
+ * the timeout on every episode. HTTP answers (even 404/503) do NOT trip it:
+ * the host is alive then, and one missing title must not block the rest.
+ */
+export const VDRK_CIRCUIT_OPEN_MS = 10 * 60 * 1000;
+let circuitOpenUntil = 0;
+export const __resetVdrkCircuitForTests = (): void => {
+  circuitOpenUntil = 0;
+};
 
 interface VdrkTrack {
   label?: string;
@@ -55,17 +71,21 @@ class VdrkSubtitleServiceImpl {
     if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
       return { tracks: [], error: null };
     }
+    if (Date.now() < circuitOpenUntil) {
+      return { tracks: [], error: 'could not be reached' };
+    }
     const isTv = season != null && episode != null;
     const path = isTv
       ? `tv/${tmdbId}/${season}/${episode}`
       : `movie/${tmdbId}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), VDRK_TIMEOUT_MS);
     try {
       const response = await fetch(`${BASE_URL}/${path}`, {
         headers: { ...SUBTITLE_FETCH_HEADERS, Accept: 'application/json' },
         signal: controller.signal,
       });
+      circuitOpenUntil = 0; // host answered; any earlier hang is over
       if (!response.ok) {
         return {
           tracks: [],
@@ -115,6 +135,9 @@ class VdrkSubtitleServiceImpl {
       }
       return { tracks, error: null };
     } catch (err) {
+      // Hang or unreachable: open the circuit so the next titles do not each
+      // pay the timeout for a host that is not answering anyone.
+      circuitOpenUntil = Date.now() + VDRK_CIRCUIT_OPEN_MS;
       if (err instanceof Error && err.name === 'AbortError') {
         return { tracks: [], error: 'timed out' };
       }

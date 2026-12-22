@@ -422,10 +422,11 @@ describe('truncated-stream guard', () => {
     });
 
     it('fires the failover only for a truncated outcome', () => {
-      // `onTruncatedStream` must be reachable solely from the 'truncated'
-      // branch, so a short cut / live / unknown stream cannot fail over.
+      // `onTruncatedStream` must be reachable solely from the
+      // 'truncated'/'wrong-content' branch (Batch13), so a short cut /
+      // live / unknown stream cannot fail over.
       const truncatedGuard = core.indexOf(
-        "if (evaluation.reason === 'truncated') {",
+        "evaluation.reason === 'truncated' ||",
       );
       expect(truncatedGuard).toBeGreaterThan(-1);
       const fire = core.indexOf('onTruncatedStreamRef.current?.(', truncatedGuard);
