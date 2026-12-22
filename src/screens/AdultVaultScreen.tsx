@@ -881,9 +881,78 @@ export const AdultVaultScreen = ({
     [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight, openVideoDetail, openExtraDetail, extraById],
   );
 
+  // Categories lead the Explore feed header and wrap instead of scrolling
+  // sideways: the grouped chips used to sit below SORT BY in a horizontal
+  // row, so on entry only the first few labels showed under the unchanged
+  // header/lock/search/tab chrome and the grouping read as "no change".
+  // All 9 groups are now visible at once on the screen VIP opens to, with
+  // the granular list still one tap away in Browse All.
   const feedHeader = useMemo(
     () => (
       <View style={styles.feedHeaderWrap}>
+        <View style={styles.sectionBlock}>
+          <HStack className="items-center justify-between" style={{ marginBottom: 8 }}>
+            <Text size="2xs" bold style={styles.sectionLabel}>
+              CATEGORIES
+            </Text>
+            <Pressable
+              onPress={() => setAllCategoriesOpen(true)}
+              style={styles.allCatsBtn}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`Browse all ${ADULT_CATEGORIES.length} categories`}
+            >
+              <Grid size={12} color="#E50914" />
+              <Text size="2xs" bold style={{ color: '#E50914' }}>
+                Browse All ({ADULT_CATEGORIES.length})
+              </Text>
+            </Pressable>
+          </HStack>
+
+          <View style={styles.catGroupGrid}>
+            {ADULT_CATEGORY_GROUPS.map((cat) => {
+              const active = selectedCategory.id === cat.id && !query.trim();
+              return (
+                <Pressable
+                  key={cat.id}
+                  onPress={() => {
+                    setQuery('');
+                    setSelectedCategory(cat);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Category ${cat.label}`}
+                  accessibilityState={{ selected: active }}
+                  style={[styles.catChip, active && styles.catChipActive]}
+                >
+                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                    {cat.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {/* A granular pick from Browse All has no group chip to light up;
+                surface it as its own active chip so the current filter is
+                never invisible. Tapping it reopens Browse All. */}
+            {!ADULT_CATEGORY_GROUPS.some((g) => g.id === selectedCategory.id) ? (
+              <Pressable
+                onPress={() => setAllCategoriesOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel={`Category ${selectedCategory.label}, from Browse All`}
+                accessibilityState={{ selected: !query.trim() }}
+                style={[styles.catChip, !query.trim() && styles.catChipActive]}
+              >
+                <Text
+                  size="xs"
+                  bold
+                  style={{ color: !query.trim() ? '#FFFFFF' : '#D1D5DB' }}
+                >
+                  {selectedCategory.label}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+
         <View style={styles.sectionBlock}>
           <Text size="2xs" bold style={styles.sectionLabel}>
             SORT BY
@@ -903,48 +972,6 @@ export const AdultVaultScreen = ({
                 >
                   <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
                     {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-
-        <View style={styles.sectionBlock}>
-          <HStack className="items-center justify-between" style={{ marginBottom: 8 }}>
-            <Text size="2xs" bold style={styles.sectionLabel}>
-              CATEGORIES
-            </Text>
-            <Pressable
-              onPress={() => setAllCategoriesOpen(true)}
-              style={styles.allCatsBtn}
-              hitSlop={8}
-            >
-              <Grid size={12} color="#E50914" />
-              <Text size="2xs" bold style={{ color: '#E50914' }}>
-                Browse All ({ADULT_CATEGORIES.length})
-              </Text>
-            </Pressable>
-          </HStack>
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.spaciousChipRow}
-          >
-            {ADULT_CATEGORY_GROUPS.map((cat) => {
-              const active = selectedCategory.id === cat.id && !query.trim();
-              return (
-                <Pressable
-                  key={cat.id}
-                  onPress={() => {
-                    setQuery('');
-                    setSelectedCategory(cat);
-                  }}
-                  style={[styles.catChip, active && styles.catChipActive]}
-                >
-                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
-                    {cat.label}
                   </Text>
                 </Pressable>
               );
@@ -1955,6 +1982,11 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 10,
     paddingBottom: 8,
+  },
+  catGroupGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
   },
   catGridPill: {
     paddingHorizontal: 14,

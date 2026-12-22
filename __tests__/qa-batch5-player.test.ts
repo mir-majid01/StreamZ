@@ -17,10 +17,6 @@ import {
   serializePlaybackSpeed,
 } from '@/src/utils/playbackSpeed';
 import {
-  shouldShowSkipIntro,
-  SKIP_INTRO_SECONDS,
-} from '@/src/utils/playerGestures';
-import {
   decideStallAction,
   nextLowerTierHeight,
   STALL_CAP_DOWN_MS,
@@ -75,36 +71,6 @@ describe('playback speed persistence', () => {
       .map((part) => Number(part.trim()))
       .filter((value) => Number.isFinite(value) && value > 0);
     expect(drawerOptions).toEqual([...PLAYBACK_SPEED_OPTIONS]);
-  });
-});
-
-describe('skip intro visibility', () => {
-  const base = { currentTime: 60, duration: 2700, isTVShow: true };
-
-  it('shows for TV episodes inside the intro window', () => {
-    expect(SKIP_INTRO_SECONDS).toBe(85);
-    expect(shouldShowSkipIntro(base)).toBe(true);
-    expect(shouldShowSkipIntro({ ...base, currentTime: 5.1 })).toBe(true);
-    expect(shouldShowSkipIntro({ ...base, currentTime: 179.9 })).toBe(true);
-    expect(shouldShowSkipIntro({ ...base, duration: 301 })).toBe(true);
-  });
-
-  it('hides at and beyond the boundaries', () => {
-    expect(shouldShowSkipIntro({ ...base, currentTime: 0 })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, currentTime: 5 })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, currentTime: 180 })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, currentTime: 600 })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, duration: 300 })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, duration: 0 })).toBe(false);
-  });
-
-  it('never shows for movies or non-finite times', () => {
-    expect(shouldShowSkipIntro({ ...base, isTVShow: false })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, currentTime: Number.NaN })).toBe(false);
-    expect(shouldShowSkipIntro({ ...base, duration: Number.NaN })).toBe(false);
-    expect(
-      shouldShowSkipIntro({ ...base, duration: Number.POSITIVE_INFINITY }),
-    ).toBe(false);
   });
 });
 
@@ -276,13 +242,6 @@ describe('PlayerCore wiring', () => {
     expect(core).toContain('serializePlaybackSpeed(speed)');
     expect(core).toContain('onSelectSpeed={handleSelectSpeed}');
     expect(core).toContain('partyRoleRef.current');
-  });
-
-  it('renders Skip Intro gated on pip/lock/party-guest and seeks 85s', () => {
-    expect(core).toContain('shouldShowSkipIntro({ currentTime, duration, isTVShow })');
-    expect(core).toContain('!pipActive && !locked && showSkipIntro');
-    expect(core).toContain('seekBy(SKIP_INTRO_SECONDS)');
-    expect(core).toContain("partyRole !== 'guest'");
   });
 
   it('applies the mount cap and waits for hydration before latching', () => {

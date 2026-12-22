@@ -152,8 +152,6 @@ import {
   nextSeekFeedbackState,
   resolveDoubleTapZone,
   resolveEffectivePlaybackRate,
-  shouldShowSkipIntro,
-  SKIP_INTRO_SECONDS,
   type SeekFeedbackState,
 } from '@/src/utils/playerGestures';
 import {
@@ -1800,11 +1798,6 @@ export const PlayerCore = ({
     remaining <= UP_NEXT_LEAD_SECONDS &&
     remaining > 0;
 
-  const showSkipIntro =
-    shouldShowSkipIntro({ currentTime, duration, isTVShow }) &&
-    !seriesEnded &&
-    partyRole !== 'guest';
-
   const playNextEpisode = useCallback(() => {
     if (nextEpisodeInfo) {
       // Re-point the show's Continue Watching entry at the next episode
@@ -3299,36 +3292,6 @@ export const PlayerCore = ({
           onPlayNow={playNextEpisode}
           onCancel={() => setUpNextDismissed(true)}
         />
-      )}
-
-      {!pipActive && !locked && showSkipIntro && (
-        <Pressable
-          onPress={() => seekBy(SKIP_INTRO_SECONDS)}
-          focusable
-          accessibilityRole="button"
-          accessibilityLabel="Skip Intro"
-          style={({ pressed }) => ({
-            position: 'absolute',
-            right: 24,
-            bottom: 96,
-            zIndex: 40,
-            backgroundColor: pressed
-              ? 'rgba(229, 9, 20, 0.85)'
-              : 'rgba(10, 10, 12, 0.86)',
-            borderColor: 'rgba(255, 255, 255, 0.35)',
-            borderWidth: 1,
-            borderRadius: 999,
-            paddingHorizontal: 18,
-            paddingVertical: 10,
-          })}
-        >
-          <HStack space="xs" className="items-center">
-            <Text size="sm" bold className="text-white">
-              Skip Intro
-            </Text>
-            <Icon as={FastForward} size="sm" className="text-white" />
-          </HStack>
-        </Pressable>
       )}
 
       {/* `locked` is tested before the Up Next / Watch Next / series-end

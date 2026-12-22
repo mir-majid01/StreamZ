@@ -431,6 +431,28 @@ describe('VIP vault explore/streams error states (source guards)', () => {
     expect(screen).toContain("'No videos returned by the catalog'");
   });
 
+  it('grouped category chips lead the VIP entry screen, Browse All kept', () => {
+    const screen = read('src/screens/AdultVaultScreen.tsx');
+    // VIP opens on the Explore ('videos') tab with a group selected.
+    expect(screen).toContain("useState<VaultTab>('videos')");
+    expect(screen).toContain('useState(ADULT_CATEGORY_GROUPS[0])');
+    // Categories render before SORT BY in the feed header (they used to sit
+    // below it in a sideways-scrolling row, so the grouping was invisible
+    // on entry), and wrap so every group shows at once.
+    const header = screen.slice(screen.indexOf('const feedHeader'));
+    expect(header.indexOf('CATEGORIES')).toBeGreaterThan(-1);
+    expect(header.indexOf('CATEGORIES')).toBeLessThan(header.indexOf('SORT BY'));
+    expect(header).toContain('ADULT_CATEGORY_GROUPS.map');
+    expect(header).toContain('styles.catGroupGrid');
+    expect(screen).toMatch(/catGroupGrid:\s*\{[^}]*flexWrap: 'wrap'/);
+    // Granular Browse All stays, and a granular pick surfaces as a chip.
+    expect(header).toContain('Browse All ({ADULT_CATEGORIES.length})');
+    expect(screen).toContain('{ADULT_CATEGORIES.map((cat) => {');
+    expect(header).toContain(
+      '!ADULT_CATEGORY_GROUPS.some((g) => g.id === selectedCategory.id)',
+    );
+  });
+
   it('streams tab distinguishes load error from not-configured', () => {
     const screen = read('src/screens/AdultVaultScreen.tsx');
     expect(screen).toContain('streamsError');
