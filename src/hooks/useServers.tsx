@@ -216,6 +216,24 @@ const EXTRA_BUILTIN_WEBVIEW_SERVERS: readonly PlaybackServer[] = [
   },
 ];
 
+/**
+ * Local URL-pattern corrections for remote built-ins whose pattern is
+ * missing/wrong upstream (Batch 12A). CineSrc's remote entry has no
+ * pattern, so TV fell back to `{url}/tv/{tmdbId}/{season}/{episode}`
+ * which 404s for every show (verified live: Breaking Bad and Ninja
+ * Boy Rantaro S1E1 both 404; movie pattern 200). CineSrc expects
+ * season/episode as query params — that form returns 200.
+ */
+const LOCAL_PATTERN_OVERRIDES: Record<
+  string,
+  Partial<Pick<PlaybackServer, 'movieUrlPattern' | 'tvUrlPattern'>>
+> = {
+  cinesrc: {
+    tvUrlPattern:
+      '{url}/tv/{tmdbId}?season={season}&episode={episode}&autoplay=true',
+  },
+};
+
 const WEBVIEW_PRIORITY_ORDER = new Map<string, number>([
   ['vidlink', 0],
   ['vidfast', 1],
@@ -240,7 +258,11 @@ const withLocalResolvers = (
   );
   const existingIds = new Set(remoteWebview.map((s) => s.id));
   const webview = [
-    ...remoteWebview,
+    ...remoteWebview.map((s) =>
+      LOCAL_PATTERN_OVERRIDES[s.id]
+        ? { ...s, ...LOCAL_PATTERN_OVERRIDES[s.id] }
+        : s,
+    ),
     ...EXTRA_BUILTIN_WEBVIEW_SERVERS.filter((s) => !existingIds.has(s.id)),
   ].sort((a, b) => {
     const pa = WEBVIEW_PRIORITY_ORDER.get(a.id) ?? 50;

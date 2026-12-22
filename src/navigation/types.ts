@@ -74,6 +74,10 @@ export type RootStackParamList = {
     videoUrl?: string;
     customHeaders?: Record<string, string>;
     directPlayback?: boolean;
+    /** Ordered failover URLs for direct playback (e.g. VIP HLS -> MP4
+     * renditions of the same video), tried when the primary errors or
+     * stalls past the startup watchdog. Same headers as `customHeaders`. */
+    directFallbacks?: Array<{ url: string; label: string }>;
     subtitle?: string;
     season?: number;
     episode?: number;

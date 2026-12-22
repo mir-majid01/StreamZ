@@ -162,6 +162,7 @@ import {
 } from '@/src/utils/playbackSpeed';
 import {
   decideStallAction,
+  STALL_BACKUP_FAILOVER_MS,
   STALL_CAP_DOWN_MS,
   STALL_FAILOVER_MS,
 } from '@/src/utils/stallPolicy';
@@ -316,6 +317,12 @@ interface PlayerCoreProps {
    */
   onLongRebuffer?: (durationMs: number) => void;
   /**
+   * A proven backup source is already resolved for this target:
+   * a continuous stall then switches at STALL_BACKUP_FAILOVER_MS
+   * (7s) instead of cap-down at 10s / failover at 30s.
+   */
+  hasProvenBackup?: boolean;
+  /**
    * Expected length of this title in minutes (TMDB runtime / episode runtime).
    * When set, a stream whose reported duration is drastically shorter is
    * treated as truncated and reported via `onTruncatedStream` so the screen
@@ -429,6 +436,7 @@ export const PlayerCore = ({
   privateVault = false,
   onAudioLanguageMismatch,
   onLongRebuffer,
+  hasProvenBackup = false,
   expectedRuntimeMinutes = null,
   expectedRuntimeSettled = false,
   onTruncatedStream,
@@ -653,6 +661,11 @@ export const PlayerCore = ({
   const stallFailoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  const stallBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const hasProvenBackupRef = useRef(hasProvenBackup);
+  hasProvenBackupRef.current = hasProvenBackup;
   const clearLongRebufferTimer = useCallback(() => {
     if (longRebufferTimerRef.current) {
       clearTimeout(longRebufferTimerRef.current);
@@ -661,6 +674,10 @@ export const PlayerCore = ({
     if (stallFailoverTimerRef.current) {
       clearTimeout(stallFailoverTimerRef.current);
       stallFailoverTimerRef.current = null;
+    }
+    if (stallBackupTimerRef.current) {
+      clearTimeout(stallBackupTimerRef.current);
+      stallBackupTimerRef.current = null;
     }
   }, []);
   useEffect(() => clearLongRebufferTimer, [clearLongRebufferTimer]);
@@ -2858,6 +2875,7 @@ export const PlayerCore = ({
           pinnedByUserAtStallStart,
           capDownApplied: stallCapDownAppliedRef.current,
           failoverFired: stallFailoverFiredRef.current,
+          hasProvenBackup: hasProvenBackupRef.current,
           currentHeight:
             nativeVideoTracksRef.current.find((track) => track.selected)
               ?.height ?? null,
@@ -2865,6 +2883,19 @@ export const PlayerCore = ({
             (variant) => variant.height,
           ),
         });
+        // Proven backup waiting: switch at 7s of continuous stall
+        // instead of cap-down (10s) then failover (30s). Same guards
+        // via decideStallAction (pinned/party/local/paused stay out).
+        stallBackupTimerRef.current = setTimeout(() => {
+          stallBackupTimerRef.current = null;
+          const action = decideStallAction(
+            stallInput(STALL_BACKUP_FAILOVER_MS),
+          );
+          if (action.type === 'failover') {
+            stallFailoverFiredRef.current = true;
+            onPlaybackFailedRef.current?.(currentTimeRef.current);
+          }
+        }, STALL_BACKUP_FAILOVER_MS);
         longRebufferTimerRef.current = setTimeout(() => {
           longRebufferTimerRef.current = null;
           onLongRebufferRef.current?.(LONG_BUFFERING_REBUFFER_MS);

@@ -236,12 +236,31 @@ export function budgetForExtractor(extractor: string|undefined, attempt: number,
  * user pick) stays at the head. Candidates deferred by the cap lead
  * the next wave.
  */
-export function interleaveExtractorWaves<T extends { extractor?: string; id?: string }>(
+/** Max concurrent checks against one host in a wave (research: 2-3).
+ * Direct candidates on the same CDN share its rate limit / connection
+ * pool; racing 6 of them slows the winner and can trip host throttling. */
+export const PER_HOST_CONCURRENCY = 2;
+
+/** Hostname of a candidate URI, or null for stubs/unparseable URIs. */
+export function hostKeyOfUri(uri: string | null | undefined): string | null {
+  if (!uri) return null;
+  try {
+    return new URL(uri).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function interleaveExtractorWaves<
+  T extends { extractor?: string; id?: string; uri?: string },
+>(
   candidates: readonly T[],
   perExtractorCap = 2,
   waveSize = CANDIDATE_CONCURRENCY,
   keepFirstId?: string | null,
+  options: { perHostCap?: number } = {},
 ): T[] {
+  const perHostCap = options.perHostCap ?? PER_HOST_CONCURRENCY;
   const head: T[] = [];
   let rest = [...candidates];
   if (keepFirstId) {
@@ -251,14 +270,24 @@ export function interleaveExtractorWaves<T extends { extractor?: string; id?: st
   const out: T[] = [...head];
   while (rest.length) {
     const counts = new Map<string, number>();
+    const hostCounts = new Map<string, number>();
     const wave: T[] = [];
     const deferred: T[] = [];
     for (const candidate of rest) {
       const key = candidate.extractor ?? '';
       const count = counts.get(key) ?? 0;
-      if (wave.length < waveSize && count < perExtractorCap) {
+      // Stubs have no host yet; the extractor cap covers them. Direct
+      // candidates additionally obey the per-host cap in the same wave.
+      const host = hostKeyOfUri(candidate.uri);
+      const hostCount = host ? (hostCounts.get(host) ?? 0) : 0;
+      if (
+        wave.length < waveSize &&
+        count < perExtractorCap &&
+        (!host || hostCount < perHostCap)
+      ) {
         wave.push(candidate);
         counts.set(key, count + 1);
+        if (host) hostCounts.set(host, hostCount + 1);
       } else {
         deferred.push(candidate);
       }
@@ -287,28 +316,61 @@ export type BatchCandidateOutcome<R> =
 
 export interface BatchRaceResult<T, R> {
   winner?: { item: T; value: R };
+  /**
+   * Additional proven candidates collected after the winner was
+   * determined (rank order, at most `backupCount`). Empty unless the
+   * caller opted into backup collection.
+   */
+  backups: { item: T; value: R }[];
   retries: T[];
   misses: T[];
   error?: Error;
 }
+
+/** Proven backups kept per race (winner + 2 = failover without re-resolving). */
+export const RACE_BACKUP_COUNT = 2;
+/** How long losers may keep resolving after the winner mounts, hunting backups. */
+export const RACE_BACKUP_GRACE_MS = 1_200;
 
 /**
  * Run a ranked slice of candidates concurrently and pick the best-ranked winner
  * quickly. Index `0` wins immediately when it succeeds; a lower-ranked hit waits
  * at most `preferenceGraceMs` for any still-pending higher-ranked item, then
  * aborts the rest of the batch.
+ *
+ * With `backupCount > 0` the losers are NOT aborted the moment the
+ * winner is known: `onWinner` fires immediately (mount now — TTFF is
+ * not taxed), and the race keeps collecting up to `backupCount` more
+ * proven candidates for at most `backupGraceMs`, then aborts whoever
+ * is left. Cancel-after-playing-plus-backups, bounded: a stalled
+ * winner can switch to a known-alive backup instead of re-resolving,
+ * and the radio cost is capped at the grace window. Default
+ * `backupCount: 0` is the exact old abort-on-winner behaviour.
  */
 export function raceCandidateBatch<T, R>(
   items: readonly T[],
   run: (item: T, signal: AbortSignal) => Promise<BatchCandidateOutcome<R>>,
-  options: { preferenceGraceMs?: number; parentSignal?: AbortSignal } = {},
+  options: {
+    preferenceGraceMs?: number;
+    parentSignal?: AbortSignal;
+    backupCount?: number;
+    backupGraceMs?: number;
+    onWinner?: (winner: { item: T; value: R }) => void;
+  } = {},
 ): Promise<BatchRaceResult<T, R>> {
-  const { preferenceGraceMs = 300, parentSignal } = options;
+  const {
+    preferenceGraceMs = 300,
+    parentSignal,
+    backupCount = 0,
+    backupGraceMs = RACE_BACKUP_GRACE_MS,
+    onWinner,
+  } = options;
   if (items.length === 0) {
-    return Promise.resolve({ retries: [], misses: [] });
+    return Promise.resolve({ backups: [], retries: [], misses: [] });
   }
   if (parentSignal?.aborted) {
     return Promise.resolve({
+      backups: [],
       retries: [],
       misses: [],
       error: new RequestAbortedError(),
@@ -322,19 +384,26 @@ export function raceCandidateBatch<T, R>(
     );
     let remaining = items.length;
     let settled = false;
+    let winnerIndex: number | undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let backupTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
         graceTimer = undefined;
       }
+      if (backupTimer !== undefined) {
+        clearTimeout(backupTimer);
+        backupTimer = undefined;
+      }
       parentSignal?.removeEventListener('abort', onParentAbort);
     };
 
-    const collectResult = (winnerIndex?: number): BatchRaceResult<T, R> => {
+    const collectResult = (winIndex?: number): BatchRaceResult<T, R> => {
       const retries: T[] = [];
       const misses: T[] = [];
+      const backups: { item: T; value: R }[] = [];
       let firstError: Error | undefined;
       for (let i = 0; i < items.length; i += 1) {
         const o = outcomes[i];
@@ -342,28 +411,60 @@ export function raceCandidateBatch<T, R>(
         if (o.status === 'retry') retries.push(items[i]);
         else if (o.status === 'miss') misses.push(items[i]);
         else if (o.status === 'error' && !firstError) firstError = o.error;
+        else if (o.status === 'ok' && i !== winIndex && backups.length < backupCount) {
+          backups.push({ item: items[i], value: o.value });
+        }
       }
       return {
-        ...(winnerIndex != null && outcomes[winnerIndex]?.status === 'ok'
+        ...(winIndex != null && outcomes[winIndex]?.status === 'ok'
           ? {
               winner: {
-                item: items[winnerIndex],
-                value: (outcomes[winnerIndex] as { status: 'ok'; value: R }).value,
+                item: items[winIndex],
+                value: (outcomes[winIndex] as { status: 'ok'; value: R }).value,
               },
             }
           : {}),
+        backups,
         retries,
         misses,
-        ...(winnerIndex == null && firstError ? { error: firstError } : {}),
+        ...(winIndex == null && firstError ? { error: firstError } : {}),
       };
     };
 
-    const finishWithWinner = (winnerIndex: number) => {
+    const finish = () => {
       if (settled) return;
       settled = true;
       cleanup();
       batchController.abort();
       resolve(collectResult(winnerIndex));
+    };
+
+    const backupTargetMet = (): boolean => {
+      if (backupCount <= 0) return true;
+      let found = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        if (i !== winnerIndex && outcomes[i]?.status === 'ok') found += 1;
+      }
+      return found >= backupCount;
+    };
+
+    const finishWithWinner = (winIndex: number) => {
+      if (settled || winnerIndex != null) return;
+      winnerIndex = winIndex;
+      // Mount immediately; backup collection must never tax TTFF.
+      const winOutcome = outcomes[winIndex];
+      if (winOutcome?.status === 'ok') {
+        try {
+          onWinner?.({ item: items[winIndex], value: winOutcome.value });
+        } catch {
+          // A mounting callback must not wedge the race bookkeeping.
+        }
+      }
+      if (backupCount <= 0 || remaining === 0 || backupTargetMet()) {
+        finish();
+        return;
+      }
+      backupTimer = setTimeout(finish, Math.max(0, backupGraceMs));
     };
 
     const firstOkIndex = (): number | undefined => {
@@ -382,15 +483,31 @@ export function raceCandidateBatch<T, R>(
 
     const onParentAbort = () => {
       if (settled) return;
+      // A winner already mounted via onWinner stays mounted; the
+      // caller just loses the backups it was still collecting.
+      if (winnerIndex != null) {
+        finish();
+        return;
+      }
       settled = true;
       cleanup();
       batchController.abort();
-      resolve({ retries: [], misses: [], error: new RequestAbortedError() });
+      resolve({
+        backups: [],
+        retries: [],
+        misses: [],
+        error: new RequestAbortedError(),
+      });
     };
     parentSignal?.addEventListener('abort', onParentAbort, { once: true });
 
     const evaluate = () => {
       if (settled) return;
+      if (winnerIndex != null) {
+        // Collecting backups behind a mounted winner.
+        if (remaining === 0 || backupTargetMet()) finish();
+        return;
+      }
       const bestOk = firstOkIndex();
       if (bestOk != null) {
         if (allEarlierSettledWithoutOk(bestOk) || preferenceGraceMs <= 0) {
@@ -406,9 +523,7 @@ export function raceCandidateBatch<T, R>(
         return;
       }
       if (remaining === 0) {
-        settled = true;
-        cleanup();
-        resolve(collectResult());
+        finish();
       }
     };
 

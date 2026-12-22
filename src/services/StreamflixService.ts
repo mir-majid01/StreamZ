@@ -84,7 +84,7 @@ const VIDZEE_PASS = '4f2a9c7d1e8b3a6f0d5c2e9a7b1f4d8c';
 const TOONIBOY_ORIGIN = 'https://tooniboy.xyz';
 const TOONIBOY_SEARCH_TIMEOUT_MS = 3200;
 const TOONIBOY_PAGE_TIMEOUT_MS = 3600;
-const TOONIBOY_NO_EMBED_NEGATIVE_TTL_MS = 600000; // 10min, slug+SxE
+const TOONIBOY_NEGATIVE_TTL_MS = 600000; // 10min, title/slug+SxE
 
 // Vidrock's rotating free proxies. They are slower/less reliable than the
 // other listers and answer the manifest itself with 403 when they are spent.
@@ -180,6 +180,7 @@ export type ExtractReason =
   | 'ambiguous_title'
   | 'episode_not_found'
   | 'no_embed'
+  | 'unsupported_embed'
   | 'embed_failed'
   | 'manifest_no_hindi'
   | 'network'
@@ -1082,7 +1083,65 @@ interface MeowTicketOutcome {
 // Single-use tickets (Batch 11A): no cached ticket, no shared in-flight
 // ticket — every extract mints its own. Only the failure back-off is shared.
 let meowTicketFailedUntil = 0;
-const tooniboyNoEmbedUntil = new Map<string, number>();
+// Batch 12B: definitive Tooniboy misses (episode not carried, no/unsupported
+// embed, no title match) negative-cached 10min keyed by title+SxE and
+// slug+SxE, checked BEFORE the search hop. Previously only no_embed was
+// cached, inside tryCandidate after search — so a dead episode (Rantaro
+// S1: Tooniboy carries only season 23) re-ran search + deterministic 404 +
+// season/series lookups on every attempt/server failover. The original
+// reason is preserved so diagnostics stay honest (not generic
+// 'negative_cache'). Transient reasons are never cached here.
+interface TooniboyNegativeEntry {
+  until: number;
+  reason: ExtractReason;
+  httpStatus: number | null;
+}
+const tooniboyNegativeUntil = new Map<string, TooniboyNegativeEntry>();
+const TOONIBOY_DEFINITIVE_REASONS: ReadonlySet<string> = new Set([
+  'episode_not_found',
+  'no_embed',
+  'unsupported_embed',
+  'no_title_match',
+]);
+const tooniboyTitleKey = (
+  title: string,
+  mediaType: string,
+  season?: number | null,
+  episode?: number | null,
+  absoluteEpisode?: number | null,
+): string =>
+  // Canonical: S1 absolute==episode carries no extra information, and
+  // callers differ on whether they pass it — it must not split the cache.
+  `q:${title.trim().toLowerCase().replace(/\s+/g, ' ')}|${mediaType}|${season ?? ''}x${episode ?? ''}|abs${
+    absoluteEpisode != null &&
+    !(season === 1 && absoluteEpisode === episode)
+      ? absoluteEpisode
+      : ''
+  }`;
+const tooniboyNegativeHit = (key: string): TooniboyNegativeEntry | null => {
+  const entry = tooniboyNegativeUntil.get(key);
+  if (!entry) return null;
+  if (entry.until <= Date.now()) {
+    tooniboyNegativeUntil.delete(key);
+    return null;
+  }
+  return entry;
+};
+const noteTooniboyNegative = (
+  key: string,
+  reason: ExtractReason,
+  httpStatus: number | null,
+): void => {
+  if (!TOONIBOY_DEFINITIVE_REASONS.has(reason)) return;
+  // A 429/5xx dressed as episode_not_found is an upstream blip, not proof
+  // the episode is not carried — never negative-cache it.
+  if (httpStatus === 429 || (httpStatus != null && httpStatus >= 500)) return;
+  tooniboyNegativeUntil.set(key, {
+    until: Date.now() + TOONIBOY_NEGATIVE_TTL_MS,
+    reason,
+    httpStatus,
+  });
+};
 
 const resetTransientCaches = () => {
   videasyFailedUntil = 0;
@@ -1095,7 +1154,7 @@ const resetTransientCaches = () => {
   hexaTokenFailedUntil = 0;
   hexaTokenInFlight = null;
   meowTicketFailedUntil = 0;
-  tooniboyNoEmbedUntil.clear();
+  tooniboyNegativeUntil.clear();
   catalogProviderMisses.clear();
   catalogProviderFailedUntil.clear();
 };
@@ -1980,6 +2039,21 @@ const listTooniboy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   ) {
     return [];
   }
+  // Definitive miss already proven for this exact title/episode: don't
+  // even list the stub, so it cannot consume a wave slot on re-entry.
+  if (
+    tooniboyNegativeHit(
+      tooniboyTitleKey(
+        title,
+        req.mediaType,
+        req.season,
+        req.episode,
+        req.absoluteEpisode,
+      ),
+    )
+  ) {
+    return [];
+  }
   const params = new URLSearchParams();
   params.set('q', title);
   params.set('mediaType', req.mediaType);
@@ -2114,7 +2188,7 @@ const parseTooniboySubtitles = (html: string): StreamflixSubtitle[] => {
   return out;
 };
 
-const extractTooniboy = async (
+const extractTooniboyUncached = async (
   source: StreamflixSource,
   signal?: AbortSignal,
 ): Promise<InternalExtractOutcome> => {
@@ -2537,13 +2611,13 @@ const extractTooniboy = async (
           : null;
       // Batch 11A: an episode page with no embeds is negative-cached
       // 10min (slug+SxE) — re-walking it every attempt burns the wave.
-      if (
-        noEmbedKey &&
-        (tooniboyNoEmbedUntil.get(noEmbedKey) ?? 0) > Date.now()
-      ) {
+      const slugNegative = noEmbedKey
+        ? tooniboyNegativeHit(noEmbedKey)
+        : null;
+      if (slugNegative) {
         lastOutcome = preferFailure(
           lastOutcome,
-          extractMiss('negative_cache'),
+          extractMiss(slugNegative.reason, slugNegative.httpStatus),
         );
         continue;
       }
@@ -2613,6 +2687,17 @@ const extractTooniboy = async (
         }
       }
       if (!epState.page) {
+        if (
+          noEmbedKey &&
+          epState.failure?.reason !== 'network' &&
+          epState.failure?.reason !== 'timeout'
+        ) {
+          noteTooniboyNegative(
+            noEmbedKey,
+            'episode_not_found',
+            epState.failure?.httpStatus ?? null,
+          );
+        }
         lastOutcome = preferFailure(
           lastOutcome,
           epState.failure?.reason === 'network'
@@ -2641,13 +2726,15 @@ const extractTooniboy = async (
         ),
       ).slice(0, 2);
       if (!rubyUrls.length && !vidmolyUrls.length) {
-        if (noEmbedKey) {
-          tooniboyNoEmbedUntil.set(
-            noEmbedKey,
-            Date.now() + TOONIBOY_NO_EMBED_NEGATIVE_TTL_MS,
-          );
-        }
-        lastOutcome = preferFailure(lastOutcome, extractMiss('no_embed'));
+        // Honest classification (Batch 12B, live Doraemon 1x1/1x2): the
+        // episode page exists and carries iframe embeds, just none on a
+        // host this extractor supports — that is unsupported_embed, not
+        // no_embed. Either way it is definitive for this episode.
+        const reason: ExtractReason = /<iframe[^>]+src=/i.test(pageHtml)
+          ? 'unsupported_embed'
+          : 'no_embed';
+        if (noEmbedKey) noteTooniboyNegative(noEmbedKey, reason, null);
+        lastOutcome = preferFailure(lastOutcome, extractMiss(reason));
         continue;
       }
       // Extract both embeds concurrently: the second becomes an
@@ -2715,6 +2802,59 @@ const extractTooniboy = async (
     lastCandidateOutcome ??
     extractMiss('no_title_match')
   );
+};
+
+/**
+ * Batch 12B wrapper: definitive-miss negative cache checked before the
+ * search hop (keyed by the stub's title/media/SxE/absolute), and populated
+ * from the uncached outcome. A hit returns the original reason instantly —
+ * a dead anime episode must not re-burn search + 404 + series lookups on
+ * every retry/failover. Success clears any stale entry for the key.
+ */
+const extractTooniboy = async (
+  source: StreamflixSource,
+  signal?: AbortSignal,
+): Promise<InternalExtractOutcome> => {
+  let key: string | null = null;
+  try {
+    const params = new URL(source.extractUrl ?? '').searchParams;
+    const query = params.get('q')?.trim() || '';
+    if (query) {
+      const num = (name: string): number | null => {
+        const raw = params.get(name);
+        const value = raw == null ? NaN : Number(raw);
+        return Number.isFinite(value) ? value : null;
+      };
+      key = tooniboyTitleKey(
+        query,
+        params.get('mediaType') === 'movie' ? 'movie' : 'tv',
+        num('season'),
+        num('episode'),
+        num('absoluteEpisode'),
+      );
+    }
+  } catch {
+    key = null;
+  }
+  if (key) {
+    const hit = tooniboyNegativeHit(key);
+    if (hit) {
+      log('tooniboy: negative cache', hit.reason);
+      return extractMiss(hit.reason, hit.httpStatus);
+    }
+  }
+  const outcome = await extractTooniboyUncached(source, signal);
+  if (key) {
+    if (outcome.source) tooniboyNegativeUntil.delete(key);
+    else if (outcome.reason) {
+      noteTooniboyNegative(
+        key,
+        outcome.reason as ExtractReason,
+        outcome.httpStatus,
+      );
+    }
+  }
+  return outcome;
 };
 
 const safeList = async (

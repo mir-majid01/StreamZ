@@ -478,6 +478,8 @@ export interface ScoreBreakdown {
   readonly codec: CodecSignal;
   /** Last-successful extractor/host boost for this series; zero otherwise. */
   readonly history: ScoreSignal;
+  /** Per-device EWMA health / circuit-breaker points; zero when unknown. */
+  readonly health: ScoreSignal;
   readonly prior: ScoreSignal;
 }
 
@@ -529,6 +531,13 @@ export interface RankingContext {
     readonly extractor?: string | null;
     readonly host?: string | null;
   } | null;
+  /**
+   * Per-device health points by source id (see `sourceHealth`:
+   * EWMA success/latency/stall, circuit-open = -250). Precomputed by
+   * the caller so this scorer stays pure and clock-free. Sized below
+   * the language tiers; an explicit user pick still leads outright.
+   */
+  readonly healthPointsBySourceId?: Readonly<Record<string, number>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +918,17 @@ export const rankSources = <T extends RankableSource>(
       const format = scoreFormat(source, readiness, applePlayer);
       const codec = codecSignalForSource(source);
       const history = scoreHistory(source, context.lastSuccessful);
+      const healthPointsRaw = context.healthPointsBySourceId?.[source.id];
+      const health: ScoreSignal =
+        typeof healthPointsRaw === 'number' && Number.isFinite(healthPointsRaw)
+          ? {
+              points: Math.round(healthPointsRaw),
+              reason:
+                healthPointsRaw <= -250
+                  ? 'circuit breaker open on this device'
+                  : 'per-device EWMA health history',
+            }
+          : { points: 0, reason: 'no per-device health history' };
       const prior = scorePrior(source);
       const anime = scoreAnime(source, context.isAnime === true);
       const score: ScoreBreakdown = {
@@ -919,6 +939,7 @@ export const rankSources = <T extends RankableSource>(
           format.points +
           codec.points +
           history.points +
+          health.points +
           prior.points +
           anime.points,
         anime,
@@ -928,6 +949,7 @@ export const rankSources = <T extends RankableSource>(
         format,
         codec,
         history,
+        health,
         prior,
       };
       return { source, score };
@@ -959,6 +981,9 @@ export const formatScoreBreakdown = (score: ScoreBreakdown): string =>
       ? [`codec:${score.codec.tags.join('+')}`]
       : []),
     ...(score.history.points ? [`history:+${score.history.points}`] : []),
+    ...(score.health.points
+      ? [`health:${score.health.points > 0 ? '+' : ''}${score.health.points}`]
+      : []),
     `prior:+${score.prior.points}`,
     ...(score.anime.points ? [`anime:+${score.anime.points}`] : []),
   ].join(' · ');

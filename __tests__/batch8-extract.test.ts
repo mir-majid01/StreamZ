@@ -799,6 +799,9 @@ describe('Batch8 Tooniboy slug fallthrough and reasons', () => {
       ),
     ).resolves.toMatchObject({ reason: 'no_title_match' });
 
+    // Batch 12B: no_title_match above is negative-cached; reset so the
+    // ambiguous-title sub-case actually re-runs search.
+    StreamflixService.resetTransientCaches();
     installFetch(() =>
       mockResponse({
         json: {

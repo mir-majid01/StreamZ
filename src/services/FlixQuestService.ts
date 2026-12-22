@@ -261,10 +261,28 @@ const mapLink = (
   };
 };
 
+// Batch 12B: a successful-but-empty links answer is definitive for this
+// provider+title+episode (the provider does not carry it) — negative-cache
+// it 10min so server failover/retry does not re-burn the listing budget
+// (60s stream timeout, capped by the player) on dead anime. Errors are
+// never cached: they may be transient, and fetchJson loses the HTTP status.
+const FLIXQUEST_EMPTY_NEGATIVE_TTL_MS = 600_000;
+const flixQuestEmptyUntil = new Map<string, number>();
+const flixQuestEmptyKey = (req: FlixQuestStreamRequest): string =>
+  `${req.providerId}|${req.tmdbId}|${req.mediaType}|${req.season ?? ''}x${req.episode ?? ''}`;
+export const resetFlixQuestNegativeCache = (): void => {
+  flixQuestEmptyUntil.clear();
+};
+
 const listSources = async (
   req: FlixQuestStreamRequest,
   signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
+  const emptyKey = flixQuestEmptyKey(req);
+  if ((flixQuestEmptyUntil.get(emptyKey) ?? 0) > Date.now()) {
+    log('negative cache (empty)', req.providerId, req.tmdbId);
+    return [];
+  }
   const query: Record<string, string> = {
     tmdbId: String(req.tmdbId),
     provider: req.providerId,
@@ -278,14 +296,29 @@ const listSources = async (
   log('stream', req.mediaType, req.tmdbId, req.providerId);
   const body = await fetchJson(path, query, STREAM_TIMEOUT_MS, signal);
   const rawLinks = body.links;
-  if (!Array.isArray(rawLinks)) return [];
-  return rawLinks
+  if (!Array.isArray(rawLinks) || rawLinks.length === 0) {
+    flixQuestEmptyUntil.set(
+      emptyKey,
+      Date.now() + FLIXQUEST_EMPTY_NEGATIVE_TTL_MS,
+    );
+    return [];
+  }
+  const sources = rawLinks
     .map((link, index) =>
       link && typeof link === 'object'
         ? mapLink(link as Record<string, unknown>, index, req.providerId, req.content)
         : null,
     )
     .filter((s): s is StreamflixSource => s != null);
+  if (!sources.length) {
+    flixQuestEmptyUntil.set(
+      emptyKey,
+      Date.now() + FLIXQUEST_EMPTY_NEGATIVE_TTL_MS,
+    );
+  } else {
+    flixQuestEmptyUntil.delete(emptyKey);
+  }
+  return sources;
 };
 
 const resolve = async (

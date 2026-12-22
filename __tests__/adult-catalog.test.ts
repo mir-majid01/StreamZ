@@ -4,6 +4,8 @@ jest.mock('@/src/firebase/vip/api', () => ({
 
 import {
   ADULT_CATEGORIES,
+  buildAdultPlaybackCandidates,
+  epornerPayloadIdentity,
   ADULT_CATEGORY_GROUPS,
   epornerHexHashToBase36,
   extractEpornerHashFromHtml,
@@ -13,6 +15,7 @@ import {
   resolveAdultVideoStreams,
   type AdultVideoItem,
 } from '@/src/services/AdultCatalogService';
+import { vipDebugHost, vipDebugLog } from '@/src/utils/vipDebug';
 
 describe('AdultCatalogService', () => {
   const originalFetch = global.fetch;
@@ -464,5 +467,135 @@ describe('VIP vault explore/streams error states (source guards)', () => {
     const api = read('src/firebase/vip/api.ts');
     expect(api).toContain('VIP catalog config timed out');
     expect(api).toContain('8_000');
+  });
+});
+
+describe('Batch 12-C VIP playback candidates + identity + debug log', () => {
+  const originalFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('orders HLS first, then MP4 nearest 720p (never 2160p first)', async () => {
+    const mp4 = [2160, 1080, 720, 480, 360].map((h) => ({
+      label: `${h}p`,
+      url: `https://cdn.example.com/${h}.mp4`,
+      height: h,
+    }));
+    const candidates = buildAdultPlaybackCandidates(
+      'https://cdn.example.com/master.m3u8',
+      mp4,
+    );
+    expect(candidates.map((c) => c.label)).toEqual([
+      'Auto (HLS)',
+      '720p',
+      '480p',
+      '1080p',
+      '360p',
+      '2160p',
+    ]);
+    // No HLS: MP4 chain still starts at 720p; dupes collapse.
+    expect(
+      buildAdultPlaybackCandidates(null, [...mp4, mp4[2]]).map((c) => c.label),
+    ).toEqual(['720p', '480p', '1080p', '360p', '2160p']);
+  });
+
+  it('identity guard accepts any matching id field, rejects only all-mismatch', async () => {
+    expect(epornerPayloadIdentity({ vid: 'AbC123' }, 'abc123')).toBe(true);
+    // Internal numeric id first, catalog id in vid: must not false-reject.
+    expect(epornerPayloadIdentity({ id: 98765, vid: 'abc123' }, 'abc123')).toBe(true);
+    expect(epornerPayloadIdentity({ vid: 'other' }, 'abc123')).toBe(false);
+    expect(epornerPayloadIdentity({}, 'abc123')).toBeNull();
+  });
+
+  it('resolved streams carry the failover candidate chain', async () => {
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          `EP.video.player.vid = 'vid123'; EP.video.player.hash = 'ce914a2f38a085e39220ed1001698243';`,
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          vid: 'vid123',
+          sources: {
+            mp4: {
+              '1080p': { labelShort: '1080p', src: 'https://cdn.example.com/1080.mp4' },
+              '720p': { labelShort: '720p', src: 'https://cdn.example.com/720.mp4' },
+            },
+            hls: { auto: { src: 'https://cdn.example.com/master.m3u8?hash=x&ip=y' } },
+          },
+        }),
+      } as unknown as Response);
+    const resolved = await resolveAdultVideoStreams('vid123');
+    expect(resolved.playbackCandidates.map((c) => c.kind)).toEqual([
+      'hls',
+      'mp4',
+      'mp4',
+    ]);
+    expect(resolved.playbackCandidates[1].label).toBe('720p');
+  });
+
+  it('refuses when the embed page names a different video', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        `EP.video.player.vid = 'someone-else'; EP.video.player.hash = 'ce914a2f38a085e39220ed1001698243';`,
+    } as unknown as Response);
+    await expect(resolveAdultVideoStreams('vid123')).rejects.toThrow(
+      /identity mismatch/i,
+    );
+  });
+
+  it('retries a transient embed failure once', async () => {
+    global.fetch = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('fetch failed'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          `EP.video.player.hash = 'ce914a2f38a085e39220ed1001698243';`,
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          vid: 'vid123',
+          sources: {
+            mp4: { '720p': { labelShort: '720p', src: 'https://cdn.example.com/720.mp4' } },
+            hls: {},
+          },
+        }),
+      } as unknown as Response);
+    const resolved = await resolveAdultVideoStreams('vid123');
+    expect(resolved.bestPlaybackUrl).toBe('https://cdn.example.com/720.mp4');
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('vipDebugLog redacts URLs, query secrets and long hex', async () => {
+    const spy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    vipDebugLog('resolve:sources', {
+      host: vipDebugHost('https://dash.example.com/a/b.m3u8?hash=secret&ip=1.2.3.4'),
+      reason: 'failed https://x.example.com/?hash=ce914a2f38a085e39220ed1001698243',
+      candidates: 3,
+    });
+    if ((globalThis as { __DEV__?: boolean }).__DEV__) {
+      const logged = JSON.stringify(spy.mock.calls);
+      expect(logged).toContain('dash.example.com');
+      expect(logged).not.toContain('secret');
+      expect(logged).not.toContain('1.2.3.4');
+      expect(logged).not.toContain('ce914a2f');
+    } else {
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 });

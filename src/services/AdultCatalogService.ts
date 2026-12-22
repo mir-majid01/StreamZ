@@ -1,4 +1,5 @@
 import { fetchVipCatalogConfig } from '@/src/firebase/vip/api';
+import { vipDebugHost, vipDebugLog } from '@/src/utils/vipDebug';
 import {
   looksLikePlaylist,
   parsePlaylist,
@@ -258,12 +259,136 @@ export interface AdultStreamQuality {
   height: number;
 }
 
+export interface AdultPlaybackCandidate {
+  url: string;
+  label: string;
+  kind: 'hls' | 'mp4';
+}
+
 export interface ResolvedAdultStreams {
   videoId: string;
   mp4Qualities: AdultStreamQuality[];
   hlsUrl: string | null;
   bestPlaybackUrl: string;
+  /**
+   * Ordered failover chain for the player (Batch 12-C). The HLS master is
+   * IP-bound (`hash`/`expires`/`ip` query) and can 403 in the native player
+   * when its egress IP differs from the JS fetch that resolved it
+   * (dual-stack/CGNAT), while the MP4 renditions are unsigned — so the
+   * player must be able to fall through to MP4 instead of showing
+   * "unavailable" for a video that resolved fine.
+   */
+  playbackCandidates: AdultPlaybackCandidate[];
   headers: Record<string, string>;
+}
+
+/**
+ * HLS first (adaptive), then MP4 capped at 720p for a fast progressive
+ * start (top renditions can be 2160p), then the remaining MP4s nearest
+ * 720p first. Deduped by URL.
+ */
+export function buildAdultPlaybackCandidates(
+  hlsUrl: string | null,
+  mp4Qualities: AdultStreamQuality[],
+): AdultPlaybackCandidate[] {
+  const out: AdultPlaybackCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (url: string, label: string, kind: 'hls' | 'mp4') => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, label, kind });
+  };
+  if (hlsUrl) push(hlsUrl, 'Auto (HLS)', 'hls');
+  const byNear720 = [...mp4Qualities].sort((a, b) => {
+    const da = Math.abs((a.height || 360) - 720);
+    const db = Math.abs((b.height || 360) - 720);
+    return da - db || b.height - a.height;
+  });
+  for (const q of byNear720) push(q.url, q.label, 'mp4');
+  return out;
+}
+
+/**
+ * Identity guard verdict for a stream-endpoint payload: `true` when any
+ * id-shaped field names the requested video, `false` when fields are
+ * present but none match, `null` when the payload names no video at all.
+ * Checking only the FIRST field false-rejects when that field is an
+ * internal numeric id and a later field (`vid`) is the catalog id.
+ */
+export function epornerPayloadIdentity(
+  payload: { id?: unknown; video_id?: unknown; vid?: unknown },
+  videoId: string,
+): boolean | null {
+  const wanted = videoId.trim().toLowerCase();
+  const named = [payload.id, payload.video_id, payload.vid]
+    .filter(
+      (v): v is string | number =>
+        (typeof v === 'string' && Boolean(v.trim())) || typeof v === 'number',
+    )
+    .map((v) => String(v).trim().toLowerCase());
+  if (named.length === 0) return null;
+  return named.includes(wanted);
+}
+
+/** One request, own timeout — a slow embed fetch must not starve the XHR. */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const isTransientFetchError = (err: unknown): boolean => {
+  const name =
+    err && typeof err === 'object'
+      ? String((err as { name?: unknown }).name ?? '')
+      : '';
+  const message = err instanceof Error ? err.message : '';
+  return (
+    name === 'AbortError' ||
+    /fetch failed|network|connection|timed?\s*out/i.test(message)
+  );
+};
+
+/** Retry a resolve-stage request once on a transient network/timeout/5xx. */
+async function fetchResolveStage(
+  stage: string,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const started = Date.now();
+  try {
+    const res = await fetchWithTimeout(url, init, 12_000);
+    vipDebugLog(stage, {
+      host: vipDebugHost(url),
+      status: res.status,
+      ms: Date.now() - started,
+    });
+    if (!(res.status >= 500)) return res;
+    vipDebugLog(`${stage}:retry`, { status: res.status });
+  } catch (err) {
+    vipDebugLog(`${stage}:error`, {
+      host: vipDebugHost(url),
+      ms: Date.now() - started,
+      transient: isTransientFetchError(err),
+    });
+    if (!isTransientFetchError(err)) throw err;
+  }
+  const retryStarted = Date.now();
+  const res = await fetchWithTimeout(url, init, 12_000);
+  vipDebugLog(`${stage}:retry-result`, {
+    host: vipDebugHost(url),
+    status: res.status,
+    ms: Date.now() - retryStarted,
+  });
+  return res;
 }
 
 const EPORNER_UA =
@@ -299,7 +424,9 @@ export function extractEpornerHashFromHtml(html: string): string | null {
   );
   if (specific?.[1]) return specific[1];
   const generic = [
-    ...String(html ?? '').matchAll(/hash\s*[:=]\s*['"]([a-f0-9]{32})['"]/gi),
+    ...String(html ?? '').matchAll(
+      /["']?hash["']?\s*[:=]\s*['"]([a-f0-9]{32})['"]/gi,
+    ),
   ].map((m) => m[1].toLowerCase());
   if (generic.length === 0) return null;
   const unique = new Set(generic);
@@ -337,6 +464,10 @@ async function fetchEpornerSearchPage(
         'User-Agent': EPORNER_UA,
         Accept: 'application/json',
       },
+    });
+    vipDebugLog('catalog:eporner', {
+      host: 'www.eporner.com',
+      status: res.status,
     });
     if (!res.ok) {
       throw new Error(`Catalog responded HTTP ${res.status}`);
@@ -648,10 +779,9 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
     Referer: pageUrl,
   };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14_000);
+  const timer = setTimeout(() => controller.abort(), 20_000);
   try {
-    const res = await fetch(pageUrl, {
-      signal: controller.signal,
+    const res = await fetchResolveStage('resolve:redtube-page', pageUrl, {
       headers: { 'User-Agent': EPORNER_UA },
     });
     if (!res.ok) throw new Error(`Stream page HTTP ${res.status}`);
@@ -716,7 +846,14 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
     }
 
     mp4Qualities.sort((a, b) => b.height - a.height);
-    const bestPlaybackUrl = hlsUrl ?? mp4Qualities[0]?.url;
+    const playbackCandidates = buildAdultPlaybackCandidates(hlsUrl, mp4Qualities);
+    const bestPlaybackUrl = playbackCandidates[0]?.url;
+    vipDebugLog('resolve:redtube-sources', {
+      mp4: mp4Qualities.length,
+      hls: Boolean(hlsUrl),
+      candidates: playbackCandidates.length,
+      bestHost: vipDebugHost(bestPlaybackUrl),
+    });
     if (!bestPlaybackUrl) {
       throw new Error('No playable stream sources returned.');
     }
@@ -725,6 +862,7 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
       mp4Qualities,
       hlsUrl,
       bestPlaybackUrl,
+      playbackCandidates,
       headers,
     };
   } finally {
@@ -744,26 +882,41 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
     Referer: embedUrl,
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14_000);
   try {
-    const embedRes = await fetch(embedUrl, {
-      signal: controller.signal,
+    const embedRes = await fetchResolveStage('resolve:embed', embedUrl, {
       headers: { 'User-Agent': EPORNER_UA },
     });
     if (!embedRes.ok) {
       throw new Error(`Embed responded HTTP ${embedRes.status}`);
     }
     const html = await embedRes.text();
+    // Identity: the embed page names its own video; a mismatch means the
+    // hash on this page belongs to a different video — refuse, don't play.
+    const embedVid = html.match(
+      /EP\.video\.player\.vid\s*=\s*['"]([^'"]+)['"]/i,
+    )?.[1];
+    vipDebugLog('resolve:embed-identity', {
+      bytes: html.length,
+      vidPresent: Boolean(embedVid),
+      vidMatch: embedVid
+        ? embedVid.trim().toLowerCase() === cleanId.toLowerCase()
+        : null,
+    });
+    if (
+      embedVid &&
+      embedVid.trim().toLowerCase() !== cleanId.toLowerCase()
+    ) {
+      throw new Error('Stream identity mismatch for this video.');
+    }
     const hexHash = extractEpornerHashFromHtml(html);
+    vipDebugLog('resolve:hash', { found: Boolean(hexHash) });
     if (!hexHash) {
       throw new Error('Could not extract stream token for this video.');
     }
     const b36 = epornerHexHashToBase36(hexHash);
 
     const xhrUrl = `https://www.eporner.com/xhr/video/${encodeURIComponent(cleanId)}?hash=${encodeURIComponent(b36)}&domain=www.eporner.com&fallback=false&embed=true&supportedFormats=hls,mp4`;
-    const xhrRes = await fetch(xhrUrl, {
-      signal: controller.signal,
+    const xhrRes = await fetchResolveStage('resolve:xhr', xhrUrl, {
       headers: {
         ...headers,
         Accept: 'application/json',
@@ -787,14 +940,14 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
     }
     // Identity guard: when the endpoint names the video it answered for, a
     // mismatch must fail loudly instead of playing a different movie under
-    // this card's title.
-    const payloadId = [payload.id, payload.video_id, payload.vid].find(
-      (value): value is string => typeof value === 'string' && Boolean(value.trim()),
-    );
-    if (
-      payloadId &&
-      payloadId.trim().toLowerCase() !== cleanId.toLowerCase()
-    ) {
+    // this card's title. Any id-shaped field may carry the catalog id
+    // (live payloads name it in `vid`); reject only when none match.
+    const identity = epornerPayloadIdentity(payload, cleanId);
+    vipDebugLog('resolve:xhr-identity', {
+      available: payload.available ?? null,
+      identity: identity === null ? 'unnamed' : identity ? 'match' : 'mismatch',
+    });
+    if (identity === false) {
       throw new Error('Stream identity mismatch for this video.');
     }
 
@@ -816,7 +969,15 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
       safeHttpsUrl(Object.values(payload.sources?.hls ?? {})[0]?.src) ??
       null;
 
-    const bestPlaybackUrl = hlsUrl ?? mp4Qualities[0]?.url;
+    const playbackCandidates = buildAdultPlaybackCandidates(hlsUrl, mp4Qualities);
+    const bestPlaybackUrl = playbackCandidates[0]?.url;
+    vipDebugLog('resolve:sources', {
+      mp4: mp4Qualities.length,
+      hls: Boolean(hlsUrl),
+      candidates: playbackCandidates.length,
+      bestKind: playbackCandidates[0]?.kind ?? null,
+      bestHost: vipDebugHost(bestPlaybackUrl),
+    });
     if (!bestPlaybackUrl) {
       throw new Error('No playable stream sources returned.');
     }
@@ -826,9 +987,13 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
       mp4Qualities,
       hlsUrl,
       bestPlaybackUrl,
+      playbackCandidates,
       headers,
     };
-  } finally {
-    clearTimeout(timer);
+  } catch (err) {
+    vipDebugLog('resolve:failed', {
+      reason: err instanceof Error ? err.message : 'unknown',
+    });
+    throw err;
   }
 }

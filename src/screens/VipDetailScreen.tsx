@@ -31,6 +31,7 @@ import {
   validateVipAccess,
 } from '@/src/firebase/vip/api';
 import {
+  buildAdultPlaybackCandidates,
   fetchAdultVideos,
   resolveAdultVideoStreams,
   type AdultStreamQuality,
@@ -57,6 +58,7 @@ import {
   formatVipViews,
   syntheticVipMediaItem,
 } from '@/src/utils/vipMedia';
+import { vipDebugHost, vipDebugLog } from '@/src/utils/vipDebug';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 const isRequestCanceledError = (err: unknown): boolean => {
@@ -315,15 +317,32 @@ export const VipDetailScreen = ({
     try {
       let playbackUrl: string;
       let headers: Record<string, string> | undefined;
+      let directFallbacks: Array<{ url: string; label: string }> = [];
+      vipDebugLog('play:resolve-start', { source: params.source });
       if (params.source === 'catalog') {
         const resolved = await resolveAdultVideoStreams(params.video.id);
         playbackUrl = resolved.bestPlaybackUrl;
         headers = resolved.headers;
+        // Same-video failover chain (HLS -> MP4 renditions): the player
+        // must not dead-end on the first URL that errors/stalls.
+        directFallbacks = resolved.playbackCandidates
+          .filter((c) => c.url !== playbackUrl)
+          .map((c) => ({ url: c.url, label: c.label }));
       } else {
         const resolved = await resolveVipExtraItem(params.item);
         playbackUrl = resolved.bestPlaybackUrl;
         headers = resolved.headers;
+        directFallbacks = buildAdultPlaybackCandidates(
+          resolved.hlsUrl,
+          resolved.mp4Qualities,
+        )
+          .filter((c) => c.url !== playbackUrl)
+          .map((c) => ({ url: c.url, label: c.label }));
       }
+      vipDebugLog('play:resolve-ok', {
+        host: vipDebugHost(playbackUrl),
+        fallbacks: directFallbacks.length,
+      });
       if (
         !mountedRef.current ||
         !isFocusedRef.current ||
@@ -337,9 +356,13 @@ export const VipDetailScreen = ({
         videoUrl: playbackUrl,
         customHeaders: headers,
         directPlayback: true,
+        directFallbacks,
         privateVault: true,
       });
     } catch (err) {
+      vipDebugLog('play:resolve-failed', {
+        reason: err instanceof Error ? err.message : 'unknown',
+      });
       if (isRequestCanceledError(err)) return;
       showNotice(`Playback unavailable: ${friendlyError(err, 'Unable to resolve stream.')}`);
     } finally {

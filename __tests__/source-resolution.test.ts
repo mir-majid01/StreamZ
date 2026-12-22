@@ -461,7 +461,10 @@ describe('StreamflixService resilience and negative caching', () => {
     );
     // Automatic failover moves the session only — never `setActive`.
     expect(player).toContain("reason: 'automatic_failover',");
-    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 6');
+    // Batch 12A (QA116): concurrency is the shared webviewRace
+    // policy (3 live, queued promotion), not a local constant.
+    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY,');
+    expect(player).not.toContain('WEBVIEW_RACE_CONCURRENCY = 6');
   });
 
   it('resolves Hexa and VidLink direct sources even when Vidrock fails', async () => {

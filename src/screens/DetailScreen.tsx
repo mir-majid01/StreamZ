@@ -50,6 +50,12 @@ import {
   type BatchCandidateOutcome,
 } from '@/src/utils/sourceResolution';
 import {
+  DETAIL_DWELL_PREFETCH_MS,
+  prefetchListing,
+} from '@/src/utils/listingPrefetch';
+import { resolvedSourceCacheKey } from '@/src/utils/resolvedSourceCache';
+import { debugResolution } from '@/src/utils/debugLog';
+import {
   fetchHlsMasterInfo,
   type HlsAudioRendition,
   type Variant,
@@ -347,6 +353,101 @@ export const DetailScreen = ({
   }, [movie, details, crew]);
 
   const firstEpisode = episodes[0];
+
+  // Detail-dwell prefetch (Batch 12): after ~1.2s on this screen,
+  // speculatively run the candidate LISTING for the hero Play target
+  // into the shared cache PlayerScreen reads, so Play goes straight
+  // to wave-1 racing. Listing only — no speculative extraction or
+  // probing (provider load, signed-URL rot). Gated hard: REST server
+  // only, not private vault, not upcoming, target known, and imdbId
+  // resolved (a listing fetched without it can be thinner and must
+  // not be replayed as the player's listing). Navigating away aborts.
+  const prefetchSeason = movie ? undefined : selectedSeason ?? undefined;
+  const prefetchEpisode = movie ? undefined : firstEpisode?.episode_number;
+  useEffect(() => {
+    if (
+      privateVault ||
+      coming ||
+      !imdbId ||
+      !isRestResolverServer(activeServer) ||
+      (!movie && (prefetchSeason == null || prefetchEpisode == null))
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const startedAt = Date.now();
+      const key = resolvedSourceCacheKey({
+        serverId: activeServer.id,
+        itemId: item.id,
+        type: movie ? 'movie' : 'tv',
+        season: prefetchSeason,
+        episode: prefetchEpisode,
+        isAnime,
+      });
+      void prefetchListing(
+        key,
+        (signal) =>
+          isFlixQuestServer(activeServer)
+            ? FlixQuestService.listSources(
+                {
+                  providerId:
+                    activeServer.scraperProviderId ||
+                    activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                  tmdbId: item.id,
+                  mediaType: movie ? 'movie' : 'tv',
+                  season: prefetchSeason,
+                  episode: prefetchEpisode,
+                  full: true,
+                },
+                signal,
+              )
+            : StreamflixService.listSources(
+                {
+                  tmdbId: item.id,
+                  mediaType: movie ? 'movie' : 'tv',
+                  season: prefetchSeason,
+                  episode: prefetchEpisode,
+                  title: getTitle(item),
+                  year: year ? String(year) : undefined,
+                  imdbId,
+                  isAnime,
+                  absoluteEpisode: computeAbsoluteEpisode(
+                    seasons,
+                    prefetchSeason,
+                    prefetchEpisode,
+                  ),
+                },
+                signal,
+              ),
+        controller.signal,
+      ).then((listed) => {
+        if (listed) {
+          debugResolution('detail-prefetch', {
+            count: listed.length,
+            durationMs: Date.now() - startedAt,
+          });
+        }
+      });
+    }, DETAIL_DWELL_PREFETCH_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+    // seasons/year identity churn must not restart the dwell clock;
+    // the values captured are those at dwell start.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    privateVault,
+    coming,
+    imdbId,
+    activeServer,
+    movie,
+    prefetchSeason,
+    prefetchEpisode,
+    item.id,
+    isAnime,
+  ]);
 
   const play = useCallback(
     (opts?: {

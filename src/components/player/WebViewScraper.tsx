@@ -4,7 +4,17 @@ import { WebView } from 'react-native-webview';
 import type {
   WebViewMessageEvent,
   WebViewErrorEvent,
+  WebViewHttpErrorEvent,
 } from 'react-native-webview/lib/WebViewTypes';
+import {
+  classifyScrapeTimeout,
+  isTerminalHttpStatus,
+  scrapeNoProgressMs,
+  type ScrapeFailure,
+  type ScrapeFailureReason,
+} from '@/src/utils/webviewRace';
+
+export type { ScrapeFailure, ScrapeFailureReason };
 import { buildEmbedUrl, type ServerUrlConfig } from '@/src/utils/streamUrl';
 import { DEFAULT_SCRAPER_TIMEOUT_SECONDS } from '@/src/hooks/useServers';
 
@@ -36,6 +46,16 @@ interface WebViewScraperProps {
   onDataExtracted: (data: ExtractedStream) => void;
   onLoading?: (isLoading: boolean) => void;
   onError?: (error: string) => void;
+  /**
+   * Structured terminal failure (Batch 12A): reason code
+   * (timeout/no-match/http-error/js-error/load-error/redirect-home),
+   * main-frame HTTP status, load/hook progress and elapsed time.
+   * Codes and counts only — never URLs or page text. `onError` still
+   * fires with the reason code for existing callers.
+   */
+  onScrapeFailure?: (failure: ScrapeFailure) => void;
+  /** Display name for __DEV__ scrape logs; defaults to the embed host. */
+  serverName?: string;
   /**
    * Temporarily render the WebView full-screen & interactive for debugging
    * (or for manually solving a captcha challenge). Purely a visibility
@@ -91,8 +111,16 @@ const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 const TAG = '[WebViewScraper]';
-// eslint-disable-next-line no-console
-const log = (...args: unknown[]) => console.log(TAG, ...args);
+// __DEV__-gated and URL-redacted (Batch 12A): scrape logs carry site,
+// timing and reason only — embed/stream URLs can embed tokens and must
+// never reach logcat in a release build or a shared debug log.
+const redactUrls = (value: unknown): string =>
+  String(value).replace(/https?:\/\/[^\s'")]+/gi, '<url>');
+const log = (...args: unknown[]) => {
+  if (!__DEV__) return;
+  // eslint-disable-next-line no-console
+  console.log(TAG, ...args.map(redactUrls));
+};
 
 /** Native-side URL check — mirrors the injected `VIDEO_RE` / `VIDEO_HINT_RE`. */
 const NATIVE_VIDEO_RE = /\.(m3u8|mpd|mp4|webm|mkv)($|\?)|m3u8|mpegurl/i;
@@ -213,6 +241,10 @@ const buildInjectedJavaScript = (
   }
 
   log('hook installed');
+  try {
+    window.addEventListener('error', function() { post({ type: 'js-error' }); }, true);
+    window.addEventListener('unhandledrejection', function() { post({ type: 'js-error' }); });
+  } catch (e) {}
 
   var MUTE_MEDIA = ${muted ? 'true' : 'false'};
   function muteMedia() {
@@ -447,7 +479,7 @@ const buildInjectedJavaScript = (
   // video.play() (WebView has mediaPlaybackRequiresUserAction=false), and
   // recurse into same-origin frames. Retries until a stream is found or
   // timeoutMs elapses.
-  var CENTER_CLICK_INTERVAL_MS = 500;
+  var CENTER_CLICK_INTERVAL_MS = 700;
   var CENTER_CLICK_TIMEOUT_MS = ${timeoutMs};
   var centerClickIntervalId = null;
   var centerClickStartedAt = 0;
@@ -845,9 +877,17 @@ const buildInjectedJavaScript = (
     clickCenter();
     centerClickIntervalId = setInterval(clickCenter, CENTER_CLICK_INTERVAL_MS);
     try {
+      // Throttled (Batch 12A): embed pages mutate constantly (ads,
+      // timers); unlocking iframes on every mutation across several
+      // concurrent scrapers starved the very pages being scraped.
+      var unlockQueued = false;
       new MutationObserver(function() {
-        if (isStreamFound()) return;
-        unlockIframes();
+        if (isStreamFound() || unlockQueued) return;
+        unlockQueued = true;
+        setTimeout(function() {
+          unlockQueued = false;
+          if (!isStreamFound()) unlockIframes();
+        }, 500);
       }).observe(document.documentElement, { childList: true, subtree: true });
     } catch (e) {}
   }
@@ -889,6 +929,8 @@ export const WebViewScraper = ({
   onDataExtracted,
   onLoading,
   onError,
+  onScrapeFailure,
+  serverName,
   debug = false,
   timeoutSeconds,
   previewStyle,
@@ -903,6 +945,17 @@ export const WebViewScraper = ({
   onLoadingRef.current = onLoading;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const onScrapeFailureRef = useRef(onScrapeFailure);
+  onScrapeFailureRef.current = onScrapeFailure;
+  // Progress evidence for the failure classifier (Batch 12A).
+  const startedAtRef = useRef(0);
+  const loadEndedRef = useRef(false);
+  const hookSeenRef = useRef(false);
+  const jsErrorCountRef = useRef(0);
+  const httpStatusRef = useRef<number | null>(null);
+  const siteLabel = serverName ?? (() => {
+    try { return new URL(server.url).host; } catch { return 'embed'; }
+  })();
   const timeoutMs =
     (timeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS) * 1000;
 
@@ -931,42 +984,100 @@ export const WebViewScraper = ({
     [timeoutMs, muteMedia, shouldAutoTap],
   );
 
-  const failScrape = useCallback((reason: string) => {
-    if (hasExtractedDataRef.current || settledRef.current) return;
-    settledRef.current = true;
-    if (loadingTimerRef.current) {
-      clearTimeout(loadingTimerRef.current);
-      loadingTimerRef.current = null;
-    }
-    onLoadingRef.current?.(false);
-    onErrorRef.current?.(reason);
-  }, []);
+  const failScrape = useCallback(
+    (reason: ScrapeFailureReason) => {
+      if (hasExtractedDataRef.current || settledRef.current) return;
+      settledRef.current = true;
+      if (loadingTimerRef.current) {
+        clearTimeout(loadingTimerRef.current);
+        loadingTimerRef.current = null;
+      }
+      const failure: ScrapeFailure = {
+        reason,
+        httpStatus: httpStatusRef.current,
+        loadEnded: loadEndedRef.current,
+        hookSeen: hookSeenRef.current,
+        jsErrorCount: jsErrorCountRef.current,
+        elapsedMs: Math.max(0, Date.now() - startedAtRef.current),
+      };
+      log(
+        `scrape failed site=${siteLabel} reason=${reason}` +
+          ` http=${failure.httpStatus ?? '-'} loadEnd=${failure.loadEnded ? 1 : 0}` +
+          ` hook=${failure.hookSeen ? 1 : 0} jsErr=${failure.jsErrorCount}` +
+          ` elapsedMs=${failure.elapsedMs}`,
+      );
+      onLoadingRef.current?.(false);
+      onScrapeFailureRef.current?.(failure);
+      // Human-readable for existing callers (server test toasts,
+      // download resolver); the structured reason rides
+      // `onScrapeFailure`.
+      onErrorRef.current?.(
+        reason === 'http-error'
+          ? `Server returned HTTP ${failure.httpStatus ?? 'error'}.`
+          : reason === 'redirect-home'
+            ? 'Server redirected away from title.'
+            : reason === 'load-error'
+              ? 'WebView load error'
+              : 'Timed out while finding a stream.',
+      );
+    },
+    [siteLabel],
+  );
 
   // Reset the WebView and arm the overall deadline as soon as loading begins
   // so a stalled embed page cannot hang forever before `onLoadEnd` fires.
   useEffect(() => {
     hasExtractedDataRef.current = false;
     settledRef.current = false;
-    log('loading embed:', embedUrl);
+    startedAtRef.current = Date.now();
+    loadEndedRef.current = false;
+    hookSeenRef.current = false;
+    jsErrorCountRef.current = 0;
+    httpStatusRef.current = null;
+    log(`scrape start site=${siteLabel} budgetMs=${timeoutMs}`);
     setWebViewKey((prev) => prev + 1);
     if (loadingTimerRef.current) {
       clearTimeout(loadingTimerRef.current);
       loadingTimerRef.current = null;
     }
     if (timeoutMs <= 0) return;
+    // No-progress early cut (Batch 12A): neither hook nor loadEnd by
+    // ~45% of budget = black-holed embed; free the concurrency slot
+    // for a queued server instead of burning the whole budget.
+    const noProgressMs = debug ? 0 : scrapeNoProgressMs(timeoutMs / 1000);
+    let noProgressTimer: ReturnType<typeof setTimeout> | null = null;
+    if (noProgressMs > 0 && noProgressMs < timeoutMs) {
+      noProgressTimer = setTimeout(() => {
+        if (
+          !hasExtractedDataRef.current &&
+          !settledRef.current &&
+          !hookSeenRef.current &&
+          !loadEndedRef.current
+        ) {
+          failScrape('timeout');
+        }
+      }, noProgressMs);
+    }
     loadingTimerRef.current = setTimeout(() => {
+      if (noProgressTimer) clearTimeout(noProgressTimer);
       if (!hasExtractedDataRef.current && !settledRef.current) {
-        log(`timeout after ${timeoutMs}ms - no stream found`);
-        failScrape('Timed out while finding a stream.');
+        failScrape(
+          classifyScrapeTimeout({
+            loadEnded: loadEndedRef.current,
+            hookSeen: hookSeenRef.current,
+            jsErrorCount: jsErrorCountRef.current,
+          }),
+        );
       }
     }, timeoutMs);
     return () => {
+      if (noProgressTimer) clearTimeout(noProgressTimer);
       if (loadingTimerRef.current) {
         clearTimeout(loadingTimerRef.current);
         loadingTimerRef.current = null;
       }
     };
-  }, [embedUrl, timeoutMs, failScrape]);
+  }, [embedUrl, timeoutMs, failScrape, debug, siteLabel]);
 
   const emitExtracted = useCallback(
     (url: string, isWebM: boolean, mimeType?: string | null) => {
@@ -977,11 +1088,14 @@ export const WebViewScraper = ({
         clearTimeout(loadingTimerRef.current);
         loadingTimerRef.current = null;
       }
-      log('resolved stream:', url, `(webm=${isWebM})`);
+      log(
+        `scrape extracted site=${siteLabel} webm=${isWebM}` +
+          ` elapsedMs=${Math.max(0, Date.now() - startedAtRef.current)}`,
+      );
       onDataExtracted({ videoUrl: url, isWebM, mimeType: mimeType ?? null });
       onLoading?.(false);
     },
-    [onDataExtracted, onLoading],
+    [onDataExtracted, onLoading, siteLabel],
   );
 
   const extractFromUrl = useCallback(
@@ -998,13 +1112,18 @@ export const WebViewScraper = ({
       let data: MessageData;
       try {
         data = JSON.parse(event.nativeEvent.data) as MessageData;
-      } catch (error) {
-        log('failed to parse message:', error);
-        onError?.('Failed to parse video data');
+      } catch {
+        log(`scrape message parse failed site=${siteLabel}`);
+        return;
+      }
+
+      if (data.type === 'js-error') {
+        jsErrorCountRef.current += 1;
         return;
       }
 
       if (data.type === 'log') {
+        if (data.message === 'hook installed') hookSeenRef.current = true;
         log('page:', data.message);
         return;
       }
@@ -1017,7 +1136,7 @@ export const WebViewScraper = ({
         }
       }
     },
-    [emitExtracted, onError],
+    [emitExtracted, siteLabel],
   );
 
   const handleLoadStart = useCallback(() => {
@@ -1026,16 +1145,42 @@ export const WebViewScraper = ({
   }, [onLoading]);
 
   const handleLoadEnd = useCallback(() => {
-    log('load end');
-  }, []);
+    loadEndedRef.current = true;
+    log(
+      `scrape loadEnd site=${siteLabel}` +
+        ` elapsedMs=${Math.max(0, Date.now() - startedAtRef.current)}`,
+    );
+  }, [siteLabel]);
+
+  // Main-frame HTTP errors (Batch 12A): 404/410/5xx are terminal
+  // answers — fail now and promote a queued server. 403/429 are the
+  // Cloudflare challenge document and must NOT fail the scrape.
+  const handleHttpError = useCallback(
+    (event: WebViewHttpErrorEvent) => {
+      const { statusCode, url } = event.nativeEvent;
+      let mainFrame = false;
+      try {
+        mainFrame = new URL(url).host === new URL(embedUrl).host;
+      } catch {
+        mainFrame = false;
+      }
+      if (!mainFrame) return;
+      httpStatusRef.current = statusCode;
+      log(`scrape http site=${siteLabel} status=${statusCode}`);
+      if (!debug && isTerminalHttpStatus(statusCode)) {
+        failScrape('http-error');
+      }
+    },
+    [embedUrl, debug, failScrape, siteLabel],
+  );
 
   const handleError = useCallback(
     (event: WebViewErrorEvent) => {
       const { nativeEvent } = event;
-      log('WebView error:', nativeEvent.code, nativeEvent.description);
-      failScrape('WebView load error');
+      log(`scrape load-error site=${siteLabel} code=${nativeEvent.code}`);
+      failScrape('load-error');
     },
-    [failScrape],
+    [failScrape, siteLabel],
   );
 
   const handleNavigationStateChange = useCallback(
@@ -1053,14 +1198,14 @@ export const WebViewScraper = ({
           next.pathname === '/' &&
           !next.search
         ) {
-          log('redirected to homepage, failing fast:', current);
-          failScrape('Server redirected away from title.');
+          log(`scrape redirect-home site=${siteLabel}`);
+          failScrape('redirect-home');
         }
       } catch {
         /* ignore unparseable URL */
       }
     },
-    [embedUrl, debug, failScrape],
+    [embedUrl, debug, failScrape, siteLabel],
   );
 
   // Cleanup on unmount.
@@ -1095,9 +1240,9 @@ export const WebViewScraper = ({
         onLoadStart={handleLoadStart}
         onLoadEnd={handleLoadEnd}
         onError={handleError}
+        onHttpError={handleHttpError}
         onNavigationStateChange={handleNavigationStateChange}
         onShouldStartLoadWithRequest={(req) => {
-          log('navigation:', req.url);
           if (!/^https?:\/\//i.test(req.url)) return false;
           if (!debug && NATIVE_AD_HOST_RE.test(req.url)) return false;
           // Native media loads (esp. iOS HLS) sometimes show up here

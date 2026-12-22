@@ -7,13 +7,20 @@
  *
  *   - stall >= 10s: cap one quality tier below the current rendition
  *     (via the normal pin mechanism), once per stall-cap episode;
- *   - stall >= 30s: fail over to another source once.
+ *   - stall >= 30s: fail over to another source once;
+ *   - stall >= 7s WITH a proven backup already resolved: switch to the
+ *     backup instead of cap-down/waiting — the replacement is known
+ *     alive, so the only cost is the remount, and 30s of spinner to
+ *     protect a stalled source is the worse trade (research: switch
+ *     at 6-8s continuous rebuffer when a proven backup exists).
  *
  * Framework-free so Jest can pin the thresholds and skip conditions.
  */
 
 export const STALL_CAP_DOWN_MS = 10_000;
 export const STALL_FAILOVER_MS = 30_000;
+/** Stall length that switches to an already-proven backup source. */
+export const STALL_BACKUP_FAILOVER_MS = 7_000;
 
 export type StallAction =
   | { type: 'none' }
@@ -38,6 +45,12 @@ export interface StallPolicyInput {
   pinnedByUserAtStallStart: boolean;
   capDownApplied: boolean;
   failoverFired: boolean;
+  /**
+   * A backup source for this target already resolved AND probed ok
+   * during the winning race. Only then does the 7s switch apply;
+   * without one, failover means a fresh resolution and keeps 30s.
+   */
+  hasProvenBackup?: boolean;
   /** Height of the rendition currently playing, if known. */
   currentHeight: number | null;
   /** Heights of the renditions on offer (any order, may repeat). */
@@ -73,6 +86,12 @@ export const decideStallAction = (input: StallPolicyInput): StallAction => {
     input.pinnedByUserAtStallStart
   ) {
     return { type: 'none' };
+  }
+  if (
+    input.hasProvenBackup &&
+    input.stallMs >= STALL_BACKUP_FAILOVER_MS
+  ) {
+    return input.failoverFired ? { type: 'none' } : { type: 'failover' };
   }
   if (input.stallMs >= STALL_FAILOVER_MS) {
     return input.failoverFired ? { type: 'none' } : { type: 'failover' };

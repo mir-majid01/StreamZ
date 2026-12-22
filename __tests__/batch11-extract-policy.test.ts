@@ -264,13 +264,12 @@ describe('Batch11A Tooniboy deterministic-first + no_embed cache', () => {
     const episodeIdx = requested.findIndex((u) => u.includes('/episode/'));
     expect(episodeIdx).toBeGreaterThanOrEqual(0);
     expect(requested.some((u) => u.includes('/series/'))).toBe(false);
-    // no_embed negative cache: second attempt does not re-walk the page.
+    // Batch 12B: definitive-miss negative cache is checked before search
+    // and preserves the original reason; second attempt fetches nothing.
     const before = requested.length;
     await expect(
       StreamflixService.resolveSourceWithReason(tooniboySource()),
-    ).resolves.toMatchObject({ reason: 'negative_cache' });
-    expect(
-      requested.slice(before).some((u) => u.includes('/episode/')),
-    ).toBe(false);
+    ).resolves.toMatchObject({ reason: 'no_embed' });
+    expect(requested.length).toBe(before);
   });
 });
