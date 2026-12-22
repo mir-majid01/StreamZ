@@ -14,6 +14,7 @@ import { compareSemver, runScheduledChecks, utcDayBounds } from '../dist/checks.
 import {
   authorizeAdminRequest,
   resetAdminAuthThrottleForTest,
+  resetGoogleTokenCachesForTest,
   timingSafeEqualSecret,
   verifyFirebaseIdToken,
 } from '../dist/googleAuth.js';
@@ -410,6 +411,9 @@ test('Worker HTTP endpoints enforce auth and serve health & console', async () =
 });
 
 test('Maintenance admin route: auth, read, write and broadcast', async () => {
+  // Earlier tests mint a token that stays valid for this whole process; reset so this
+  // test's counts describe its own GET/POST legs.
+  resetGoogleTokenCachesForTest();
   const oauthCalls = [];
   const firestoreCalls = [];
   const fcmCalls = [];
@@ -496,19 +500,21 @@ test('Maintenance admin route: auth, read, write and broadcast', async () => {
     assert.equal(postBody.policy.message, 'StreamZ is being updated and will be back shortly.');
     assert.ok(typeof postBody.policy.updatedAt === 'number' && postBody.policy.updatedAt > 0);
 
-    // OAuth token was fetched for both GET and POST
-    assert.ok(oauthCalls.length >= 2, 'expected at least 2 OAuth token calls');
+    // Both routes authenticate. The service-account token is memoized after the GET
+    // mints it, so POST legitimately reuses it — assert at least one mint, not one per
+    // route.
+    assert.ok(oauthCalls.length >= 1, 'expected at least 1 OAuth token call');
 
     // Firestore: one GET (read) + one PATCH (write)
     assert.equal(firestoreCalls.length, 2);
     assert.equal(firestoreCalls[0].method, 'GET');
     assert.equal(firestoreCalls[1].method, 'PATCH');
 
-    // FCM broadcast fired on enable
+    // FCM broadcast fired on enable. FCM v1 nests the message under `message`.
     assert.equal(fcmCalls.length, 1);
-    assert.equal(fcmCalls[0].body.topic, 'streamz-users');
-    assert.equal(fcmCalls[0].body.notification.title, 'StreamZ is temporarily unavailable');
-    assert.ok(String(fcmCalls[0].body.notification.body).includes('StreamZ is being updated'));
+    assert.equal(fcmCalls[0].body.message.topic, 'streamz-users');
+    assert.equal(fcmCalls[0].body.message.notification.title, 'StreamZ is temporarily unavailable');
+    assert.ok(String(fcmCalls[0].body.message.notification.body).includes('StreamZ is being updated'));
 
     // 5. POST disable → 200, writes doc, no broadcast
     const disableRes = await worker.fetch(

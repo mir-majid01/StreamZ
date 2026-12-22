@@ -211,6 +211,22 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     );
   }, [maintenanceEpoch]);
 
+  /**
+   * The gate evaluates the window against `nowMs`, which otherwise only moves on auth or
+   * server-time events. A notice with a `startsAt`/`endsAt` window needs the clock to move on
+   * its own: without this tick a device left open across the boundary stays on the old
+   * verdict — a scheduled notice never became active, and an active one never self-cleared —
+   * until an unrelated state change or a restart. 30 s keeps the transition prompt enough
+   * for an operator's schedule while costing one cheap re-render per interval, and the
+   * interval only exists while a windowed notice is actually held.
+   */
+  useEffect(() => {
+    const policy = maintenance?.policy;
+    if (!policy || (policy.startsAt === null && policy.endsAt === null)) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [maintenance]);
+
   useEffect(() => {
     if (!uid) {
       setSealedCache(null);

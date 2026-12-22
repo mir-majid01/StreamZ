@@ -73,6 +73,19 @@ const asRecord = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
+/**
+ * An absent epoch field (`null`/`undefined`) is a legitimate "no window bound". A present
+ * field that is not a positive finite number is a malformed document, not an absent one:
+ * repairing it into `null` would decide the window's meaning on the operator's behalf.
+ */
+const EPOCH_INVALID = Symbol('epoch-invalid');
+
+const epochField = (value: unknown): number | null | typeof EPOCH_INVALID => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  return EPOCH_INVALID;
+};
+
 const epochMs = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 
@@ -86,10 +99,17 @@ export function parseMaintenancePolicy(raw: unknown): MaintenancePolicy | null {
   const record = asRecord(raw);
   if (typeof record.enabled !== 'boolean') return null;
 
-  const message =
-    typeof record.message === 'string' ? record.message.trim().slice(0, MAINTENANCE_MESSAGE_MAX) : '';
-  const startsAt = epochMs(record.startsAt);
-  const endsAt = epochMs(record.endsAt);
+  // A missing message field is malformed, not empty: the rules require `message` on every
+  // write, so its absence means the document did not come from the operator's path. An
+  // empty-but-present string is still repaired into the default notice.
+  if (typeof record.message !== 'string') return null;
+  const message = record.message.trim().slice(0, MAINTENANCE_MESSAGE_MAX);
+  const startsAt = epochField(record.startsAt);
+  const endsAt = epochField(record.endsAt);
+  const updatedAt = epochField(record.updatedAt);
+  if (startsAt === EPOCH_INVALID || endsAt === EPOCH_INVALID || updatedAt === EPOCH_INVALID) {
+    return null;
+  }
   // An end before the start never applies, and reading it as "already finished" would hide a
   // notice the operator meant to schedule. Refusing the document is the honest answer.
   if (startsAt !== null && endsAt !== null && endsAt <= startsAt) return null;
@@ -99,7 +119,7 @@ export function parseMaintenancePolicy(raw: unknown): MaintenancePolicy | null {
     message: message || MAINTENANCE_DEFAULT_MESSAGE,
     startsAt,
     endsAt,
-    updatedAt: epochMs(record.updatedAt),
+    updatedAt,
   };
 }
 

@@ -909,6 +909,44 @@ const resetTransientCaches = () => {
   meowTicketExpiresAt = 0;
   meowTicketFailedUntil = 0;
   meowTicketInFlight = null;
+  catalogProviderMisses.clear();
+  catalogProviderFailedUntil.clear();
+};
+
+/**
+ * Dead-provider back-off for the catalog extractors — the same idea as the per-extractor
+ * `failedUntil` stamps above, but per provider, because a catalog miss is also the common
+ * answer for a title the site simply does not carry. Only several consecutive misses with
+ * no success in between are treated as the provider being down; one clean miss (a niche
+ * title, a hole in the catalogue) never starts the back-off on its own. While backed off
+ * the provider's stub is not even listed, so the racing loop never spends its selection
+ * deadline re-walking dead domains. The negative TTL keeps the back-off self-healing: a
+ * provider that rotated domains comes back after five minutes with a fresh miss budget.
+ */
+const CATALOG_PROVIDER_NEGATIVE_TTL_MS = 300_000;
+const CATALOG_PROVIDER_MISS_BACKOFF_THRESHOLD = 3;
+const catalogProviderMisses = new Map<string, number>();
+const catalogProviderFailedUntil = new Map<string, number>();
+
+const isCatalogProviderBackedOff = (providerId: string): boolean =>
+  (catalogProviderFailedUntil.get(providerId) ?? 0) > Date.now();
+
+const noteCatalogOutcome = (providerId: string, resolved: boolean): void => {
+  if (resolved) {
+    catalogProviderMisses.delete(providerId);
+    catalogProviderFailedUntil.delete(providerId);
+    return;
+  }
+  const misses = (catalogProviderMisses.get(providerId) ?? 0) + 1;
+  catalogProviderMisses.set(providerId, misses);
+  if (misses >= CATALOG_PROVIDER_MISS_BACKOFF_THRESHOLD) {
+    catalogProviderFailedUntil.set(
+      providerId,
+      Date.now() + CATALOG_PROVIDER_NEGATIVE_TTL_MS,
+    );
+    // Fresh budget after the TTL, so recovery is a real retry, not an instant re-back-off.
+    catalogProviderMisses.set(providerId, 0);
+  }
 };
 
 const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -2272,7 +2310,11 @@ const listSources = async (
   const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
   const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
   const tooniboy = listTooniboy(req);
-  const catalog = listCatalogSources(req);
+  // Backed-off catalog providers are not listed at all: a stub the racing loop keeps
+  // extracting against a dead domain only burns the selection deadline.
+  const catalog = listCatalogSources(req).filter(
+    (s) => !isCatalogProviderBackedOff(s.extractor),
+  );
   const sources = [
     ...vidrock,
     ...hexa,
@@ -2424,10 +2466,16 @@ const resolveSource = async (
       return await extractTooniboy(source, signal);
     }
     if (isCatalogExtractor(source.extractor)) {
-      return (await extractCatalogSource(
+      if (isCatalogProviderBackedOff(source.extractor)) {
+        log('catalog: backing off', source.extractor);
+        return null;
+      }
+      const resolved = (await extractCatalogSource(
         source as unknown as Parameters<typeof extractCatalogSource>[0],
         signal,
       )) as StreamflixSource | null;
+      noteCatalogOutcome(source.extractor, resolved !== null);
+      return resolved;
     }
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw error;

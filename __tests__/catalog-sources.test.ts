@@ -200,6 +200,26 @@ describe('catalog provider search', () => {
     expect(hits[0].url).toContain('/avengers-doomsday-2026/');
   });
 
+  it('never fuzzy-matches a single-token title into a longer containing title', () => {
+    // No year to cross-check (the TV path): "Up" must not extract "Up in the Air".
+    const query = { title: 'Up', mediaType: 'tv' as const, season: 1, episode: 1 };
+    expect(
+      scoreCatalogHit(
+        query,
+        'Up in the Air S01E01 1080p',
+        'https://site.example/up-in-the-air-s01e01/',
+      ),
+    ).toBe(0);
+    // The exact page still matches.
+    expect(
+      scoreCatalogHit(
+        query,
+        'Up S01E01 1080p',
+        'https://site.example/up-s01e01/',
+      ),
+    ).toBeGreaterThanOrEqual(90);
+  });
+
   it('rejects remakes with a different year and accepts the matching year', () => {
     expect(
       scoreCatalogHit(

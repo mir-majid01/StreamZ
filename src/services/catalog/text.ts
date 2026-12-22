@@ -251,6 +251,13 @@ export const titleMatchScore = (
   const hitCount = wantedTokens.filter((t) => candidateSet.has(t)).length;
   if (!hitCount) return 0;
   const coverage = hitCount / wantedTokens.length;
+  // A single-token wanted title must match exactly, never partially: with no year to
+  // cross-check (the TV path carries none), fuzzy scoring would rank "Up" against
+  // "Up in the Air" as a strong hit and extract the wrong title. Two-token and longer
+  // titles keep the fuzzy rules — both wanted tokens must appear, which is specific
+  // enough ("Avengers: Doomsday" also matches a "Doomsday Avengers" slug, in either
+  // token order), and a stray double-token collision is implausible.
+  if (wantedTokens.length <= 1 && candidatePrimary !== wantedPrimary) return 0;
   if (
     coverage === 1 &&
     candidateTokens.length >= wantedTokens.length &&

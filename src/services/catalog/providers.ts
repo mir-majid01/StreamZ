@@ -106,14 +106,40 @@ export const scoreCatalogHit = (
   if (!candidateTokens.size) return 0;
 
   const hitCount = wantedTokens.filter((token) => candidateTokens.has(token)).length;
+  /**
+   * TV pages name the show plus its episode marker ("Up S01E01", "Up Season 1"). For a TV
+   * query the marker is not part of the title's identity, so the exact-match comparison
+   * strips it; without this, "Up" vs "Up S01E01" would fail the exact check and fall into
+   * the fuzzy rules the single-token guard below rightly refuses.
+   */
+  const stripEpisodeMarkers = (value: string): string =>
+    value
+      .replace(/\bs\d{1,2}\s*[-._ ]?e\d{1,3}\b/gi, ' ')
+      .replace(/\bseason\s*\d+\b/gi, ' ')
+      .replace(/\bepisode\s*\d+\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const titleKeys = (text: string): string[] => {
+    const base = normalizeTitle(primaryTitle(text));
+    return query.mediaType === 'tv' && base !== wantedNorm
+      ? [base, stripEpisodeMarkers(base)]
+      : [base];
+  };
   let score = 0;
   if (hitCount === wantedTokens.length) {
     const yearBonus = wantedYear != null && candidateYear != null ? 10 : 0;
-    const exactTitle = normalizeTitle(primaryTitle(candidateTitle)) === wantedNorm;
-    const exactSlug = normalizeTitle(primaryTitle(slug)) === wantedNorm;
-    score = exactTitle || exactSlug ? 95 + yearBonus : 82 + yearBonus;
-    // Prefer an exact full-title match over a token match.
-    if (exactTitle) score += 5;
+    const exactTitle = titleKeys(candidateTitle).includes(wantedNorm);
+    const exactSlug = titleKeys(slug).includes(wantedNorm);
+    // A single-token wanted title must match exactly (episode markers aside): with no
+    // year to cross-check (the TV path carries none), a token hit inside a longer title
+    // ("Up" in "Up in the Air S01E01") would rank as a strong match and extract the
+    // wrong title. Multi-token titles keep the token rule — every wanted token must
+    // appear, in either order.
+    if (wantedTokens.length > 1 || exactTitle || exactSlug) {
+      score = exactTitle || exactSlug ? 95 + yearBonus : 82 + yearBonus;
+      // Prefer an exact full-title match over a token match.
+      if (exactTitle) score += 5;
+    }
   }
   score = Math.max(
     score,

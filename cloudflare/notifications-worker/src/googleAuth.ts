@@ -16,6 +16,17 @@ export function resetAdminAuthThrottleForTest(): void {
   adminAuthFailureBuckets.clear();
 }
 
+/**
+ * Clears the memoized service-account token caches. Tests that count OAuth mints call
+ * this first: module-level state persists across tests in one process, so an earlier
+ * test's still-valid token would otherwise mean a later route makes zero mints.
+ */
+export function resetGoogleTokenCachesForTest(): void {
+  cachedServiceToken = null;
+  cachedPlayIntegrityToken = null;
+  cachedIdentityToken = null;
+}
+
 
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIREBASE_JWKS_URL =

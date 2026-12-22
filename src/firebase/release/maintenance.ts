@@ -4,7 +4,8 @@ import {
   getDoc,
   getFirestore,
   onSnapshot,
-  type FirebaseFirestoreTypes,
+  type DocumentReference,
+  type DocumentSnapshot,
 } from '@react-native-firebase/firestore';
 import { ensureFirebase } from '@/src/firebase/init';
 import {
@@ -64,12 +65,12 @@ const withTimeout = async <T,>(work: Promise<T>, ms: number): Promise<T> => {
 
 /** The modular SDK exposes a server-forced read under one of these names. */
 type ServerRead = (
-  ref: FirebaseFirestoreTypes.DocumentReference,
-) => Promise<FirebaseFirestoreTypes.DocumentSnapshot>;
+  ref: DocumentReference,
+) => Promise<DocumentSnapshot>;
 
 const serverRead = async (
-  ref: FirebaseFirestoreTypes.DocumentReference,
-): Promise<FirebaseFirestoreTypes.DocumentSnapshot> => {
+  ref: DocumentReference,
+): Promise<DocumentSnapshot> => {
   const mod = (await import('@react-native-firebase/firestore')) as unknown as Record<
     string,
     unknown
@@ -115,7 +116,7 @@ export const readMaintenancePolicy = async (
     return cached ? { outcome: 'ok', policy: cached } : { outcome: 'unreachable', policy: null };
   }
 
-  let snap: FirebaseFirestoreTypes.DocumentSnapshot;
+  let snap: DocumentSnapshot;
   try {
     const ref = doc(getFirestore(), MAINTENANCE_COLLECTION, MAINTENANCE_DOCUMENT);
     snap = await withTimeout(
