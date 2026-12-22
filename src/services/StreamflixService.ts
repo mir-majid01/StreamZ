@@ -27,6 +27,7 @@ import {
 } from '@/src/utils/sourceResolution';
 import {
   containerFromContentType,
+  extractedHostHintContainer,
   isHlsPathname,
   type SourceContainer,
 } from '@/src/utils/sourceFormat';
@@ -55,14 +56,14 @@ const PICK_ATLAS_TIMEOUT_MS = 3500;
 const HEXA_TIMEOUT_MS = 4000;
 const VIDLINK_TIMEOUT_MS = 4500;
 const MEOWTV_TIMEOUT_MS = 3500;
-const VIDEASY_REQUEST_TIMEOUT_MS = 3500;
+const VIDEASY_REQUEST_TIMEOUT_MS = 2000;
 const VIDZEE_KEY_TIMEOUT_MS = 2500;
 const VIDZEE_KEY_NEGATIVE_TTL_MS = 120000;
-const VIDEASY_NEGATIVE_TTL_MS = 30000;
+const VIDEASY_NEGATIVE_TTL_MS = 300000; // 5min (Batch 11A)
 const HEXA_TOKEN_TTL_MS = 8 * 60 * 1000;
 const HEXA_TOKEN_MAX_USES = 18;
 const HEXA_NEGATIVE_TTL_MS = 45000;
-const MEOWTV_TICKET_TTL_MS = 8 * 60 * 1000;
+// Batch 11A: MeowTV tickets are single-use — never cached/reused.
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
 const PROBE_TIMEOUT_MS = 1500;
 const USER_AGENT =
@@ -83,6 +84,7 @@ const VIDZEE_PASS = '4f2a9c7d1e8b3a6f0d5c2e9a7b1f4d8c';
 const TOONIBOY_ORIGIN = 'https://tooniboy.xyz';
 const TOONIBOY_SEARCH_TIMEOUT_MS = 3200;
 const TOONIBOY_PAGE_TIMEOUT_MS = 3600;
+const TOONIBOY_NO_EMBED_NEGATIVE_TTL_MS = 600000; // 10min, slug+SxE
 
 // Vidrock's rotating free proxies. They are slower/less reliable than the
 // other listers and answer the manifest itself with 403 when they are spent.
@@ -489,9 +491,15 @@ const probeStreamUrl = async (
       signal: controller.signal,
     });
   try {
+    // Extensionless playlist-proxy hosts (cineflix.tech / workers.dev,
+    // QA115) get the playlist-sized window up front: a 1KB window can
+    // truncate the first child/segment line and manufacture uncertainty
+    // about a manifest the probe could otherwise verify end to end.
+    const playlistSizedWindow =
+      stage === 'master' || extractedHostHintContainer(url) === 'hls';
     const res = await fetchProbe(
       url,
-      stage === 'master' ? 'bytes=0-65535' : 'bytes=0-1023',
+      playlistSizedWindow ? 'bytes=0-65535' : 'bytes=0-1023',
     );
     if (!res.ok) {
       void res.body?.cancel?.().catch(() => {});
@@ -514,13 +522,45 @@ const probeStreamUrl = async (
       void res.body?.cancel?.().catch(() => {});
       return result('dead', stage, res.status);
     }
-    const isHlsProbe = contentType.includes('mpegurl') || isHlsPathname(url);
+    // Body sniff for the ambiguous case (Batch 11B): extensionless URL,
+    // Content-Type names no container (octet-stream / absent — the
+    // cineflix.tech and workers.dev shape). Only a 206 is read: the
+    // Range was honoured, so the body is bounded by the window we asked
+    // for; a 200 could be a whole movie file and is never read. A
+    // playlist body verified here types the mount m3u8 instead of the
+    // progressive guess that died `io` on QA115.
+    let sniffedManifest: string | null = null;
+    if (
+      !contentType.includes('mpegurl') &&
+      !isHlsPathname(url) &&
+      !observedContainer &&
+      res.status === 206 &&
+      typeof res.text === 'function'
+    ) {
+      const head = await res.text().catch(() => '');
+      if (head.includes('#EXTM3U')) {
+        observedContainer = 'hls';
+        sniffedManifest = head;
+      } else if (/<MPD[\s>]/i.test(head.slice(0, 400))) {
+        observedContainer = 'dash';
+        return result('ok', 'file', res.status);
+      } else {
+        // MP4/MOV box signature (`ftyp` at offset 4) names progressive;
+        // anything else stays honestly unnamed.
+        if (head.slice(4, 8) === 'ftyp') observedContainer = 'progressive';
+        return result('ok', 'file', res.status);
+      }
+    }
+    const isHlsProbe =
+      contentType.includes('mpegurl') ||
+      isHlsPathname(url) ||
+      sniffedManifest != null;
     if (!isHlsProbe || typeof res.text !== 'function') {
       void res.body?.cancel?.().catch(() => {});
       return result('ok', 'file', res.status);
     }
     stage = 'master';
-    const manifest = await res.text();
+    const manifest = sniffedManifest ?? (await res.text());
     if (!manifest.includes('#EXTM3U')) return result('dead', 'master', res.status);
     // Body verified: this IS a playlist whatever the Content-Type claimed
     // (octet-stream included), and the player typing should hear so.
@@ -780,9 +820,12 @@ const listVideasy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   const title = encodeURIComponent(req.title || '');
   const year = req.year || '';
   const imdb = req.imdbId || '';
+  // Batch 11A: at most 2 Videasy stubs — the rest only flooded waves.
   return VIDEASY_SERVERS.filter(
     (s) => !('movieOnly' in s && s.movieOnly && req.mediaType !== 'movie'),
-  ).map((s) => {
+  )
+    .slice(0, 2)
+    .map((s) => {
     const url =
       req.mediaType === 'tv' && req.season != null && req.episode != null
         ? `${VIDEASY_API}/${s.endpoint}/sources-with-title?title=${title}&mediaType=tv&year=${year}&tmdbId=${tmdbId}&imdbId=${imdb}&episodeId=${req.episode}&seasonId=${req.season}`
@@ -855,6 +898,7 @@ const extractVideasy = async (
     return outcome;
   }
   if (!encRes.ok) {
+    videasyFailedUntil = Date.now() + VIDEASY_NEGATIVE_TTL_MS;
     log('videasy: http', encRes.status);
     return extractMiss('upstream_http', encRes.status);
   }
@@ -889,6 +933,7 @@ const extractVideasy = async (
     return fetchFailureOutcome(error, signal);
   }
   if (!decRes.ok) {
+    videasyFailedUntil = Date.now() + VIDEASY_NEGATIVE_TTL_MS;
     log('videasy: dec http', decRes.status);
     return extractMiss('dec_http', decRes.status);
   }
@@ -985,6 +1030,7 @@ const VIDZEE_SERVERS = [
   { name: 'Malayalam', index: 13, language: 'Malayalam' },
 ] as const;
 
+const VIDZEE_DELISTED = true;
 const listVidzee = (req: StreamflixResolveRequest): StreamflixSource[] => {
   const tmdbId = Number(req.tmdbId);
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
@@ -1029,12 +1075,14 @@ interface MeowTicketOutcome {
   ticket: string | null;
   reason: ExtractReason | null;
   httpStatus: number | null;
+  /** True when the one network retry was already spent fetching it. */
+  retried?: boolean;
 }
 
-let meowTicket = '';
-let meowTicketExpiresAt = 0;
+// Single-use tickets (Batch 11A): no cached ticket, no shared in-flight
+// ticket — every extract mints its own. Only the failure back-off is shared.
 let meowTicketFailedUntil = 0;
-let meowTicketInFlight: Promise<MeowTicketOutcome> | null = null;
+const tooniboyNoEmbedUntil = new Map<string, number>();
 
 const resetTransientCaches = () => {
   videasyFailedUntil = 0;
@@ -1046,10 +1094,8 @@ const resetTransientCaches = () => {
   hexaTokenUsesLeft = 0;
   hexaTokenFailedUntil = 0;
   hexaTokenInFlight = null;
-  meowTicket = '';
-  meowTicketExpiresAt = 0;
   meowTicketFailedUntil = 0;
-  meowTicketInFlight = null;
+  tooniboyNoEmbedUntil.clear();
   catalogProviderMisses.clear();
   catalogProviderFailedUntil.clear();
 };
@@ -1091,16 +1137,15 @@ const noteCatalogOutcome = (providerId: string, resolved: boolean): void => {
 };
 
 /**
- * Clear only an extractor's negative-cache deadline (not a cached Vidzee
- * master key or MeowTV ticket), so one transient retry can re-attempt it.
+ * Clear an extractor's negative-cache deadline so one transient retry can
+ * re-attempt it. Shared-credential back-offs (Vidzee master key, MeowTV
+ * ticket, Hexa token) are NEVER cleared here (Batch 11A): one candidate's
+ * retry must not re-hammer a credential endpoint every sibling just failed.
  */
 export const clearExtractorNegativeCache = (
   extractor: StreamflixSource['extractor'],
 ): void => {
   if (extractor === 'videasy') videasyFailedUntil = 0;
-  else if (extractor === 'vidzee') vidzeeKeyFailedUntil = 0;
-  else if (extractor === 'hexa') hexaTokenFailedUntil = 0;
-  else if (extractor === 'meowtv') meowTicketFailedUntil = 0;
 };
 
 const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -1649,67 +1694,77 @@ const MEOWTV_SERVERS = [
 const getMeowTicket = async (
   signal?: AbortSignal,
 ): Promise<MeowTicketOutcome> => {
-  if (meowTicket && Date.now() < meowTicketExpiresAt) {
-    return { ticket: meowTicket, reason: null, httpStatus: null };
-  }
   if (Date.now() < meowTicketFailedUntil) {
     return { ticket: null, reason: 'negative_cache', httpStatus: null };
   }
-  if (!meowTicketInFlight) {
-    meowTicketInFlight = (async (): Promise<MeowTicketOutcome> => {
-      const fail = (
-        reason: ExtractReason,
-        httpStatus: number | null = null,
-      ): MeowTicketOutcome => {
-        meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
-        return { ticket: null, reason, httpStatus };
-      };
-      try {
-        let res: Response;
-        try {
-          res = await streamflixFetch(
-            `${MEOWTV_API}/streams/ticket`,
-            {
-              method: 'POST',
-              headers: {
-                'User-Agent': DESKTOP_USER_AGENT,
-                Origin: MEOWTV_ORIGIN,
-                Referer: `${MEOWTV_ORIGIN}/`,
-              },
-            },
-            MEOWTV_TIMEOUT_MS,
-          );
-        } catch (error) {
-          log(
-            'meowtv: ticket fetch fail',
-            error instanceof Error ? error.message : error,
-          );
-          return fail(isAbortError(error) ? 'timeout' : 'network');
-        }
-        if (!res.ok) return fail('ticket_unavailable', res.status);
-        let json: { ticket?: string };
-        try {
-          json = (await res.json()) as { ticket?: string };
-        } catch (error) {
-          return fail(
-            isAbortError(error)
-              ? 'timeout'
-              : error instanceof SyntaxError
-                ? 'ticket_unavailable'
-                : 'network',
-          );
-        }
-        if (!json.ticket) return fail('ticket_unavailable');
-        meowTicket = json.ticket;
-        meowTicketExpiresAt = Date.now() + MEOWTV_TICKET_TTL_MS;
-        meowTicketFailedUntil = 0;
-        return { ticket: meowTicket, reason: null, httpStatus: null };
-      } finally {
-        meowTicketInFlight = null;
-      }
-    })();
+  const fail = (
+    reason: ExtractReason,
+    httpStatus: number | null = null,
+    retried = false,
+  ): MeowTicketOutcome => {
+    meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+    return { ticket: null, reason, httpStatus, retried };
+  };
+  // Fresh single-use ticket per extract; one retry on a network failure
+  // only (a timeout already spent the full deadline). POST {} as JSON —
+  // a bodyless POST is rejected by the ticket endpoint.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let res: Response;
+    try {
+      res = await streamflixFetch(
+        `${MEOWTV_API}/streams/ticket`,
+        {
+          method: 'POST',
+          headers: {
+            'User-Agent': DESKTOP_USER_AGENT,
+            Origin: MEOWTV_ORIGIN,
+            Referer: `${MEOWTV_ORIGIN}/`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        },
+        MEOWTV_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      log(
+        'meowtv: ticket fetch fail',
+        error instanceof Error ? error.message : error,
+      );
+      if (!isAbortError(error) && attempt === 0) continue;
+      return fail(
+        isAbortError(error) ? 'timeout' : 'network',
+        null,
+        attempt > 0,
+      );
+    }
+    if (!res.ok) return fail('ticket_unavailable', res.status, attempt > 0);
+    let json: { ticket?: string };
+    try {
+      json = (await res.json()) as { ticket?: string };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return fail(
+        isAbortError(error)
+          ? 'timeout'
+          : error instanceof SyntaxError
+            ? 'ticket_unavailable'
+            : 'network',
+        null,
+        attempt > 0,
+      );
+    }
+    if (!json.ticket) return fail('ticket_unavailable', null, attempt > 0);
+    meowTicketFailedUntil = 0;
+    return {
+      ticket: json.ticket,
+      reason: null,
+      httpStatus: null,
+      retried: attempt > 0,
+    };
   }
-  return raceSignal(meowTicketInFlight, signal);
+  return fail('network', null, true);
 };
 
 const listMeowTv = (req: StreamflixResolveRequest): StreamflixSource[] => {
@@ -1749,7 +1804,7 @@ const extractMeowTv = async (
     return extractMiss(
       ticketOutcome.reason ?? 'ticket_unavailable',
       ticketOutcome.httpStatus,
-      retriedInternally,
+      retriedInternally || Boolean(ticketOutcome.retried),
     );
   }
   log('meowtv: GET', source.name);
@@ -1773,27 +1828,11 @@ const extractMeowTv = async (
   }
   if (!res.ok) {
     log('meowtv: http', res.status, source.name);
-    if (
-      (res.status === 401 || res.status === 403) &&
-      allowInternalRetry &&
-      !signal?.aborted
-    ) {
-      // The cached ticket was rejected (rotated/expired server-side):
-      // clear it, fetch a fresh ticket, and retry exactly once. Only
-      // clear when it is still the cached ticket — a concurrent candidate
-      // may already have replaced it with a fresh one worth reusing.
-      if (meowTicket === ticket) {
-        meowTicket = '';
-        meowTicketExpiresAt = 0;
-      }
-      meowTicketFailedUntil = 0;
+    // 410 = the single-use ticket was already consumed/expired: mint a
+    // fresh one and retry exactly once. Other statuses are definitive
+    // for this candidate (401/403 with a fresh ticket will not heal).
+    if (res.status === 410 && allowInternalRetry && !signal?.aborted) {
       return extractMeowTv(source, signal, false, true);
-    }
-    if (res.status === 401 || res.status === 403) {
-      if (meowTicket === ticket) {
-        meowTicket = '';
-        meowTicketExpiresAt = 0;
-      }
     }
     return extractMiss('upstream_http', res.status, retriedInternally);
   }
@@ -2489,77 +2528,104 @@ const extractTooniboy = async (
     if (!slug) return extractMiss('episode_not_found');
     let lastOutcome: InternalExtractOutcome | null = null;
     for (const target of episodeTargets) {
-      let episodeUrl = '';
-      if (mediaType === 'movie') {
-        episodeUrl = /^https?:\/\//i.test(relativeUrl)
-          ? relativeUrl
-          : `${TOONIBOY_ORIGIN}${relativeUrl.startsWith('/') ? '' : '/'}${relativeUrl}`;
-      } else {
-        const seasonPage = await fetchTooniboyText(
-          `${TOONIBOY_ORIGIN}/series/${slug}/season/${target.season}`,
+      const baseSlug = slug
+        .replace(/-hindi-dub$/i, '')
+        .replace(/-\d+x\d+$/i, '');
+      const noEmbedKey =
+        mediaType === 'tv'
+          ? `${baseSlug}-${target.season}x${target.episode}`
+          : null;
+      // Batch 11A: an episode page with no embeds is negative-cached
+      // 10min (slug+SxE) — re-walking it every attempt burns the wave.
+      if (
+        noEmbedKey &&
+        (tooniboyNoEmbedUntil.get(noEmbedKey) ?? 0) > Date.now()
+      ) {
+        lastOutcome = preferFailure(
+          lastOutcome,
+          extractMiss('negative_cache'),
+        );
+        continue;
+      }
+      // State object, not bare lets: TS narrowing does not track
+      // assignments made inside the fetchEpisode closure.
+      const epState: {
+        url: string;
+        page: Extract<TooniboyTextOutcome, { ok: true }> | null;
+        failure: Extract<TooniboyTextOutcome, { ok: false }> | null;
+      } = { url: '', page: null, failure: null };
+      const fetchEpisode = async (url: string): Promise<boolean> => {
+        epState.url = url;
+        const page = await fetchTooniboyText(
+          url,
           `${TOONIBOY_ORIGIN}/`,
           TOONIBOY_PAGE_TIMEOUT_MS,
           signal,
         );
-        if (seasonPage.ok) {
-          episodeUrl = findTooniboyEpisodeUrl(
-            seasonPage.text,
-            target.season,
-            target.episode,
-          );
-        } else if (seasonPage.reason === 'timeout') {
-          return extractMiss('timeout', seasonPage.httpStatus);
+        if (page.ok) epState.page = page;
+        else epState.failure = page;
+        return page.ok;
+      };
+      if (mediaType === 'movie') {
+        await fetchEpisode(
+          /^https?:\/\//i.test(relativeUrl)
+            ? relativeUrl
+            : `${TOONIBOY_ORIGIN}${relativeUrl.startsWith('/') ? '' : '/'}${relativeUrl}`,
+        );
+      } else {
+        // Batch 11A: deterministic episode URL first — season/series
+        // page scraping is only the fallback when it 404s, not two
+        // wasted hops before the URL we could already construct.
+        const deterministicUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${target.season}x${target.episode}/`;
+        const found = await fetchEpisode(deterministicUrl);
+        if (!found && epState.failure?.reason === 'timeout') {
+          return extractMiss('timeout', epState.failure.httpStatus);
         }
-        if (!episodeUrl) {
-          const seriesPage = await fetchTooniboyText(
+        if (!found && epState.failure?.reason !== 'network') {
+          let alternateUrl = '';
+          for (const lookupUrl of [
+            `${TOONIBOY_ORIGIN}/series/${slug}/season/${target.season}`,
             `${TOONIBOY_ORIGIN}/series/${slug}`,
-            `${TOONIBOY_ORIGIN}/`,
-            TOONIBOY_PAGE_TIMEOUT_MS,
-            signal,
-          );
-          if (seriesPage.ok) {
-            episodeUrl = findTooniboyEpisodeUrl(
-              seriesPage.text,
-              target.season,
-              target.episode,
+          ]) {
+            const lookup = await fetchTooniboyText(
+              lookupUrl,
+              `${TOONIBOY_ORIGIN}/`,
+              TOONIBOY_PAGE_TIMEOUT_MS,
+              signal,
             );
-          } else if (seriesPage.reason === 'timeout') {
-            return extractMiss('timeout', seriesPage.httpStatus);
+            if (lookup.ok) {
+              alternateUrl = findTooniboyEpisodeUrl(
+                lookup.text,
+                target.season,
+                target.episode,
+              );
+              if (alternateUrl) break;
+            } else if (lookup.reason === 'timeout') {
+              return extractMiss('timeout', lookup.httpStatus);
+            }
+          }
+          if (alternateUrl && alternateUrl !== deterministicUrl) {
+            const altFound = await fetchEpisode(alternateUrl);
+            if (!altFound && epState.failure?.reason === 'timeout') {
+              return extractMiss('timeout', epState.failure.httpStatus);
+            }
           }
         }
-        if (!episodeUrl) {
-          const baseSlug = slug
-            .replace(/-hindi-dub$/i, '')
-            .replace(/-\d+x\d+$/i, '');
-          episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${target.season}x${target.episode}/`;
-        }
       }
-      if (!episodeUrl) {
+      if (!epState.page) {
         lastOutcome = preferFailure(
           lastOutcome,
-          extractMiss('episode_not_found'),
+          epState.failure?.reason === 'network'
+            ? extractMiss('network', epState.failure.httpStatus)
+            : extractMiss(
+                'episode_not_found',
+                epState.failure?.httpStatus ?? null,
+              ),
         );
         continue;
       }
-      const episodePage = await fetchTooniboyText(
-        episodeUrl,
-        `${TOONIBOY_ORIGIN}/`,
-        TOONIBOY_PAGE_TIMEOUT_MS,
-        signal,
-      );
-      if (!episodePage.ok) {
-        if (episodePage.reason === 'timeout') {
-          return extractMiss('timeout', episodePage.httpStatus);
-        }
-        lastOutcome = preferFailure(
-          lastOutcome,
-          episodePage.reason === 'network'
-            ? extractMiss('network', episodePage.httpStatus)
-            : extractMiss('episode_not_found', episodePage.httpStatus),
-        );
-        continue;
-      }
-      const pageHtml = episodePage.text.replace(/\\\//g, '/');
+      const episodeUrl = epState.url;
+      const pageHtml = epState.page.text.replace(/\\\//g, '/');
       const rubyUrls = Array.from(
         new Set(
           pageHtml.match(
@@ -2575,6 +2641,12 @@ const extractTooniboy = async (
         ),
       ).slice(0, 2);
       if (!rubyUrls.length && !vidmolyUrls.length) {
+        if (noEmbedKey) {
+          tooniboyNoEmbedUntil.set(
+            noEmbedKey,
+            Date.now() + TOONIBOY_NO_EMBED_NEGATIVE_TTL_MS,
+          );
+        }
         lastOutcome = preferFailure(lastOutcome, extractMiss('no_embed'));
         continue;
       }
@@ -2760,7 +2832,13 @@ const listSources = async (
   const [vidrock, hexa, vidlink] = results;
   const meowtv = isExtractorUnavailable('meowtv') ? [] : listMeowTv(req);
   const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
-  const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
+  // Batch 11A: Vidzee delisted (key endpoint dead, 13 stubs flooded every
+  // wave). Extractor code retained for a possible canary re-list.
+  const vidzee: StreamflixSource[] = VIDZEE_DELISTED
+    ? []
+    : isExtractorUnavailable('vidzee')
+      ? []
+      : listVidzee(req);
   const tooniboy = listTooniboy(req);
   // Backed-off catalog providers are not listed at all: a stub the racing loop keeps
   // extracting against a dead domain only burns the selection deadline.
@@ -2905,17 +2983,33 @@ const probeLanguageDubs = async (
 const TRANSIENT_EXTRACT_REASONS: ReadonlySet<string> = new Set([
   'network',
   'timeout',
-  'key_unavailable',
-  'ticket_unavailable',
-  'negative_cache',
 ]);
 
-const isTransientExtractOutcome = (outcome: InternalExtractOutcome): boolean =>
-  !outcome.source &&
-  ((outcome.reason != null &&
-    TRANSIENT_EXTRACT_REASONS.has(outcome.reason)) ||
+/**
+ * Batch 11A retry policy: transient = network/timeout, 429, or 5xx only.
+ * Never definitive 404/410, and never credential/negative-cache reasons
+ * (key_unavailable, ticket_unavailable, negative_cache) even when they
+ * carry a 5xx — retrying those re-hammers a shared credential endpoint.
+ */
+export const isTransientExtractOutcome = (
+  outcome: ExtractOutcome,
+): boolean => {
+  if (outcome.source) return false;
+  if (
+    outcome.reason === 'key_unavailable' ||
+    outcome.reason === 'ticket_unavailable' ||
+    outcome.reason === 'negative_cache'
+  ) {
+    return false;
+  }
+  if (outcome.httpStatus === 404 || outcome.httpStatus === 410) return false;
+  return (
+    (outcome.reason != null &&
+      TRANSIENT_EXTRACT_REASONS.has(outcome.reason)) ||
     outcome.httpStatus === 429 ||
-    (outcome.httpStatus != null && outcome.httpStatus >= 500));
+    (outcome.httpStatus != null && outcome.httpStatus >= 500)
+  );
+};
 
 const abortableDelay = (
   delayMs: number,
@@ -3024,6 +3118,9 @@ const resolveSourceOutcome = async (
     first.retriedInternally ||
     // Catalog fallback wave: one attempt only, no transient re-extraction.
     isCatalogExtractor(source.extractor) ||
+    // Videasy: no transient retry (Batch 11A) — 2 stubs, 2s, 5min
+    // negative cache on HTTP errors is its whole budget.
+    source.extractor === 'videasy' ||
     !isTransientExtractOutcome(first)
   ) {
     return publicExtractOutcome(first);

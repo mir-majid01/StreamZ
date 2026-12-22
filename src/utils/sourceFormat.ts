@@ -153,6 +153,75 @@ export const sourceTypeLabel = (type: OnDemandSourceType): string =>
   type ?? 'progressive';
 
 // ---------------------------------------------------------------------------
+// WebView-extracted typing (Batch 11B, QA115).
+//
+// An extracted URL carries evidence a REST candidate does not: the embed
+// player's own declared MIME (video.js `src([{src, type}])` — ScreenScape
+// sets an extensionless HLS URL with an mpegurl type, which the scraper
+// used to read for its emit decision and then throw away). And two hosts
+// kept arriving extensionless and dying `io progressive`: cineflix.tech
+// (ScreenScape's HLS front, played in-page by video.js/VHS) and
+// *.workers.dev playlist proxies. Typed progressive, an HLS playlist
+// fails as an io error with no alternate-type retry; typed m3u8, a
+// progressive file fails as a PARSING error, which PlayerCore already
+// retries once with the alternate type. So for an ambiguous extracted
+// URL on those hosts, HLS-first is the recoverable guess.
+//
+// Precedence: probe > extension > declared MIME > host hint > unknown.
+// The host hint applies ONLY to extracted sources — a REST/direct
+// extensionless workers.dev file keeps the honest progressive default.
+// ---------------------------------------------------------------------------
+
+export interface ExtractedFormatHints extends SourceFormatHints {
+  /** MIME the embed player declared for this URL, when captured. */
+  mimeType?: string | null;
+}
+
+const EXTRACTED_HLS_HOST_RE = /(^|\.)cineflix\.tech$|(^|\.)workers\.dev$/;
+
+export const extractedHostHintContainer = (
+  uri: string,
+): SourceContainer | null => {
+  const host = hostOfSourceUri(uri);
+  return host && EXTRACTED_HLS_HOST_RE.test(host) ? 'hls' : null;
+};
+
+/** Best-known container for a WebView-extracted source. */
+export const extractedContainerOf = (
+  uri: string,
+  hints: ExtractedFormatHints = {},
+): SourceContainer => {
+  const base = sourceContainerOf(uri, {
+    contentType: hints.contentType,
+    container: hints.container,
+    // Declared MIME is stronger than an extractor kind claim but weaker
+    // than probe/extension, both of which sourceContainerOf checks
+    // before `kind` — so fold it in as the kind-equivalent evidence.
+    kind:
+      containerFromContentType(hints.mimeType) === 'hls'
+        ? 'hls'
+        : containerFromContentType(hints.mimeType) === 'progressive'
+          ? 'file'
+          : hints.kind,
+  });
+  if (base !== 'unknown') return base;
+  // A declared DASH MIME names a container the kind fold cannot express.
+  if (containerFromContentType(hints.mimeType) === 'dash') return 'dash';
+  return extractedHostHintContainer(uri) ?? 'unknown';
+};
+
+/** The `type` hint to hand the player for a WebView-extracted source. */
+export const extractedSourceType = (
+  uri: string,
+  hints: ExtractedFormatHints = {},
+): OnDemandSourceType => {
+  const container = extractedContainerOf(uri, hints);
+  if (container === 'hls') return 'm3u8';
+  if (container === 'dash') return 'mpd';
+  return undefined;
+};
+
+// ---------------------------------------------------------------------------
 // Codec signals from provider labels.
 //
 // At list time the only codec evidence is text: the source name and quality

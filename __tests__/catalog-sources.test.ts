@@ -337,7 +337,7 @@ describe('catalog source lister and extraction', () => {
     expect(selectDubDiscoveryCandidates(stubs)).toEqual([]);
     // Fallback wave only: first-contact budget, never patient (qa-2 regression).
     expect(budgetForExtractor('hdhub4u', 0, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS);
-    expect(budgetForExtractor('tooniboy', 0, 12_000)).toBe(12_000);
+    expect(budgetForExtractor('tooniboy', 0, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS); // Batch11A
   });
 
   it('ranks every non-catalog candidate ahead of catalog stubs and caps the wave', () => {

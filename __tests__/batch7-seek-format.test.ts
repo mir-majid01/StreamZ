@@ -233,7 +233,7 @@ describe('VOD source typing (probe > extension > kind > unknown)', () => {
   it('direct playback and extracted sources are typed', () => {
     const screen = read('src/screens/PlayerScreen.tsx');
     expect(screen).toContain('type: onDemandSourceType(directVideoUrl)');
-    expect(screen).toContain('type: onDemandSourceType(url)');
+    expect(screen).toContain('type: extractedSourceType(candidate.url, candidate)');
   });
 
   it('alternate type flips hls/progressive once, never for dash', () => {

@@ -41,7 +41,9 @@ describe('batch8 watchdog policy', () => {
     expect(PLAYBACK_STARTUP_BUDGET_MS).toBe(12_000);
     expect(PLAYBACK_RECOVERY_BUDGET_MS).toBe(6_000);
     expect(watchdogBudgetMs('startup')).toBe(12_000);
-    expect(watchdogBudgetMs('seek_recovery')).toBe(6_000);
+    // Batch 11B: seek-recovery window matches PlayerCore's 12s rebuild
+    // watchdog (QA115 526s seek was declared timed out at 6s).
+    expect(watchdogBudgetMs('seek_recovery')).toBe(12_000);
     expect(watchdogBudgetMs('mid_playback')).toBe(6_000);
   });
 
@@ -198,17 +200,20 @@ describe('batch8 PlayerScreen wiring', () => {
   it('webview attempts are recorded and raced servers excluded', () => {
     expect(player).toContain("outcome: 'webview-listed'");
     expect(player).toContain("outcome: 'webview-extracted-mount'");
-    expect(player).toContain("detail: 'unprobed'");
+    // Batch 11B: extracted mounts are probed, never unprobed.
+    expect(player).not.toContain("detail: 'unprobed'");
+    expect(player).toContain("'probe-ok'");
+    expect(player).toContain("'probe-uncertain'");
     expect(player).toContain("outcome: 'webview-scrape-error'");
     expect(player).toContain('racedWebviewIdsRef');
     expect(player).toContain('excludeAlreadyRaced(');
     // Extracted mount records host only: uri is passed to the attempt log,
     // which derives/validates the host and never stores the URI.
     const extracted = player.slice(
-      player.indexOf("outcome: 'webview-extracted-mount'") - 200,
+      player.indexOf("outcome: 'webview-extracted-mount'") - 500,
       player.indexOf("outcome: 'webview-extracted-mount'"),
     );
-    expect(extracted).toContain('uri: url');
+    expect(extracted).toContain('uri: candidate.url');
   });
 
   it('total deadline stops failover into noSource; manual retry resets', () => {
@@ -223,7 +228,7 @@ describe('batch8 PlayerScreen wiring', () => {
     // Confirmed playback ends the chain.
     const confirmed = player.slice(
       player.indexOf('const handlePlaybackConfirmed'),
-      player.indexOf('const handlePlaybackConfirmed') + 400,
+      player.indexOf('const handlePlaybackConfirmed') + 900,
     );
     expect(confirmed).toContain('resetResolutionChain()');
     expect(confirmed).toContain('setWatchdogArmed(false)');

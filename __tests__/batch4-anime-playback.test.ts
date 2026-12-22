@@ -29,7 +29,7 @@ describe('batch4 anime playback', () => {
   it('hostOfUri + tooniboy budget', () => {
     expect(hostOfUri('https://CDN.Example/a.m3u8')).toBe('cdn.example');
     expect(hostOfUri('')).toBeNull();
-    expect(budgetForExtractor('tooniboy', 0, 12000)).toBe(12000);
+    expect(budgetForExtractor('tooniboy', 0, 12000)).toBe(5000); // Batch11A: 12s patient dropped
     expect(budgetForExtractor('vidzee', 0, 12000)).toBe(5000);
   });
 
@@ -83,7 +83,8 @@ describe('batch4 anime playback', () => {
       path.join(process.cwd(), 'src/screens/PlayerScreen.tsx'),
       'utf8',
     );
-    expect(src).toContain('clearSource: true');
+    // Batch 11B: seek-origin failover preserves the playing source.
+    expect(src).toContain('clearSource: !preservePlayingFallback');
     expect(src).toContain('retainPlaying: opts?.clearSource ? false');
     expect(src).toContain('mergePlaybackHeaders(');
     // patient retry runs before uncertain-direct fallback

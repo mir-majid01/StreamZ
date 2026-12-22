@@ -267,7 +267,7 @@ describe('Batch8 Videasy reasons and retry', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('retries once on upstream 503', async () => {
+  it('does not transient-retry upstream 503 (Batch 11A: Videasy no retry)', async () => {
     const fetchMock = installFetch(() => mockResponse({ status: 503 }));
     await expect(
       StreamflixService.resolveSourceWithReason(videasySource()),
@@ -276,7 +276,7 @@ describe('Batch8 Videasy reasons and retry', () => {
       reason: 'upstream_http',
       httpStatus: 503,
     });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('reports dec_http, dec_parse, and empty_sources', async () => {
@@ -316,59 +316,39 @@ describe('Batch8 Videasy reasons and retry', () => {
     ).resolves.toMatchObject({ reason: 'empty_sources', httpStatus: null });
   });
 
-  it('retries a network miss once, clearing the negative cache it just set', async () => {
-    let upstreamCalls = 0;
-    const fetchMock = installFetch((url) => {
-      if (url.includes('dec-videasy')) {
-        return mockResponse({
-          json: {
-            result: JSON.stringify({
-              sources: [{ url: 'https://cdn.example/videasy.m3u8' }],
-              subtitles: [],
-            }),
-          },
-        });
-      }
-      upstreamCalls += 1;
-      if (upstreamCalls === 1) throw new TypeError('network down');
-      return mockResponse({ text: 'encrypted' });
+  it('does not transient-retry a network miss (Batch 11A)', async () => {
+    const fetchMock = installFetch(() => {
+      throw new TypeError('network down');
     });
-
     const outcome = await StreamflixService.resolveSourceWithReason(
       videasySource(),
       undefined,
       'tt1234567',
     );
-    expect(outcome.reason).toBeNull();
-    expect(outcome.source?.uri).toBe('https://cdn.example/videasy.m3u8');
-    expect(upstreamCalls).toBe(2);
+    expect(outcome).toMatchObject({ reason: 'network', source: null });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0][0])).toContain('imdbId=tt1234567');
+    // Negative-cached: a second candidate does not re-hit the host.
+    await expect(
+      StreamflixService.resolveSourceWithReason(videasySource()),
+    ).resolves.toMatchObject({ reason: 'negative_cache' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('reports negative_cache when a concurrent failure re-poisons it during the retry delay', async () => {
-    jest.useFakeTimers();
+  it('reports negative_cache without transient-retrying it (Batch 11A)', async () => {
     const fetchMock = installFetch(() => {
       throw new TypeError('network down');
     });
     await StreamflixService.resolveSource(videasySource());
     expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    const pending =
-      StreamflixService.resolveSourceWithReason(videasySource());
-    // Let the first (negative_cache) outcome reach the abortable delay.
-    await Promise.resolve();
-    await Promise.resolve();
-    // A concurrent candidate fails and re-arms the negative cache.
-    await StreamflixService.resolveSource(videasySource());
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-
-    await jest.advanceTimersByTimeAsync(250);
-    await expect(pending).resolves.toEqual({
+    await expect(
+      StreamflixService.resolveSourceWithReason(videasySource()),
+    ).resolves.toEqual({
       source: null,
       reason: 'negative_cache',
       httpStatus: null,
     });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('exports a negative-cache clear for one extractor', async () => {
@@ -381,13 +361,13 @@ describe('Batch8 Videasy reasons and retry', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('uses a 30s Videasy negative TTL', async () => {
+  it('uses a 5min Videasy negative TTL (Batch 11A)', async () => {
     jest.useFakeTimers();
     const fetchMock = installFetch(() => {
       throw new TypeError('network down');
     });
     await StreamflixService.resolveSource(videasySource());
-    await jest.advanceTimersByTimeAsync(29999);
+    await jest.advanceTimersByTimeAsync(299999);
     await StreamflixService.resolveSource(videasySource());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(2);
@@ -395,7 +375,7 @@ describe('Batch8 Videasy reasons and retry', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('turns its own 3500ms deadline into a timeout miss, then retries once', async () => {
+  it('turns its own 2000ms deadline into a timeout miss, no retry (Batch 11A)', async () => {
     jest.useFakeTimers();
     const fetchMock = installFetch(hangingFetch);
     const pending =
@@ -409,18 +389,16 @@ describe('Batch8 Videasy reasons and retry', () => {
         settled = true;
       },
     );
-
-    await jest.advanceTimersByTimeAsync(3499);
+    await jest.advanceTimersByTimeAsync(1999);
     expect(settled).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    // First deadline fires at 3500ms; 250ms retry delay; second deadline.
-    await jest.advanceTimersByTimeAsync(1 + 250 + 3500);
+    await jest.advanceTimersByTimeAsync(1);
     await expect(pending).resolves.toEqual({
       source: null,
       reason: 'timeout',
       httpStatus: null,
     });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('still throws on parent abort and does not retry', async () => {
@@ -440,7 +418,7 @@ describe('Batch8 Videasy reasons and retry', () => {
     installFetch(() => mockResponse({ status: 503 }));
     const controller = new AbortController();
     const pending = StreamflixService.resolveSourceWithReason(
-      videasySource(),
+      tooniboySource('Fight Club', 'movie'),
       controller.signal,
     );
     // Flush microtasks so the first 503 outcome reaches the retry delay.
@@ -451,7 +429,7 @@ describe('Batch8 Videasy reasons and retry', () => {
 });
 
 describe('Batch8 Vidzee reasons and key refresh', () => {
-  it('reports key_unavailable and retries it once after clearing negative cache', async () => {
+  it('reports key_unavailable and does NOT transient-retry it (Batch 11A)', async () => {
     const fetchMock = installFetch(() => mockResponse({ status: 404 }));
     await expect(
       StreamflixService.resolveSourceWithReason(vidzeeSource()),
@@ -460,7 +438,7 @@ describe('Batch8 Vidzee reasons and key refresh', () => {
       reason: 'key_unavailable',
       httpStatus: 404,
     });
-    expect(callsContaining(fetchMock, 'core.vidzee.wtf/api-key')).toBe(2);
+    expect(callsContaining(fetchMock, 'core.vidzee.wtf/api-key')).toBe(1);
   });
 
   it('reports empty_url_list when the server returns no links', async () => {
@@ -592,7 +570,7 @@ describe('Batch8 Vidzee reasons and key refresh', () => {
 });
 
 describe('Batch8 MeowTV reasons and ticket refresh', () => {
-  it('reports ticket_unavailable and retries it once', async () => {
+  it('reports ticket_unavailable without transient retry (Batch 11A)', async () => {
     const fetchMock = installFetch(() => mockResponse({ status: 503 }));
     await expect(
       StreamflixService.resolveSourceWithReason(meowSource()),
@@ -601,10 +579,10 @@ describe('Batch8 MeowTV reasons and ticket refresh', () => {
       reason: 'ticket_unavailable',
       httpStatus: 503,
     });
-    expect(callsContaining(fetchMock, '/streams/ticket')).toBe(2);
+    expect(callsContaining(fetchMock, '/streams/ticket')).toBe(1);
   });
 
-  it('clears a rejected ticket, fetches a fresh one, and succeeds on 401', async () => {
+  it('mints a fresh ticket and succeeds on 410 (single-use consumed)', async () => {
     let ticketCalls = 0;
     const streamTickets: string[] = [];
     installFetch((url, init) => {
@@ -622,7 +600,7 @@ describe('Batch8 MeowTV reasons and ticket refresh', () => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
       streamTickets.push(headers['X-Stream-Ticket']);
       return streamTickets.length === 1
-        ? mockResponse({ status: 401 })
+        ? mockResponse({ status: 410 })
         : mockResponse({ json: { encrypted: true } });
     });
 
@@ -643,7 +621,7 @@ describe('Batch8 MeowTV reasons and ticket refresh', () => {
         return mockResponse({ json: { ticket: `ticket-${ticketCalls}` } });
       }
       streamCalls += 1;
-      return mockResponse({ status: streamCalls === 1 ? 403 : 500 });
+      return mockResponse({ status: streamCalls === 1 ? 410 : 500 });
     });
 
     await expect(
@@ -897,11 +875,13 @@ describe('Batch8 Tooniboy slug fallthrough and reasons', () => {
       httpStatus: 404,
     });
 
+    StreamflixService.resetTransientCaches();
     installCandidate();
     await expect(
       StreamflixService.resolveSourceWithReason(tooniboySource()),
     ).resolves.toMatchObject({ reason: 'no_embed', httpStatus: null });
 
+    StreamflixService.resetTransientCaches();
     installCandidate({
       episodeHtml:
         '<a href="https://rubystm.com/e/ABC123.html">Ruby</a>',
@@ -911,6 +891,7 @@ describe('Batch8 Tooniboy slug fallthrough and reasons', () => {
       StreamflixService.resolveSourceWithReason(tooniboySource()),
     ).resolves.toMatchObject({ reason: 'embed_failed', httpStatus: null });
 
+    StreamflixService.resetTransientCaches();
     installCandidate({
       episodeHtml:
         '<a href="https://rubystm.com/e/ABC123.html">Ruby</a>',

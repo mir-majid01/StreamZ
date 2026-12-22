@@ -503,6 +503,123 @@ export const enrichAudioTrackOptions = (
   );
 };
 
+export interface AudioTrackDisplay {
+  /** Row/header label. A language name here is bare only when confirmed. */
+  label: string;
+  /** Language the track tag/title declares, confirmed or not. */
+  languageCode?: string;
+  /**
+   * True only when the language may be asserted as fact: corroborated by
+   * the active source's proven codes (stream-inspected renditions), or one
+   * of several tracks whose tags are the labels the user chooses between
+   * and no inspected evidence contradicts them.
+   */
+  languageConfirmed: boolean;
+  /** `'language not confirmed'` when the label must not be read as fact. */
+  note?: string;
+}
+
+/**
+ * How one reported track may be named in the drawer (Batch 11, QA115).
+ *
+ * The bug: a ScreenScape stream playing Hindi showed a selected
+ * "English · AAC · 128 kbps" row. No code invents that label — there is
+ * no English fallback in the drawer. It came from the track itself: the
+ * native report's title/language tag (or a language-matched HLS
+ * rendition name) said English, and the drawer asserted any non-generic
+ * track label as fact, bypassing the Batch 7 evidence split entirely.
+ * ScreenScape is a WebView server, so there was not even an active
+ * Streamflix source whose claim could be labelled "(claimed)" — the
+ * muxer's own tag was the whole assertion, and it was wrong.
+ *
+ * A single muxed track's language tag is therefore a claim, not proof:
+ * it earns the bare name only when the source's proven codes (renditions
+ * inspected before playback) corroborate it. Otherwise the row reads
+ * "English (claimed)" with a "language not confirmed" note — and an
+ * untagged single track gets the note with its neutral label. The guess
+ * is never replaced with a different guess (a Hindi-leaning server does
+ * not make the track "Hindi"); honesty only.
+ *
+ * Several tracks are different: their tags are how the user tells the
+ * choices apart and switching verifies them by ear, so they keep bare
+ * labels — unless inspected proven codes exist and a track's language
+ * is not among them, in which case that label is contradicted evidence
+ * and is downgraded to claimed too.
+ */
+export const describeAudioTrackOption = (
+  track: AudioTrackOption,
+  context: {
+    trackCount: number;
+    provenLanguageCodes?: readonly string[];
+  },
+): AudioTrackDisplay => {
+  const proven = new Set(
+    (context.provenLanguageCodes ?? [])
+      .map((code) => normalizeAudioLanguageCode(code))
+      .filter(Boolean),
+  );
+  const languageCode =
+    normalizeAudioLanguageCode(track.languageCode) ||
+    normalizeAudioLanguageCode(track.label);
+  const baseLabel =
+    languageCode && isGenericAudioLabel(track.label)
+      ? getAudioLanguageLabel(languageCode)
+      : formatAudioTrackLabel(track.label);
+  const languageConfirmed = Boolean(
+    languageCode &&
+      (proven.has(languageCode) ||
+        (context.trackCount > 1 && proven.size === 0)),
+  );
+  if (languageCode && !languageConfirmed) {
+    return {
+      label: /\(claimed\)$/i.test(baseLabel)
+        ? baseLabel
+        : `${baseLabel} (claimed)`,
+      languageCode,
+      languageConfirmed: false,
+      note: 'language not confirmed',
+    };
+  }
+  if (!languageCode && context.trackCount <= 1) {
+    return {
+      label: baseLabel,
+      languageConfirmed: false,
+      note: 'language not confirmed',
+    };
+  }
+  return {
+    label: baseLabel,
+    ...(languageCode ? { languageCode } : {}),
+    languageConfirmed,
+  };
+};
+
+/**
+ * The drawer's "Preferred audio" line.
+ *
+ * Bare "Preferred audio: English" sitting under a selected track row
+ * reads as "your preference is playing". That implication is only
+ * earned when the playing track's language is confirmed and matches;
+ * an unconfirmed (claimed) match, or no known playing track, says so,
+ * and a confirmed different language says it is not playing.
+ */
+export const preferredAudioNotice = (
+  preferredAudioLanguage: string | undefined | null,
+  active: AudioTrackDisplay | undefined | null,
+): string | null => {
+  if (!preferredAudioLanguage?.trim()) return null;
+  const label = getAudioLanguageLabel(preferredAudioLanguage);
+  const preferredCode = normalizeAudioLanguageCode(preferredAudioLanguage);
+  if (!preferredCode) return `Preferred audio: ${label}`;
+  if (active?.languageConfirmed && active.languageCode === preferredCode) {
+    return `Preferred audio: ${label}`;
+  }
+  if (active?.languageConfirmed && active.languageCode) {
+    return `Preferred audio: ${label} — not playing`;
+  }
+  return `Preferred audio: ${label} — language not confirmed on this stream`;
+};
+
 /** Preferred audio list for `rankSources`, falling back cleanly when unset. */
 export const buildPreferredAudioOrder = (preferredCode: string): string[] => {
   const norm = normalizeAudioLanguageCode(preferredCode);

@@ -11,6 +11,14 @@ import { DEFAULT_SCRAPER_TIMEOUT_SECONDS } from '@/src/hooks/useServers';
 export interface ExtractedStream {
   videoUrl: string;
   isWebM: boolean;
+  /**
+   * MIME the embed player declared for this URL (video.js
+   * `src([{src, type}])`, a JSON `type`/`kind`, or a playlist body the
+   * scraper itself verified), when captured. ScreenScape's extensionless
+   * HLS URL is only identifiable as HLS through this — it used to be
+   * read for the emit decision and then thrown away (QA115).
+   */
+  mimeType?: string | null;
 }
 
 interface WebViewScraperProps {
@@ -69,6 +77,7 @@ interface MessageData {
   type: string;
   responseURL?: string;
   isWebM?: boolean;
+  mimeType?: string;
   message?: string;
   frame?: string;
 }
@@ -131,14 +140,15 @@ const buildInjectedJavaScript = (
   function isSkippable(url) {
     return !isHttpUrl(url) || SKIP_RE.test(url) || SKIP_HOST_RE.test(url) || SKIP_AD_RE.test(url);
   }
-  function emitVideo(url, source) {
+  function emitVideo(url, source, mimeType) {
     if (isStreamFound() || isSkippable(url)) return;
     window.__flickStreamFound = true;
     log(source + ' ' + url);
     post({
       type: 'video',
       responseURL: url,
-      isWebM: /\\.webm($|\\?)/i.test(url)
+      isWebM: /\\.webm($|\\?)/i.test(url),
+      mimeType: mimeType ? String(mimeType).slice(0, 80) : undefined
     });
   }
   function reportIfVideo(url, source) {
@@ -148,8 +158,8 @@ const buildInjectedJavaScript = (
   function reportMediaSrc(url, source) {
     reportIfVideo(url, source);
   }
-  function reportPlaylist(url, source) {
-    emitVideo(url, source);
+  function reportPlaylist(url, source, mimeType) {
+    emitVideo(url, source, mimeType);
   }
 
   function walkJson(node) {
@@ -167,7 +177,7 @@ const buildInjectedJavaScript = (
     // If the playlist needs their proxy rewrite, skip it and wait for the
     // player to request the rewritten URL (caught via fetch/video.src).
     if (typeof node.playlist === 'string' && node.requiresProxy !== true) {
-      reportPlaylist(node.playlist, 'json.playlist');
+      reportPlaylist(node.playlist, 'json.playlist', 'application/vnd.apple.mpegurl');
       if (isStreamFound()) return;
     }
     if (typeof node.file === 'string') reportIfVideo(node.file, 'json.file');
@@ -175,7 +185,7 @@ const buildInjectedJavaScript = (
     if (typeof node.url === 'string' && isHttpUrl(node.url)) {
       var kind = String(node.type || node.kind || node.format || '').toLowerCase();
       if (VIDEO_RE.test(node.url) || VIDEO_HINT_RE.test(node.url) || /^(hls|dash|mp4|mpegurl|m3u8|mpd)$/i.test(kind)) {
-        emitVideo(node.url, 'json.url');
+        emitVideo(node.url, 'json.url', kind || undefined);
         if (isStreamFound()) return;
       }
     }
@@ -191,11 +201,11 @@ const buildInjectedJavaScript = (
     if (!text || isStreamFound()) return;
     var trimmed = String(text).trim();
     if (trimmed.indexOf('#EXTM3U') === 0) {
-      reportPlaylist(url, source + '-hls');
+      reportPlaylist(url, source + '-hls', 'application/vnd.apple.mpegurl');
       return;
     }
     if (trimmed.indexOf('<') === 0 && /<MPD[\\s>]/i.test(trimmed.slice(0, 400))) {
-      reportPlaylist(url, source + '-dash');
+      reportPlaylist(url, source + '-dash', 'application/dash+xml');
       return;
     }
     if (trimmed.charAt(0) !== '{' && trimmed.charAt(0) !== '[') return;
@@ -268,7 +278,7 @@ const buildInjectedJavaScript = (
           if (!u) continue;
           reportIfVideo(u, 'videojs.currentSource');
           if (isHttpUrl(u) && !isSkippable(u) && /mpegurl|m3u8|mp4|dash|mpd/i.test(mime)) {
-            emitVideo(u, 'videojs.currentSource');
+            emitVideo(u, 'videojs.currentSource', mime);
           }
         }
       }
@@ -369,7 +379,7 @@ const buildInjectedJavaScript = (
             // (ScreenScape also src()'s failed servers / embed pages).
             if (!isStreamFound() && isHttpUrl(url) && !isSkippable(url) &&
                 /mpegurl|m3u8|mp4|dash|mpd/i.test(mime)) {
-              emitVideo(String(url), 'videojs.src');
+              emitVideo(String(url), 'videojs.src', mime);
             }
           }
         } catch (e) {}
@@ -959,7 +969,7 @@ export const WebViewScraper = ({
   }, [embedUrl, timeoutMs, failScrape]);
 
   const emitExtracted = useCallback(
-    (url: string, isWebM: boolean) => {
+    (url: string, isWebM: boolean, mimeType?: string | null) => {
       if (hasExtractedDataRef.current || settledRef.current) return;
       hasExtractedDataRef.current = true;
       settledRef.current = true;
@@ -968,7 +978,7 @@ export const WebViewScraper = ({
         loadingTimerRef.current = null;
       }
       log('resolved stream:', url, `(webm=${isWebM})`);
-      onDataExtracted({ videoUrl: url, isWebM });
+      onDataExtracted({ videoUrl: url, isWebM, mimeType: mimeType ?? null });
       onLoading?.(false);
     },
     [onDataExtracted, onLoading],
@@ -1001,7 +1011,7 @@ export const WebViewScraper = ({
 
       if (data.type === 'video' && data.responseURL) {
         if (/^https?:\/\//i.test(data.responseURL)) {
-          emitExtracted(data.responseURL, !!data.isWebM);
+          emitExtracted(data.responseURL, !!data.isWebM, data.mimeType);
         } else {
           log('blocked non-http(s) extracted URL');
         }

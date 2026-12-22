@@ -220,8 +220,59 @@ export function dedupeCandidates<T extends { uri?: string; id?: string }>(
  * fallback wave, inside the first-contact budget, so a slow multi-hop chain
  * can never hold the selection deadline hostage. */
 export function budgetForExtractor(extractor: string|undefined, attempt: number, patientMs: number): number {
-  if (attempt<=0 && extractor==='tooniboy') return Math.max(FIRST_CONTACT_BUDGET_MS, Math.min(12_000, patientMs));
+  // Batch 11A: Tooniboy's 12s patient budget is dropped — deterministic
+  // episode URL first + no_embed negative cache make the chain short,
+  // and 12s sequential patience starved every other candidate (QA115).
+  if (extractor==='tooniboy') return Math.min(FIRST_CONTACT_BUDGET_MS, patientMs);
   return budgetForAttempt(attempt, patientMs);
+}
+
+/**
+ * Batch 11A wave cap: reorder ranked candidates so each wave of
+ * `waveSize` holds at most `perExtractorCap` (2) candidates per
+ * extractor, interleaving extractors instead of letting one provider's
+ * stub list (13 Vidzee, 5 MeowTV…) fill the whole first wave. Rank
+ * order is preserved within each extractor; `keepFirstId` (explicit
+ * user pick) stays at the head. Candidates deferred by the cap lead
+ * the next wave.
+ */
+export function interleaveExtractorWaves<T extends { extractor?: string; id?: string }>(
+  candidates: readonly T[],
+  perExtractorCap = 2,
+  waveSize = CANDIDATE_CONCURRENCY,
+  keepFirstId?: string | null,
+): T[] {
+  const head: T[] = [];
+  let rest = [...candidates];
+  if (keepFirstId) {
+    const idx = rest.findIndex((c) => c.id === keepFirstId);
+    if (idx >= 0) head.push(...rest.splice(idx, 1));
+  }
+  const out: T[] = [...head];
+  while (rest.length) {
+    const counts = new Map<string, number>();
+    const wave: T[] = [];
+    const deferred: T[] = [];
+    for (const candidate of rest) {
+      const key = candidate.extractor ?? '';
+      const count = counts.get(key) ?? 0;
+      if (wave.length < waveSize && count < perExtractorCap) {
+        wave.push(candidate);
+        counts.set(key, count + 1);
+      } else {
+        deferred.push(candidate);
+      }
+    }
+    // A wave of only capped candidates cannot happen (counts reset each
+    // wave), but never loop forever on a degenerate cap.
+    if (!wave.length) {
+      out.push(...deferred);
+      break;
+    }
+    out.push(...wave);
+    rest = deferred;
+  }
+  return out;
 }
 
 /** Max concurrent candidate checks per batch so dead hosts fail together. */
@@ -460,20 +511,32 @@ export function selectProbeFallback<T>(
 export const PLAYBACK_STARTUP_BUDGET_MS = 12_000;
 
 /**
- * Window for an in-place recovery (seek rebuild / alternate-type retry /
- * pinned-quality remount) to prove itself. Unchanged from the old flat
- * watchdog budget: recovery starts from a stream that already played, so it
- * does not earn the cold-start patience above.
+ * Window for an in-place recovery (alternate-type retry / pinned-quality
+ * remount) to prove itself. Unchanged from the old flat watchdog budget:
+ * recovery starts from a stream that already played, so it does not earn
+ * the cold-start patience above.
  */
 export const PLAYBACK_RECOVERY_BUDGET_MS = 6_000;
+
+/**
+ * Window for a SEEK recovery rebuild. QA115: PlayerCore gives its
+ * setSource rebuild 12s (`SEEK_RECOVERY_WATCHDOG_MS`) but this screen
+ * watchdog fired at 6s, declared `seek_recovery_timeout`, and failed
+ * over — interrupting rebuilds that were still legitimately fetching a
+ * far seek target (526s) from cold. The screen window now matches the
+ * rebuild window it is timing; escalation after it is same-source
+ * remount / same-server re-extract before any server failover
+ * (`decideSeekTimeoutRecovery`).
+ */
+export const SEEK_RECOVERY_BUDGET_MS = 12_000;
 
 /** Which wait the watchdog is timing; named in diagnostics as `<kind>_timeout`. */
 export type WatchdogKind = 'startup' | 'seek_recovery' | 'mid_playback';
 
 export function watchdogBudgetMs(kind: WatchdogKind): number {
-  return kind === 'startup'
-    ? PLAYBACK_STARTUP_BUDGET_MS
-    : PLAYBACK_RECOVERY_BUDGET_MS;
+  if (kind === 'startup') return PLAYBACK_STARTUP_BUDGET_MS;
+  if (kind === 'seek_recovery') return SEEK_RECOVERY_BUDGET_MS;
+  return PLAYBACK_RECOVERY_BUDGET_MS;
 }
 
 export function watchdogTimeoutDetail(kind: WatchdogKind): string {

@@ -28,9 +28,11 @@ import {
   type VideoAspect,
 } from '@/src/hooks/useVideoAspect';
 import {
+  describeAudioTrackOption,
   formatAudioTrackLabel,
   getAudioLanguageLabel,
   isGenericAudioLabel,
+  preferredAudioNotice,
   type AudioTrackOption,
 } from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
@@ -315,28 +317,44 @@ export const PlayerSettingsDrawer = ({
     selectedAudioIndex != null
       ? audioTracks.find((t) => t.index === selectedAudioIndex)
       : undefined;
-  const provenTrackLabel = (track: AudioTrackOption): string =>
-    track.languageCode && isGenericAudioLabel(track.label)
-      ? getAudioLanguageLabel(track.languageCode)
-      : formatAudioTrackLabel(track.label);
-  // Header honesty: proven track label, else a single proven source
-  // language / its default rendition, else "language not stated". Never
-  // the bare (or even "(claimed)") provider claim — that is how a muxed
-  // Hindi track read as "English".
+  // Track labels go through the evidence gate, not straight from the
+  // track tag: a single muxed track tagged "en" on a source with no
+  // proven language is "English (claimed)", never bare "English"
+  // (QA115: ScreenScape Hindi audio under an English row; a WebView
+  // server has no active source here, so the tag was the whole claim).
   const activeProvenCodes = activeSource ? provenCodesOf(activeSource) : [];
+  const describeTrack = (track: AudioTrackOption) =>
+    describeAudioTrackOption(track, {
+      trackCount: audioTracks.length,
+      provenLanguageCodes: activeProvenCodes,
+    });
+  const activeTrackDisplay = activeAudioTrack
+    ? describeTrack(activeAudioTrack)
+    : undefined;
+  // Header honesty: the gated track label, else a single proven source
+  // language / its default rendition, else "language not stated". Never
+  // the bare provider claim — that is how a muxed Hindi track read as
+  // "English". An untagged single track says "language not confirmed"
+  // rather than hiding behind "Default".
   const activeDefaultDub = activeSource?.dubOptions?.find((o) => o.isDefault);
   const audioValue =
     activeAudioTrack &&
-    (activeAudioTrack.languageCode ||
+    (activeTrackDisplay?.languageCode ||
       !isGenericAudioLabel(activeAudioTrack.label))
-      ? provenTrackLabel(activeAudioTrack)
-      : activeDefaultDub
-        ? activeDefaultDub.label
-        : activeProvenCodes.length === 1
-          ? getAudioLanguageLabel(activeProvenCodes[0])
-          : activeSource
-            ? 'language not stated'
-            : 'Default';
+      ? activeTrackDisplay!.label
+      : activeAudioTrack && audioTracks.length === 1
+        ? 'language not confirmed'
+        : activeDefaultDub
+          ? activeDefaultDub.label
+          : activeProvenCodes.length === 1
+            ? getAudioLanguageLabel(activeProvenCodes[0])
+            : activeSource
+              ? 'language not stated'
+              : 'Default';
+  const preferredNotice = preferredAudioNotice(
+    preferredAudioLanguage,
+    activeTrackDisplay,
+  );
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -515,12 +533,18 @@ export const PlayerSettingsDrawer = ({
                     setActiveCategory(null);
                   }}
                 />
-                {audioTracks.map((track, idx) => (
+                {audioTracks.map((track, idx) => {
+                  const display = describeTrack(track);
+                  return (
                   <OptionRow
                     key={track.index}
-                    label={provenTrackLabel(track)}
+                    label={display.label}
                     detail={
-                      [track.isDefault ? 'Default' : null, track.quality]
+                      [
+                        track.isDefault ? 'Default' : null,
+                        display.note,
+                        track.quality,
+                      ]
                         .filter(Boolean)
                         .join(' · ') || undefined
                     }
@@ -531,7 +555,8 @@ export const PlayerSettingsDrawer = ({
                       setActiveCategory(null);
                     }}
                   />
-                ))}
+                  );
+                })}
                 {audioTracksNotice ? (
                   <Text size="xs" className="px-2 py-1 text-muted-foreground">
                     {audioTracksNotice}
@@ -539,9 +564,9 @@ export const PlayerSettingsDrawer = ({
                 ) : null}
               </VStack>
 
-              {preferredAudioLanguage ? (
+              {preferredNotice ? (
                 <Text size="xs" className="px-2 text-muted-foreground">
-                  Preferred audio: {getAudioLanguageLabel(preferredAudioLanguage)}
+                  {preferredNotice}
                 </Text>
               ) : null}
 

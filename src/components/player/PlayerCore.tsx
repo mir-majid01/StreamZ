@@ -130,6 +130,7 @@ import {
   AUDIO_SWITCH_CONFIRM_TIMEOUT_MS,
   AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS,
   audioTracksNotice,
+  describeAudioTrackOption,
   enrichAudioTrackOptions,
   evaluateAudioLanguageMismatch,
   evaluateAudioSwitch,
@@ -166,7 +167,7 @@ import {
 } from '@/src/utils/stallPolicy';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
-import { hasProvenDub } from '@/src/utils/dubEvidence';
+import { hasProvenDub, provenCodesOf } from '@/src/utils/dubEvidence';
 import { hindiSubtitleFallbackOrder } from '@/src/utils/subtitleSearch';
 import { useSubtitleSync } from '@/src/hooks/useSubtitleSync';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
@@ -278,7 +279,11 @@ interface PlayerCoreProps {
    * diagnostics detail (error kind / types only) so the screen can log
    * the attempt and re-arm its startup watchdog for the rebuild.
    */
-  onPlaybackRetry?: (detail: string) => void;
+  onPlaybackRetry?: (
+    detail: string,
+    targetSeconds?: number,
+    fromSeconds?: number,
+  ) => void;
   /**
    * Fired the first time the native player reports a real load (`onLoad`) for
    * the source it was mounted with. This is the only signal that distinguishes
@@ -674,6 +679,24 @@ export const PlayerCore = ({
   }, [streamflixSources, activeStreamflixSourceId]);
   const claimedSourceLanguageRef = useRef(claimedSourceLanguage);
   claimedSourceLanguageRef.current = claimedSourceLanguage;
+  // Proven language codes of the active source (inspected renditions),
+  // for the same evidence gate the drawer labels tracks with. A WebView
+  // server (e.g. ScreenScape) has no active Streamflix source, so this
+  // is empty and a single muxed track's tag stays a claim (QA115).
+  const activeProvenCodesRef = useRef<string[]>([]);
+  {
+    const active = streamflixSources?.find(
+      (s) => s.id === activeStreamflixSourceId,
+    );
+    activeProvenCodesRef.current = active
+      ? provenCodesOf({
+          ...active,
+          languageProven: Boolean(
+            languageProvenDubIds?.has(active.id) || active.languageProven,
+          ),
+        })
+      : [];
+  }
 
   const clearPendingAudioSwitch = useCallback(() => {
     const pending = pendingAudioSwitchRef.current;
@@ -952,36 +975,41 @@ export const PlayerCore = ({
       const target = audioTracksRef.current.find(
         (track, position) => (track.index ?? position) === index,
       );
+      // Only a confirmed language is remembered for the title — never a
+      // source claim, and never a single muxed track's own tag, which is
+      // the same claim wearing the stream's clothes (QA115: Hindi audio
+      // tagged English). `describeAudioTrackOption` is the drawer's
+      // gate; memory must not be more credulous than the label.
+      const rememberPickedLanguage = () => {
+        if (privateVault) return;
+        const option = enrichAudioTrackOptions(
+          audioTracksRef.current,
+          hlsAudioRenditionsRef.current,
+        ).find((opt) => opt.index === index);
+        const display = option
+          ? describeAudioTrackOption(option, {
+              trackCount: audioTracksRef.current.length,
+              provenLanguageCodes: activeProvenCodesRef.current,
+            })
+          : undefined;
+        rememberTitleLanguage(
+          item.media_type,
+          item.id,
+          display?.languageConfirmed ? display.languageCode : undefined,
+        );
+      };
       if (target?.selected === true) {
         // The player already confirms this track is active; still make the
         // explicit pick sticky so auto-selection can never overwrite it.
         clearPendingAudioSwitch();
         selectedAudioIndexRef.current = index;
         setSelectedAudioIndex(index);
-        if (!privateVault) {
-          const proven = enrichAudioTrackOptions(
-            audioTracksRef.current,
-            hlsAudioRenditionsRef.current,
-          ).find((opt) => opt.index === index);
-          rememberTitleLanguage(
-            item.media_type,
-            item.id,
-            proven?.languageCode,
-          );
-        }
+        rememberPickedLanguage();
         return;
       }
       selectedAudioIndexRef.current = index;
       setSelectedAudioIndex(index);
-      if (!privateVault) {
-        const proven = enrichAudioTrackOptions(
-          audioTracksRef.current,
-          hlsAudioRenditionsRef.current,
-        ).find((opt) => opt.index === index);
-        // Only a language the stream itself declared is remembered —
-        // never the source's claimed dub language.
-        rememberTitleLanguage(item.media_type, item.id, proven?.languageCode);
-      }
+      rememberPickedLanguage();
       const label = formatAudioTrackLabel(
         target?.title || target?.language || `Track ${index + 1}`,
       );
@@ -1695,6 +1723,7 @@ export const PlayerCore = ({
     kind: 'seek-recovery' | 'alternate-type';
     startedAtMs: number;
     targetSeconds: number;
+    fromSeconds?: number;
     sawProgress: boolean;
     timer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
@@ -2433,6 +2462,7 @@ export const PlayerCore = ({
         targetSeconds: number,
         detail: string,
         typeOverride?: { type: OnDemandSourceType },
+        fromSeconds?: number,
       ): boolean => {
         if (!activeUri) return false;
         clearInPlaceRetry();
@@ -2440,6 +2470,7 @@ export const PlayerCore = ({
           kind,
           startedAtMs: nowMs,
           targetSeconds,
+          fromSeconds,
           sawProgress: false,
           timer: null as ReturnType<typeof setTimeout> | null,
         };
@@ -2462,7 +2493,7 @@ export const PlayerCore = ({
             typeOverride,
           ),
         );
-        onPlaybackRetry?.(detail);
+        onPlaybackRetry?.(detail, targetSeconds, fromSeconds);
         if (kind === 'seek-recovery') {
           retry.timer = setTimeout(() => {
             // Zero progress inside the watchdog window: the rebuild did
@@ -2499,6 +2530,8 @@ export const PlayerCore = ({
           'seek-recovery',
           seekDecision.targetSeconds,
           seekRecoveryDiagnosticDetail(errorKind, seekDecision.targetSeconds),
+          undefined,
+          lastSeekRef.current?.fromSeconds,
         );
         if (started) return;
       }
@@ -2716,6 +2749,7 @@ export const PlayerCore = ({
       // recognised as seek-shaped and recovered in place (see onError).
       lastSeekRef.current = {
         targetSeconds: clamped,
+        fromSeconds: currentTimeRef.current,
         atMs: Date.now(),
         hadPriorProgress: hasProgressRef.current,
       };

@@ -110,6 +110,7 @@ import {
   selectionDeadlineExceeded,
   classifyWatchdogKind,
   excludeAlreadyRaced,
+  interleaveExtractorWaves,
   totalDeadlineExceeded,
   watchdogBudgetMs,
   watchdogTimeoutDetail,
@@ -129,12 +130,23 @@ import {
 } from '@/src/utils/sourceRanking';
 import {
   codecSignalForSource,
+  extractedContainerOf,
+  extractedSourceType,
   hostOfSourceUri,
   onDemandSourceType,
   sourceContainerOf,
   sourceTypeLabel,
   type SourceContainer,
 } from '@/src/utils/sourceFormat';
+import {
+  decideExtractedMount,
+  enqueueExtractedCandidate,
+  extractorsCircuitBroken,
+  selectNextExtractedCandidate,
+  webviewHedgeDelayMs,
+  type ExtractedCandidate,
+} from '@/src/utils/webviewRace';
+import { decideSeekTimeoutRecovery } from '@/src/utils/seekErrorRecovery';
 import {
   getTitleSourceMemory,
   parseSourceMemoryStore,
@@ -662,6 +674,60 @@ export const PlayerScreen = ({
   const racedWebviewIdsRef = useRef<Set<string>>(new Set());
   // WebView servers already recorded as `webview-listed` this chain.
   const listedWebviewIdsRef = useRef<Set<string>>(new Set());
+
+  // --- WebView race / hedge / extracted queue (Batch 11B) ------------------
+  // The race batch is explicit state, not derived from `source`/
+  // `usingRestResolver`: a hedge race runs WHILE Streamflix resolves, and
+  // an uncertain-probe mount keeps collecting behind PlayerCore, so the
+  // batch must survive both transitions without remounting scrapers.
+  const [raceBatch, setRaceBatch] = useState<typeof servers>([]);
+  const raceBatchRef = useRef<typeof servers>([]);
+  raceBatchRef.current = raceBatch;
+  const raceKindRef = useRef<'webview' | 'hedge' | 'reextract' | null>(null);
+  // Servers in the current batch that reached a terminal outcome
+  // (scrape-error or an extraction, mounted/queued/rejected).
+  const terminalWebviewIdsRef = useRef<Set<string>>(new Set());
+  const hedgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // REST resolution gave up while a hedge race was still collecting:
+  // server failover waits for the race instead of cancelling it.
+  const awaitingHedgeRef = useRef(false);
+  // Probed extracted candidates not yet mounted (next-candidate queue),
+  // URLs that already failed in the player, and the extracted candidate
+  // currently mounted (null for REST/direct/local mounts).
+  const extractedQueueRef = useRef<ExtractedCandidate[]>([]);
+  const failedExtractedUrlsRef = useRef<Set<string>>(new Set());
+  const mountedExtractedRef = useRef<ExtractedCandidate | null>(null);
+  // Mirror of `source` for async probe completions.
+  const sourceRef = useRef<ReactVideoSource | null>(null);
+  sourceRef.current = source;
+  // Seek-timeout escalation (remount-same -> reextract-same-server):
+  // the seek being recovered, escalations spent, and the last source
+  // that CONFIRMED playback (preserved as fallback through escalation).
+  const seekRecoveryRef = useRef<{
+    targetSeconds: number;
+    fromSeconds?: number;
+    startedAtMs: number;
+    attempts: number;
+  } | null>(null);
+  const confirmedPlayingRef = useRef<{
+    source: ReactVideoSource;
+    serverId: string;
+  } | null>(null);
+  // Bumped to re-run resolution for the SAME server (seek re-extract):
+  // activeServer.id does not change, so effects need another signal.
+  const [resolutionRetryNonce, setResolutionRetryNonce] = useState(0);
+  // Assigned once the exhaustion handler exists (it needs tryNextServer);
+  // the async probe completion in onExtracted calls through this ref.
+  const checkRaceExhaustedRef = useRef<() => void>(() => {});
+  // Bumped on chain reset / unmount so an in-flight extracted probe
+  // from a previous target can never mount into the new one.
+  const extractionEpochRef = useRef(0);
+  useEffect(
+    () => () => {
+      extractionEpochRef.current += 1;
+    },
+    [],
+  );
   const beginResolutionChain = useCallback(() => {
     if (resolutionChainStartedAtRef.current == null) {
       resolutionChainStartedAtRef.current = Date.now();
@@ -671,6 +737,20 @@ export const PlayerScreen = ({
     resolutionChainStartedAtRef.current = null;
     racedWebviewIdsRef.current = new Set();
     listedWebviewIdsRef.current = new Set();
+    if (hedgeTimerRef.current) {
+      clearTimeout(hedgeTimerRef.current);
+      hedgeTimerRef.current = null;
+    }
+    awaitingHedgeRef.current = false;
+    extractionEpochRef.current += 1;
+    raceKindRef.current = null;
+    terminalWebviewIdsRef.current = new Set();
+    setRaceBatch([]);
+    extractedQueueRef.current = [];
+    failedExtractedUrlsRef.current = new Set();
+    // seekRecoveryRef deliberately survives: confirmed playback (an
+    // onLoad of the seek rebuild) resets the chain, but the escalation
+    // budget for that seek must persist if it then stalls at target.
   }, []);
   const totalDeadlineExceededNow = useCallback(
     () =>
@@ -779,7 +859,7 @@ export const PlayerScreen = ({
   useImmersivePlayerChrome(navigation);
 
   const finish = useCallback(
-    (s: ReactVideoSource, epoch?: number) => {
+    (s: ReactVideoSource, epoch?: number, serverId?: string) => {
       // Reject results from a stale resolution epoch — a slow earlier attempt
       // must not commit a source after a newer attempt has started.
       if (epoch !== undefined && epoch !== resolutionAttemptEpochRef.current) return false;
@@ -793,7 +873,7 @@ export const PlayerScreen = ({
       retainedSourceRef.current = s;
       setSource(s);
       setMountSerial((n) => n + 1);
-      const target = activeServerRef.current?.id ?? null;
+      const target = serverId ?? activeServerRef.current?.id ?? null;
       if (target) {
         retainedServerIdRef.current = target;
         setHandoff((prev) => commitHandoff(prev, target));
@@ -813,16 +893,22 @@ export const PlayerScreen = ({
   }, [source]);
 
   const publishHostSource = useCallback(
-    (url: string, kind?: 'hls' | 'file', sourceId?: string) => {
+    (
+      url: string,
+      kind?: 'hls' | 'file',
+      sourceId?: string,
+      serverOverride?: typeof activeServer,
+    ) => {
       if (role !== 'host') return;
+      const server = serverOverride ?? activeServer;
       // Only the scraped media URL — never the embed/page link.
       // Streamflix Vidrock URLs are sometimes extensionless (type from API).
-      if (isStreamflixServer(activeServer) || isFlixQuestServer(activeServer)) {
+      if (isStreamflixServer(server) || isFlixQuestServer(server)) {
         if (!/^https?:\/\//i.test(url)) return;
       } else if (!isPartyStreamUri(url)) {
         return;
       }
-      const headers = playbackHeadersFor(activeServer);
+      const headers = playbackHeadersFor(server);
       send({
         type: 'source',
         uri: url.slice(0, PARTY_URI_MAX),
@@ -830,10 +916,10 @@ export const PlayerScreen = ({
         referer: (headers.Referer ?? '').slice(0, PARTY_URI_MAX),
         origin: headers.Origin.slice(0, PARTY_URI_MAX),
         ...(sourceId ? { sourceId: sourceId.slice(0, 80) } : {}),
-        ...(isStreamflixServer(activeServer)
+        ...(isStreamflixServer(server)
           ? {}
           : {
-              embedUrl: buildEmbedUrl(activeServer, {
+              embedUrl: buildEmbedUrl(server, {
                 type,
                 tmdbId: item.id,
                 imdbId,
@@ -1013,9 +1099,145 @@ export const PlayerScreen = ({
     };
   }, [stopLocalPlayback]);
 
+  // --- WebView race helpers (Batch 11B) -----------------------------------
+  const endWebviewRace = useCallback((markLosersRaced: boolean) => {
+    if (markLosersRaced) {
+      for (const srv of raceBatchRef.current) {
+        racedWebviewIdsRef.current.add(srv.id);
+      }
+    }
+    raceKindRef.current = null;
+    terminalWebviewIdsRef.current = new Set();
+    setRaceBatch([]);
+  }, []);
+
+  const startWebviewRace = useCallback(
+    (
+      kind: 'webview' | 'hedge' | 'reextract',
+      onlyServerId?: string,
+    ): boolean => {
+      if (!smartPlayEnabled || scraperDebugEnabled) return false;
+      if (raceBatchRef.current.length > 0) return true;
+      const candidates = excludeAlreadyRaced(
+        orderServersForAnime(servers, isAnime === true).filter(
+          (srv) =>
+            (Boolean(onlyServerId) || !triedServerIds.has(srv.id)) &&
+            !isStreamflixServer(srv) &&
+            !isFlixQuestServer(srv) &&
+            (!onlyServerId || srv.id === onlyServerId),
+        ),
+        racedWebviewIdsRef.current,
+      );
+      const ordered = candidates.some(
+        (srv) => srv.id === activeServerRef.current?.id,
+      )
+        ? [
+            ...candidates.filter(
+              (srv) => srv.id === activeServerRef.current?.id,
+            ),
+            ...candidates.filter(
+              (srv) => srv.id !== activeServerRef.current?.id,
+            ),
+          ]
+        : candidates;
+      const batch = ordered.slice(0, WEBVIEW_RACE_CONCURRENCY);
+      if (batch.length === 0) return false;
+      raceKindRef.current = kind;
+      terminalWebviewIdsRef.current = new Set();
+      setRaceBatch(batch);
+      beginResolutionChain();
+      for (const srv of batch) {
+        if (listedWebviewIdsRef.current.has(srv.id)) continue;
+        listedWebviewIdsRef.current.add(srv.id);
+        recordAttempt({
+          server: srv.name,
+          outcome: 'webview-listed',
+          detail: kind === 'hedge' ? 'hedge-race' : 'race-batch',
+        });
+      }
+      return true;
+    },
+    [
+      smartPlayEnabled,
+      scraperDebugEnabled,
+      servers,
+      triedServerIds,
+      isAnime,
+      beginResolutionChain,
+      recordAttempt,
+    ],
+  );
+  const startWebviewRaceRef = useRef(startWebviewRace);
+  startWebviewRaceRef.current = startWebviewRace;
+
+  /**
+   * Mount a probed extracted candidate. Proven (`ok`) cancels the race
+   * losers; uncertain/timeout keeps collecting behind PlayerCore so an
+   * io error can fail over to the NEXT extracted candidate. Typing is
+   * probe > extension > declared MIME > cineflix/workers.dev host hint
+   * (`extractedSourceType`) — never the old unprobed progressive guess.
+   */
+  const mountExtractedCandidate = useCallback(
+    (candidate: ExtractedCandidate, detail: string): boolean => {
+      const server =
+        servers.find((srv) => srv.id === candidate.serverId) ?? activeServer;
+      beginResolutionChain();
+      racedWebviewIdsRef.current.add(candidate.serverId);
+      extractedQueueRef.current = extractedQueueRef.current.filter(
+        (c) => c.url !== candidate.url,
+      );
+      mountedExtractedRef.current = candidate;
+      recordAttempt({
+        server: candidate.serverName,
+        uri: candidate.url,
+        probeStatus: candidate.probeStatus,
+        probeStage: candidate.probeStage,
+        httpStatus: candidate.httpStatus,
+        format: extractedContainerOf(candidate.url, candidate),
+        sourceType: sourceTypeLabel(
+          extractedSourceType(candidate.url, candidate),
+        ),
+        outcome: 'webview-extracted-mount',
+        detail,
+      });
+      if (candidate.serverId !== activeServer.id) {
+        setSessionServerId(candidate.serverId);
+      }
+      resolvedRef.current = false;
+      const committed = finish(
+        {
+          uri: candidate.url,
+          type: extractedSourceType(candidate.url, candidate),
+          headers: candidate.headers ?? playbackHeadersFor(server),
+        },
+        undefined,
+        candidate.serverId,
+      );
+      if (!committed) return false;
+      if (candidate.probeStatus === 'ok') {
+        // Proven mount: cancel losers (they raced and lost).
+        endWebviewRace(true);
+        awaitingHedgeRef.current = false;
+      }
+      publishHostSource(candidate.url, undefined, undefined, server);
+      return true;
+    },
+    [
+      servers,
+      activeServer,
+      beginResolutionChain,
+      recordAttempt,
+      finish,
+      endWebviewRace,
+      publishHostSource,
+    ],
+  );
+  const mountExtractedCandidateRef = useRef(mountExtractedCandidate);
+  mountExtractedCandidateRef.current = mountExtractedCandidate;
+
   const onExtracted = useCallback(
     (
-      { videoUrl: url }: ExtractedStream,
+      { videoUrl: url, mimeType }: ExtractedStream,
       winningServer = activeServer,
     ) => {
       // Debug mode: a stream request was intercepted, confirming the page
@@ -1029,41 +1251,115 @@ export const PlayerScreen = ({
         setDebugStreamFound(true);
         return;
       }
-      if (resolvedRef.current) return;
-      // The extracted URL mounts unprobed (no probe verdict exists for a
-      // WebView scrape); record it host-only so diagnostics show which
-      // server won the race and that nothing verified the stream.
+      if (
+        failedExtractedUrlsRef.current.has(url) ||
+        mountedExtractedRef.current?.url === url ||
+        extractedQueueRef.current.some((c) => c.url === url)
+      ) {
+        return;
+      }
       beginResolutionChain();
       racedWebviewIdsRef.current.add(winningServer.id);
-      recordAttempt({
-        server: winningServer.name,
-        uri: url,
-        outcome: 'webview-extracted-mount',
-        detail: 'unprobed',
-      });
-      if (winningServer.id !== activeServer.id) {
-        setSessionServerId(winningServer.id);
-      }
-      finish({
-        uri: url,
-        // Container hint from the pathname only (a `.m3u8` in the query
-        // or host is not evidence): HLS/DASH named, anything else gets
-        // the progressive default. Persistent caching is handled
-        // separately, per-platform, via `source.bufferConfig.cacheSizeMB`
-        // inside `PlayerCore` (Android only — iOS/AVFoundation never
-        // cached HLS anyway).
-        type: onDemandSourceType(url),
-        // Default the request origin to the selected server, which many
-        // stream hosts require (403 otherwise).
-        headers: playbackHeadersFor(winningServer),
-      });
-      publishHostSource(url);
+      terminalWebviewIdsRef.current.add(winningServer.id);
+      const headers = playbackHeadersFor(winningServer);
+      const extractionEpoch = extractionEpochRef.current;
+      // Probe before mount (QA115: unprobed cineflix.tech mount died io
+      // 4.3s later and restarted server selection). The race stays
+      // mounted during the ~1.5s probe, so a dead verdict simply hands
+      // the turn to the next extraction.
+      void (async () => {
+        const probeStartedAt = Date.now();
+        const probe = await StreamflixService.probeStreamUrl(
+          url,
+          headers,
+        ).catch(() => ({
+          status: 'uncertain' as const,
+          stage: 'file' as const,
+          httpStatus: null,
+          host: null,
+          contentType: null,
+          container: null,
+        }));
+        if (extractionEpoch !== extractionEpochRef.current) return;
+        const candidate: ExtractedCandidate = {
+          serverId: winningServer.id,
+          serverName: winningServer.name,
+          url,
+          mimeType: mimeType ?? null,
+          probeStatus: probe.status,
+          probeStage: probe.stage,
+          httpStatus: probe.httpStatus,
+          contentType: probe.contentType,
+          container: probe.container,
+          headers,
+          extractedAtMs: Date.now(),
+        };
+        const decision = decideExtractedMount({
+          probeStatus: probe.status,
+          alreadyMounted: Boolean(sourceRef.current),
+        });
+        if (decision === 'reject-dead') {
+          // Queued as last resort only; the race (or REST hedge target)
+          // keeps going. Exhaustion handling mounts it unverified when
+          // no untried server remains (false-dead courtesy).
+          extractedQueueRef.current = enqueueExtractedCandidate(
+            extractedQueueRef.current,
+            candidate,
+          );
+          recordAttempt({
+            server: winningServer.name,
+            uri: url,
+            probeStatus: probe.status,
+            probeStage: probe.stage,
+            httpStatus: probe.httpStatus,
+            format: extractedContainerOf(url, candidate),
+            sourceType: sourceTypeLabel(extractedSourceType(url, candidate)),
+            outcome: 'webview-probe-dead',
+            durationMs: Date.now() - probeStartedAt,
+          });
+          checkRaceExhaustedRef.current();
+          return;
+        }
+        if (decision === 'queue') {
+          extractedQueueRef.current = enqueueExtractedCandidate(
+            extractedQueueRef.current,
+            candidate,
+          );
+          recordAttempt({
+            server: winningServer.name,
+            uri: url,
+            probeStatus: probe.status,
+            probeStage: probe.stage,
+            httpStatus: probe.httpStatus,
+            format: extractedContainerOf(url, candidate),
+            sourceType: sourceTypeLabel(extractedSourceType(url, candidate)),
+            outcome: 'webview-extracted-queued',
+            durationMs: Date.now() - probeStartedAt,
+          });
+          checkRaceExhaustedRef.current();
+          return;
+        }
+        // A hedge winner mounts over the still-resolving REST attempt:
+        // the REST server burned its extractors for this chain, so it
+        // must not be re-picked by the failover that follows a failure
+        // of this mount (REST -> hedge -> REST loop). The total
+        // deadline caps the chain either way.
+        if (raceKindRef.current === 'hedge') {
+          const restServerId = activeServerRef.current?.id;
+          if (restServerId && restServerId !== winningServer.id) {
+            setTriedServerIds((prev) => new Set(prev).add(restServerId));
+          }
+        }
+        awaitingHedgeRef.current = false;
+        mountExtractedCandidateRef.current(
+          candidate,
+          decision === 'mount-proven' ? 'probe-ok' : 'probe-uncertain',
+        );
+      })();
     },
     [
-      finish,
       activeServer,
       scraperDebugEnabled,
-      publishHostSource,
       beginResolutionChain,
       recordAttempt,
     ],
@@ -1130,6 +1426,9 @@ export const PlayerScreen = ({
       if (id === activeServer.id) return;
       explicitServerPickRef.current = true;
       resetResolutionChain();
+      seekRecoveryRef.current = null;
+      confirmedPlayingRef.current = null;
+      mountedExtractedRef.current = null;
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       setLastFailure(null);
@@ -1213,6 +1512,22 @@ export const PlayerScreen = ({
         }
         return;
       }
+      // REST gave up while its hedge race is still collecting: wait for
+      // the race (extraction mounts, exhaustion re-enters here) instead
+      // of cancelling the very candidates the hedge exists to find.
+      if (
+        raceKindRef.current === 'hedge' &&
+        raceBatchRef.current.length > 0 &&
+        !sourceRef.current
+      ) {
+        awaitingHedgeRef.current = true;
+        recordAttempt({
+          server: activeServer.name,
+          outcome: 'hedge-awaited',
+          detail: 'rest-failed-race-collecting',
+        });
+        return;
+      }
       const updated = new Set(triedServerIds).add(activeServer.id);
       for (const extraId of extraTriedIds) updated.add(extraId);
       // Servers that already raced in a WebView batch are tried, even if
@@ -1229,9 +1544,33 @@ export const PlayerScreen = ({
       });
       setTriedServerIds(updated);
       if (!next) {
+        // Last resort before no-servers-left: a probe-dead extracted
+        // candidate mounts unverified (probe-dead can be a fingerprint
+        // rejection the player would not hit).
+        const deadLastResort = selectNextExtractedCandidate(
+          extractedQueueRef.current,
+          failedExtractedUrlsRef.current,
+          { allowDeadLastResort: true },
+        );
+        if (
+          deadLastResort &&
+          deadLastResort.url !== mountedExtractedRef.current?.url
+        ) {
+          endWebviewRace(true);
+          setEffectiveResumeFrom(resumeFromSeconds);
+          if (
+            mountExtractedCandidateRef.current(
+              deadLastResort,
+              'probe-dead-last-resort',
+            )
+          ) {
+            return;
+          }
+        }
         abandonReplacement(extraTriedIds);
         return;
       }
+      endWebviewRace(true);
       switchToServer(next.id, resumeFromSeconds, {
         reason: 'automatic_failover',
         // A source that just failed in ExoPlayer must be unmounted or
@@ -1254,6 +1593,7 @@ export const PlayerScreen = ({
       totalDeadlineExceededNow,
       stopForTotalDeadline,
       handoff.status,
+      endWebviewRace,
     ],
   );
 
@@ -1275,6 +1615,62 @@ export const PlayerScreen = ({
   const usingStreamflix = isStreamflixServer(activeServer);
   const usingFlixquest = isFlixQuestServer(activeServer);
   const usingRestResolver = usingStreamflix || usingFlixquest;
+
+  /**
+   * Every server in the race batch reached a terminal outcome.
+   *  - collecting behind a mounted uncertain candidate: just end the
+   *    race; the queue stays for io failover.
+   *  - hedge exhausted while REST still resolves: end the race, REST
+   *    continues (its later failure failovers past the raced servers).
+   *  - hedge exhausted after REST already gave up, a plain WebView race
+   *    exhausted with nothing mounted, or a seek re-extract exhausted:
+   *    server failover (which mounts a probe-dead queue candidate as
+   *    last resort before declaring no-servers-left).
+   */
+  const checkRaceExhausted = useCallback(() => {
+    if (!smartPlayEnabled) {
+      // Single chosen server, probe-dead extraction: mount it
+      // unverified rather than no-source — Smart Play off means no
+      // other server may be tried, and probe-dead can be false.
+      if (!sourceRef.current) {
+        const dead = selectNextExtractedCandidate(
+          extractedQueueRef.current,
+          failedExtractedUrlsRef.current,
+          { allowDeadLastResort: true },
+        );
+        if (dead) {
+          mountExtractedCandidateRef.current(dead, 'probe-dead-last-resort');
+        }
+      }
+      return;
+    }
+    const batch = raceBatchRef.current;
+    if (batch.length === 0) return;
+    if (terminalWebviewIdsRef.current.size < batch.length) return;
+    const kind = raceKindRef.current;
+    const ids = batch.map((srv) => srv.id);
+    endWebviewRace(true);
+    if (sourceRef.current && kind !== 'reextract') {
+      // Collecting behind a mounted candidate ends quietly; a pending
+      // handoff (manual switch with retained playback) abandons back
+      // to the stream that was playing instead of hanging pending.
+      if (handoff.status === 'pending') abandonReplacement(ids);
+      return;
+    }
+    if (kind === 'hedge' && !awaitingHedgeRef.current && usingRestResolver) {
+      return;
+    }
+    awaitingHedgeRef.current = false;
+    onScrapeError(ids);
+  }, [
+    smartPlayEnabled,
+    endWebviewRace,
+    onScrapeError,
+    usingRestResolver,
+    handoff.status,
+    abandonReplacement,
+  ]);
+  checkRaceExhaustedRef.current = checkRaceExhausted;
   const [streamflixSources, setStreamflixSources] = useState<StreamflixSource[]>(
     [],
   );
@@ -1391,11 +1787,23 @@ export const PlayerScreen = ({
         epoch,
       );
       if (!committed) return;
+      mountedExtractedRef.current = null;
+      // Proven REST mount cancels the hedge: losers are NOT marked raced
+      // (they never got their chance), and any candidate the hedge
+      // already extracted stays queued as io-failover fallback.
+      if (hedgeTimerRef.current) {
+        clearTimeout(hedgeTimerRef.current);
+        hedgeTimerRef.current = null;
+      }
+      if (raceKindRef.current === 'hedge') {
+        endWebviewRace(false);
+        awaitingHedgeRef.current = false;
+      }
       setActiveStreamflixSourceId(resolved.id);
       setExtractorSubtitles(resolved.subtitles ?? []);
       publishHostSource(resolved.uri, resolved.kind, resolved.id);
     },
-    [activeServer, finish, publishHostSource],
+    [activeServer, finish, publishHostSource, endWebviewRace],
   );
 
   // Late-joining web clients read the last source off the room; re-publish
@@ -1651,14 +2059,53 @@ export const PlayerScreen = ({
           : orderedWithLangFallback;
         // Then the failover bookkeeping, unchanged: a candidate that already
         // yielded nothing for this target does not get a second turn.
-        const order = dedupeCandidates(
-          capCatalogCandidates(
-            attempted.filter((s) => !triedStreamflixIdsRef.current.has(s.id)),
+        const order = interleaveExtractorWaves(
+          dedupeCandidates(
+            capCatalogCandidates(
+              attempted.filter((s) => !triedStreamflixIdsRef.current.has(s.id)),
+              picked?.id,
+            ),
             picked?.id,
           ),
+          2,
+          CANDIDATE_CONCURRENCY,
           picked?.id,
         );
         const rankIndexOf = new Map(order.map((c, i) => [c.id, i]));
+        // Parallel hedge (Batch 11B): if no proven candidate mounts
+        // within the grace after listing, race the WebView servers
+        // alongside extraction instead of after it burns ~13s dead
+        // (QA115). Immediate when every listed extractor is
+        // circuit-broken on an anime/movie. An explicit user pick is
+        // never hedged against.
+        if (
+          !usingFlixquest &&
+          smartPlayEnabled &&
+          !scraperDebugEnabled &&
+          !preferredStreamflixSourceId &&
+          order.length > 0
+        ) {
+          const hedgeDelay = webviewHedgeDelayMs({
+            circuitBroken: extractorsCircuitBroken(order, (extractor) =>
+              StreamflixService.isExtractorUnavailable(
+                extractor as StreamflixSource['extractor'],
+              ),
+            ),
+            isAnime: isAnime === true,
+            mediaType: type,
+          });
+          if (hedgeTimerRef.current) clearTimeout(hedgeTimerRef.current);
+          hedgeTimerRef.current = setTimeout(() => {
+            hedgeTimerRef.current = null;
+            if (cancelled || resolvedRef.current || sourceRef.current) return;
+            recordAttempt({
+              server: currentServer.name,
+              outcome: 'webview-hedge-start',
+              detail: `after-listing-${hedgeDelay}ms`,
+            });
+            startWebviewRaceRef.current('hedge');
+          }, hedgeDelay);
+        }
         const probeStatusById = new Map<
           string,
           'ok' | 'uncertain' | 'dead' | 'timeout'
@@ -1837,7 +2284,7 @@ export const PlayerScreen = ({
           ) {
             const outcome = await tryCandidate(
               current,
-              budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+              budgetForExtractor(current.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS),
               true,
             );
             if (outcome === 'stop') return;
@@ -1979,7 +2426,7 @@ export const PlayerScreen = ({
           if (isRequestedOrSameLangDub) {
             const outcome = await tryCandidate(
               current,
-              budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+              budgetForExtractor(current.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS),
               true,
             );
             if (outcome === 'stop') return;
@@ -2003,13 +2450,22 @@ export const PlayerScreen = ({
 
           const batch: StreamflixSource[] = [];
           let end = cursor;
+          // Batch 11A wave cap: at most 2 candidates per extractor in
+          // one racing wave (order is already interleaved, so the cap
+          // boundary is where the next wave starts).
+          const waveExtractorCounts = new Map<string, number>();
           while (
             end < order.length &&
             batch.length < CANDIDATE_CONCURRENCY &&
             !order[end].uri &&
             !timedOutExtractors.has(order[end].extractor) &&
-            !StreamflixService.isExtractorUnavailable(order[end].extractor)
+            !StreamflixService.isExtractorUnavailable(order[end].extractor) &&
+            (waveExtractorCounts.get(order[end].extractor) ?? 0) < 2
           ) {
+            waveExtractorCounts.set(
+              order[end].extractor,
+              (waveExtractorCounts.get(order[end].extractor) ?? 0) + 1,
+            );
             batch.push(order[end]);
             end += 1;
           }
@@ -2185,7 +2641,7 @@ export const PlayerScreen = ({
           : owedAPatientTurn.slice(0, PATIENT_RETRY_CANDIDATES)) {
           const outcome = await tryCandidate(
             candidate,
-            budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS),
+            budgetForExtractor(candidate.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS),
             true,
           );
           if (outcome === 'stop') return;
@@ -2272,6 +2728,10 @@ export const PlayerScreen = ({
     return () => {
       cancelled = true;
       effectController.abort();
+      if (hedgeTimerRef.current) {
+        clearTimeout(hedgeTimerRef.current);
+        hedgeTimerRef.current = null;
+      }
     };
   }, [
     gateAuthorized,
@@ -2304,6 +2764,8 @@ export const PlayerScreen = ({
     beginResolutionChain,
     totalDeadlineExceededNow,
     stopForTotalDeadline,
+    scraperDebugEnabled,
+    resolutionRetryNonce,
   ]);
 
   const handleSelectStreamflixSource = useCallback(
@@ -2317,6 +2779,7 @@ export const PlayerScreen = ({
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
         if (!opts?.failover) {
           resetResolutionChain();
+          seekRecoveryRef.current = null;
           resetTriedStreamflix();
           StreamflixService.resetTransientCaches();
           explicitDubAttemptRef.current = id;
@@ -2632,6 +3095,134 @@ export const PlayerScreen = ({
       // A failure after confirmed playback starts a fresh chain (confirmed
       // playback reset it); a startup failure continues the current one.
       beginResolutionChain();
+
+      // --- Seek-timeout escalation (Batch 11B, QA115 S1E2) ---------------
+      // A large seek on a PLAYING stream timed out in recovery: remount
+      // the same URI at target, then re-extract the same server, before
+      // any full failover — and preserve the playing source as fallback
+      // throughout instead of clearing it into no-servers-left.
+      const seek = seekRecoveryRef.current;
+      const playing = confirmedPlayingRef.current;
+      const seekTarget = seek?.targetSeconds ?? resumeFromSeconds;
+      const seekAction = decideSeekTimeoutRecovery({
+        detail,
+        hadConfirmedPlayback: Boolean(playing),
+        hasPlayingSource: Boolean(playing?.source),
+        attempts: seek?.attempts ?? 0,
+        fromSeconds: seek?.fromSeconds,
+        targetSeconds: seekTarget,
+        msSinceSeekRecovery: seek ? Date.now() - seek.startedAtMs : null,
+      });
+      const preservePlayingFallback = Boolean(
+        playing &&
+          seek &&
+          (seek.attempts > 0 || seekAction !== 'failover'),
+      );
+      if (seek && playing && seekAction !== 'failover') {
+        seek.attempts += 1;
+        seek.startedAtMs = Date.now();
+        committedSourceRef.current = playing.source;
+        retainedSourceRef.current = playing.source;
+        retainedServerIdRef.current = playing.serverId;
+        setEffectiveResumeFrom(seekTarget);
+        if (seekAction === 'remount-same') {
+          recordAttempt({
+            outcome: 'seek-remount-same',
+            detail: `target=${Math.round(seekTarget)}s`,
+          });
+          watchdogKindRef.current = 'seek_recovery';
+          resolvedRef.current = true;
+          setSource(playing.source);
+          setMountSerial((n) => n + 1);
+          setPlaybackRetryNonce((n) => n + 1);
+          return;
+        }
+        recordAttempt({
+          outcome: 'seek-reextract-same-server',
+          detail: `target=${Math.round(seekTarget)}s`,
+        });
+        // Same server earns a fresh extraction: un-burn it for this
+        // chain and drop stale extracted bookkeeping so a re-extracted
+        // identical URL is not deduped away.
+        racedWebviewIdsRef.current.delete(playing.serverId);
+        listedWebviewIdsRef.current.delete(playing.serverId);
+        setTriedServerIds((prev) => {
+          const next = new Set(prev);
+          next.delete(playing.serverId);
+          return next;
+        });
+        mountedExtractedRef.current = null;
+        extractedQueueRef.current = [];
+        endWebviewRace(false);
+        switchToServer(playing.serverId, seekTarget, {
+          reason: 'automatic_failover',
+          retainPlaying: true,
+        });
+        const playingServer = servers.find(
+          (srv) => srv.id === playing.serverId,
+        );
+        if (
+          playingServer &&
+          !isStreamflixServer(playingServer) &&
+          !isFlixQuestServer(playingServer)
+        ) {
+          if (smartPlayEnabled) {
+            startWebviewRace('reextract', playing.serverId);
+          } else {
+            // Single-server scrape renders only on the loader; the
+            // retained playing source stays the abandon-fallback.
+            resolvedRef.current = false;
+            setSource(null);
+          }
+        }
+        setResolutionRetryNonce((n) => n + 1);
+        return;
+      }
+
+      // --- Next extracted candidate (Batch 11B) ---------------------------
+      // Uncertain-probe WebView mount died io: fail over to the NEXT
+      // extracted candidate the race collected, or wait for it, instead
+      // of restarting server selection.
+      const failingExtracted = mountedExtractedRef.current;
+      if (failingExtracted && !preservePlayingFallback) {
+        failedExtractedUrlsRef.current.add(failingExtracted.url);
+        const nextExtracted = selectNextExtractedCandidate(
+          extractedQueueRef.current,
+          failedExtractedUrlsRef.current,
+        );
+        if (nextExtracted) {
+          recordAttempt({
+            server: nextExtracted.serverName,
+            outcome: 'webview-next-extracted',
+            detail: detail ?? reason,
+          });
+          setEffectiveResumeFrom(resumeFromSeconds);
+          if (
+            mountExtractedCandidateRef.current(
+              nextExtracted,
+              'next-after-io',
+            )
+          ) {
+            return;
+          }
+        }
+        if (
+          raceBatchRef.current.length > 0 &&
+          terminalWebviewIdsRef.current.size < raceBatchRef.current.length
+        ) {
+          recordAttempt({
+            outcome: 'webview-await-next-extracted',
+            detail: detail ?? reason,
+          });
+          mountedExtractedRef.current = null;
+          committedSourceRef.current = null;
+          retainedSourceRef.current = null;
+          resolvedRef.current = false;
+          setSource(null);
+          return;
+        }
+      }
+
       if (!usingRestResolver) {
         // WebView winner that mounted then failed/timed out is tried, and
         // its whole race batch stays excluded via racedWebviewIdsRef.
@@ -2671,10 +3262,18 @@ export const PlayerScreen = ({
         (s) => s.id === activeStreamflixSourceId,
       );
       setLastFailure({ label: failing?.name ?? null, reason });
-      // The source that just failed is no longer a rollback candidate: keeping
-      // it would "recover" onto the stream the player just rejected.
-      committedSourceRef.current = null;
-      retainedSourceRef.current = null;
+      if (preservePlayingFallback && playing) {
+        // Seek-origin failure: the playing source stays the rollback
+        // candidate through full failover (abandon restores it).
+        committedSourceRef.current = playing.source;
+        retainedSourceRef.current = playing.source;
+        retainedServerIdRef.current = playing.serverId;
+      } else {
+        // The source that just failed is no longer a rollback candidate:
+        // keeping it would "recover" onto the stream the player rejected.
+        committedSourceRef.current = null;
+        retainedSourceRef.current = null;
+      }
       if (smartPlayEnabled && totalDeadlineExceededNow()) {
         toast.show({
           placement: 'top',
@@ -2688,6 +3287,12 @@ export const PlayerScreen = ({
             </Toast>
           ),
         });
+        if (preservePlayingFallback) {
+          // Past the chain cap with a playing source preserved: keep it
+          // mounted (the user can seek back) instead of no-source.
+          setNoSource(false);
+          return;
+        }
         stopForTotalDeadline(activeServer.name);
         return;
       }
@@ -2734,6 +3339,23 @@ export const PlayerScreen = ({
           return;
         }
       }
+      const queuedExtracted = selectNextExtractedCandidate(
+        extractedQueueRef.current,
+        failedExtractedUrlsRef.current,
+      );
+      if (queuedExtracted && !preservePlayingFallback) {
+        recordAttempt({
+          server: queuedExtracted.serverName,
+          outcome: 'webview-next-extracted',
+          detail: detail ?? reason,
+        });
+        setEffectiveResumeFrom(resumeFromSeconds);
+        if (
+          mountExtractedCandidateRef.current(queuedExtracted, 'next-after-io')
+        ) {
+          return;
+        }
+      }
       const hasNextServer =
         smartPlayEnabled &&
         servers.some(
@@ -2753,7 +3375,11 @@ export const PlayerScreen = ({
           </Toast>
         ),
       });
-      tryNextServer(resumeFromSeconds, [], { clearSource: true });
+      tryNextServer(resumeFromSeconds, [], {
+        // Seek-origin: keep the playing source mounted as fallback while
+        // the next server resolves (race batch renders alongside it).
+        clearSource: !preservePlayingFallback,
+      });
     },
     [
       smartPlayEnabled,
@@ -2777,6 +3403,9 @@ export const PlayerScreen = ({
       beginResolutionChain,
       totalDeadlineExceededNow,
       stopForTotalDeadline,
+      switchToServer,
+      startWebviewRace,
+      endWebviewRace,
     ],
   );
 
@@ -2928,7 +3557,7 @@ export const PlayerScreen = ({
   );
 
   const handlePlaybackRetry = useCallback(
-    (detail: string) => {
+    (detail: string, targetSeconds?: number, fromSeconds?: number) => {
       // In-place recovery (seek rebuild / alternate-type retry): log it
       // and re-arm the watchdog for the rebuilt source, classified so a
       // timeout says seek_recovery_timeout / mid_playback_timeout instead
@@ -2938,15 +3567,44 @@ export const PlayerScreen = ({
         retryDetail: detail,
         hadConfirmedPlayback: playbackConfirmedRef.current,
       });
+      if (watchdogKindRef.current === 'seek_recovery') {
+        const target = targetSeconds ?? effectiveResumeFrom ?? 0;
+        const prev = seekRecoveryRef.current;
+        seekRecoveryRef.current = {
+          targetSeconds: target,
+          fromSeconds,
+          startedAtMs: Date.now(),
+          // A rebuild for the same target continues the escalation
+          // budget; a new seek target starts a fresh one.
+          attempts:
+            prev && Math.abs(prev.targetSeconds - target) < 2
+              ? prev.attempts
+              : 0,
+        };
+        // Watchdog failover must resume at the seek target, not the
+        // stale initial resume position.
+        setEffectiveResumeFrom(target);
+      }
       setPlaybackRetryNonce((n) => n + 1);
     },
-    [recordAttempt],
+    [recordAttempt, effectiveResumeFrom],
   );
 
   const handlePlaybackConfirmed = useCallback(() => {
     recordAttempt({ outcome: 'playing' });
     playbackConfirmedRef.current = true;
     setWatchdogArmed(false);
+    // Snapshot the playing source/server: seek-timeout escalation
+    // remounts/re-extracts THIS and preserves it as fallback. Also ends
+    // any collecting race + clears the extracted queue (stale candidates
+    // must not be used after confirmed playback).
+    if (committedSourceRef.current) {
+      confirmedPlayingRef.current = {
+        source: committedSourceRef.current,
+        serverId:
+          retainedServerIdRef.current ?? activeServerRef.current?.id ?? '',
+      };
+    }
     resetResolutionChain();
     // Remember what actually played this series so the next episode can
     // start from it (ranking boost + session server). Identity only:
@@ -3212,6 +3870,9 @@ export const PlayerScreen = ({
    */
   const handleRetry = useCallback(() => {
     resetResolutionChain();
+    seekRecoveryRef.current = null;
+    confirmedPlayingRef.current = null;
+    mountedExtractedRef.current = null;
     attemptLogRef.current.reset();
     setDiagnosticsCount(0);
     explicitServerPickRef.current = false;
@@ -3267,6 +3928,9 @@ export const PlayerScreen = ({
           : null,
       );
       resetResolutionChain();
+      seekRecoveryRef.current = null;
+      confirmedPlayingRef.current = null;
+      mountedExtractedRef.current = null;
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
@@ -3305,6 +3969,9 @@ export const PlayerScreen = ({
       if (season === nextSeason && episode === nextEpisode) return;
       setSessionServerId(null);
       resetResolutionChain();
+      seekRecoveryRef.current = null;
+      confirmedPlayingRef.current = null;
+      mountedExtractedRef.current = null;
       setTriedServerIds(new Set());
       setTruncatedFailoverCount(0);
       listedCacheRef.current = null;
@@ -3335,6 +4002,9 @@ export const PlayerScreen = ({
 
   const resetPlaybackForParty = useCallback(() => {
     resetResolutionChain();
+    seekRecoveryRef.current = null;
+    confirmedPlayingRef.current = null;
+    mountedExtractedRef.current = null;
     setSessionServerId(null);
     setTriedServerIds(new Set());
     setTruncatedFailoverCount(0);
@@ -3511,126 +4181,86 @@ export const PlayerScreen = ({
     [navigation],
   );
 
-  const webviewBatch = useMemo(() => {
-    if (playingDownloaded || usingRestResolver || waitingForHost || source || noSource) {
-      return [];
-    }
-    if (!smartPlayEnabled || scraperDebugEnabled) {
-      return activeServer.id ? [activeServer] : [];
-    }
-    const candidates = excludeAlreadyRaced(
-      servers.filter(
-        (s) =>
-          !triedServerIds.has(s.id) &&
-          !isStreamflixServer(s) &&
-          !isFlixQuestServer(s),
-      ),
-      racedWebviewIdsRef.current,
-    );
-    const ordered = candidates.some((s) => s.id === activeServer.id)
-      ? [activeServer, ...candidates.filter((s) => s.id !== activeServer.id)]
-      : candidates;
-    return ordered.slice(0, WEBVIEW_RACE_CONCURRENCY);
-  }, [
-    playingDownloaded,
-    usingRestResolver,
-    waitingForHost,
-    source,
-    noSource,
-    smartPlayEnabled,
-    scraperDebugEnabled,
-    activeServer,
-    servers,
-    triedServerIds,
-  ]);
+  // Smart Play races are explicit state (`raceBatch`): they run while
+  // REST resolves (hedge), behind an uncertain mount (collecting), and
+  // alongside a retained playing source (seek re-extract / manual
+  // switch). Debug and Smart-Play-off keep the single chosen server.
+  const webviewBatch =
+    playingDownloaded || waitingForHost || noSource
+      ? []
+      : !smartPlayEnabled || scraperDebugEnabled
+        ? usingRestResolver || source
+          ? []
+          : activeServer.id
+            ? [activeServer]
+            : []
+        : raceBatch;
 
-  const failedWebviewIdsRef = useRef<Set<string>>(new Set());
-  const webviewBatchKey = webviewBatch.map((s) => s.id).join(',');
-  const webviewBatchRef = useRef(webviewBatch);
-  webviewBatchRef.current = webviewBatch;
+  // Start a plain WebView race when the active server is a WebView
+  // server and nothing is resolving/mounted for it yet. A pending
+  // handoff (manual switch / failover with the old stream retained)
+  // races alongside the retained source.
   useEffect(() => {
-    failedWebviewIdsRef.current = new Set();
-    // Only Smart Play race batches are listed/raced; a single explicitly
-    // chosen (or debug/direct) server is not a race and stays re-pickable.
     if (
-      !smartPlayEnabled ||
-      scraperDebugEnabled ||
+      !gateAuthorized ||
       playingDownloaded ||
       usingRestResolver ||
       waitingForHost ||
-      source ||
-      noSource
-    ) {
-      return;
-    }
-    // Record each server entering a race batch once per chain and mark it
-    // raced, so a later batch can never re-race it (QA111). Keyed on the
-    // batch identity string only: callback/object churn must not re-record.
-    for (const srv of webviewBatchRef.current) {
-      if (listedWebviewIdsRef.current.has(srv.id)) continue;
-      listedWebviewIdsRef.current.add(srv.id);
-      racedWebviewIdsRef.current.add(srv.id);
-      beginResolutionChain();
-      recordAttempt({
-        server: srv.name,
-        outcome: 'webview-listed',
-        detail: 'race-batch',
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [webviewBatchKey]);
-
-  // Every untried WebView server already raced (batch excluded them all):
-  // fail over instead of sitting on the loader with nothing scraping.
-  useEffect(() => {
-    if (
-      playingDownloaded ||
-      usingRestResolver ||
-      waitingForHost ||
-      source ||
       noSource ||
       !smartPlayEnabled ||
       scraperDebugEnabled ||
-      webviewBatch.length > 0 ||
-      !activeServer.id
+      raceBatch.length > 0 ||
+      !activeServer.id ||
+      isStreamflixServer(activeServer) ||
+      isFlixQuestServer(activeServer)
     ) {
       return;
     }
-    const hasUntriedWebview = servers.some(
-      (srv) =>
-        !triedServerIds.has(srv.id) &&
-        !isStreamflixServer(srv) &&
-        !isFlixQuestServer(srv),
-    );
-    if (!hasUntriedWebview) return;
-    onScrapeErrorRef.current([...racedWebviewIdsRef.current]);
+    if (source && handoff.status !== 'pending') return;
+    if (!startWebviewRace('webview')) {
+      // Every WebView server already raced/tried this chain: fail over
+      // instead of sitting on the loader with nothing scraping.
+      onScrapeErrorRef.current([...racedWebviewIdsRef.current]);
+    }
   }, [
+    gateAuthorized,
     playingDownloaded,
     usingRestResolver,
     waitingForHost,
-    source,
     noSource,
     smartPlayEnabled,
     scraperDebugEnabled,
-    webviewBatch.length,
-    activeServer.id,
-    servers,
-    triedServerIds,
+    raceBatch.length,
+    activeServer,
+    source,
+    handoff.status,
+    startWebviewRace,
+    resolutionRetryNonce,
   ]);
 
   const handleBatchScrapeError = useCallback(
     (serverId: string) => {
-      if (failedWebviewIdsRef.current.has(serverId)) return;
-      failedWebviewIdsRef.current.add(serverId);
+      if (terminalWebviewIdsRef.current.has(serverId)) return;
+      terminalWebviewIdsRef.current.add(serverId);
       racedWebviewIdsRef.current.add(serverId);
       recordAttempt({
         server: servers.find((srv) => srv.id === serverId)?.name ?? serverId,
         outcome: 'webview-scrape-error',
       });
-      if (failedWebviewIdsRef.current.size < webviewBatch.length) return;
-      onScrapeError(webviewBatch.map((s) => s.id));
+      if (!smartPlayEnabled || scraperDebugEnabled) {
+        onScrapeError([serverId]);
+        return;
+      }
+      checkRaceExhausted();
     },
-    [webviewBatch, onScrapeError, recordAttempt, servers],
+    [
+      smartPlayEnabled,
+      scraperDebugEnabled,
+      onScrapeError,
+      recordAttempt,
+      servers,
+      checkRaceExhausted,
+    ],
   );
 
   /**
@@ -3663,6 +4293,44 @@ export const PlayerScreen = ({
     };
   }, [configuredServer.id, servers, handoff, playbackConfirmed]);
 
+  // Hidden scrapers render in BOTH branches: loader (race/hedge) and
+  // alongside PlayerCore (collecting behind an uncertain mount, seek
+  // re-extract, pending handoff). They are muted + opacity-0.
+  const needsImdbForWebview = webviewBatch.some((srv) => {
+    const pattern = type === 'tv' ? srv.tvUrlPattern : srv.movieUrlPattern;
+    return Boolean(pattern?.includes('{imdbId}'));
+  });
+  const webviewReady = !needsImdbForWebview || imdbSettled;
+  const webviewTimeoutFor = (srv: typeof activeServer) =>
+    smartPlayEnabled && !scraperDebugEnabled
+      ? srv.scraperTimeoutSeconds === 0
+        ? 0
+        : Math.min(
+            srv.scraperTimeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS,
+            SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS,
+          )
+      : srv.scraperTimeoutSeconds;
+  const webviewScrapers =
+    webviewReady &&
+    webviewBatch.map((srv) => (
+      <WebViewScraper
+        key={srv.id}
+        server={srv}
+        tmdbId={item.id}
+        imdbId={imdbId}
+        type={type}
+        season={season}
+        episode={episode}
+        title={getTitle(item)}
+        onDataExtracted={(data) => onExtracted(data, srv)}
+        onError={() => handleBatchScrapeError(srv.id)}
+        debug={scraperDebugEnabled}
+        muted={!scraperDebugEnabled}
+        autoTap={!scraperDebugEnabled}
+        timeoutSeconds={webviewTimeoutFor(srv)}
+      />
+    ));
+
   if (!gateAuthorized) {
     return (
       <Box className="flex-1 bg-black">
@@ -3673,6 +4341,7 @@ export const PlayerScreen = ({
 
   if (source) {
     return (
+      <Box className="flex-1 bg-black">
       <PlayerCore
         // Keyed on the committed-source serial only. The old key included the
         // active server and source ids, so *starting* a switch remounted the
@@ -3756,6 +4425,8 @@ export const PlayerScreen = ({
         isLocalDownload={playingDownloaded}
         onPlayRecommendation={handlePlayRecommendation}
       />
+      {webviewScrapers}
+      </Box>
     );
   }
 
@@ -3862,46 +4533,10 @@ export const PlayerScreen = ({
   // resolver debug switch is explicitly on in Settings > Playback. Normal use
   // gets the clean full-screen state below, where no provider name can appear.
   const devRailVisible = scraperDebugEnabled && !playingDownloaded;
-  const needsImdbForWebview = webviewBatch.some((srv) => {
-    const pattern = type === 'tv' ? srv.tvUrlPattern : srv.movieUrlPattern;
-    return Boolean(pattern?.includes('{imdbId}'));
-  });
-  const webviewReady = !needsImdbForWebview || imdbSettled;
-  const webviewTimeoutFor = (srv: typeof activeServer) =>
-    smartPlayEnabled && !scraperDebugEnabled
-      ? srv.scraperTimeoutSeconds === 0
-        ? 0
-        : Math.min(
-            srv.scraperTimeoutSeconds ?? DEFAULT_SCRAPER_TIMEOUT_SECONDS,
-            SMART_PLAY_WEBVIEW_TIMEOUT_SECONDS,
-          )
-      : srv.scraperTimeoutSeconds;
-
   return (
     <Box className="flex-1 bg-black">
       <StatusBar hidden />
-      {webviewReady &&
-        webviewBatch.map((srv) => (
-          <WebViewScraper
-            key={srv.id}
-            server={srv}
-            tmdbId={item.id}
-            imdbId={imdbId}
-            type={type}
-            season={season}
-            episode={episode}
-            // Use the raw item title (not the episode-suffixed display `title`
-            // state) so servers with a `{slug}` in their URL pattern always
-            // slugify the show/movie name, not "Show — Episode Name".
-            title={getTitle(item)}
-            onDataExtracted={(data) => onExtracted(data, srv)}
-            onError={() => handleBatchScrapeError(srv.id)}
-            debug={scraperDebugEnabled}
-            muted={!scraperDebugEnabled}
-            autoTap={!scraperDebugEnabled}
-            timeoutSeconds={webviewTimeoutFor(srv)}
-          />
-        ))}
+      {webviewScrapers}
       {scraperDebugEnabled && !usingRestResolver ? (
         // Debug: keep the WebView visible/interactive — once a stream is
         // found we deliberately keep showing it (see `onExtracted`) instead

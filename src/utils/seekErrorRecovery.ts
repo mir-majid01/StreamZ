@@ -43,11 +43,30 @@ export const SEEK_RECOVERY_ERROR_GRACE_MS = 2_000;
 export interface LastSeek {
   /** Clamped seek target, seconds. */
   targetSeconds: number;
+  /** Playhead before the seek, seconds; absent on older call sites. */
+  fromSeconds?: number;
   /** Wall-clock ms when the seek was committed. */
   atMs: number;
   /** Whether real progress had been observed before this seek. */
   hadPriorProgress: boolean;
 }
+
+/**
+ * A seek this far jumps outside any buffered window, so the rebuild has
+ * to range-fetch / segment-fetch from cold — the QA115 shape (seeks to
+ * 115s/179s recovered in place; the 526s seek timed out and the whole
+ * playing source was thrown away). Small seeks stay on the existing
+ * in-place recovery + failover path.
+ */
+export const LARGE_SEEK_DELTA_SECONDS = 60;
+
+export const isLargeSeek = (
+  fromSeconds: number | null | undefined,
+  targetSeconds: number,
+): boolean =>
+  fromSeconds != null &&
+  Number.isFinite(fromSeconds) &&
+  Math.abs(targetSeconds - fromSeconds) >= LARGE_SEEK_DELTA_SECONDS;
 
 export type SeekRecoveryReason =
   | 'recover'
@@ -143,3 +162,83 @@ export const seekRecoveryDiagnosticDetail = (
   `seek-recovery kind=${errorKind} target=${Math.round(
     Math.max(0, targetSeconds),
   )}s`;
+
+/**
+ * Screen-level escalation after the in-place seek rebuild itself times
+ * out / io-errors (Batch 11B, QA115 S1E2).
+ *
+ * The old path treated `seek_recovery_timeout` like a startup failure:
+ * retained/committed source cleared, full server failover, every
+ * WebView scrape-error, `no-servers-left` — a stream that had been
+ * PLAYING was lost because one far seek could not fetch in time.
+ *
+ * Escalation, bounded so it cannot loop:
+ *   1. `remount-same` — remount the SAME URI at the seek target (fresh
+ *      native pipeline + startPosition; the in-place setSource rebuild
+ *      may have wedged on the old pipeline's range request).
+ *   2. `reextract-same-server` — re-resolve the same server for a fresh
+ *      signed URL (the old one may have expired / be range-hostile),
+ *      keeping the playing source mounted as the fallback throughout.
+ *   3. `failover` — only then the existing server failover, still with
+ *      the playing source preserved as the abandon-fallback.
+ *
+ * Eligibility is narrow: playback had CONFIRMED before the seek, a
+ * playing source exists to preserve, Smart Play is on (off means the
+ * user pinned this server — remount/reextract of the same server is
+ * still same-server, so it stays allowed), and the seek was large —
+ * or its delta is unknown but the failure detail is explicitly a
+ * seek-recovery timeout (older PlayerCore builds did not report the
+ * from-position; a seek-recovery timeout by construction follows a
+ * seek on a playing stream).
+ */
+export type SeekTimeoutAction =
+  | 'remount-same'
+  | 'reextract-same-server'
+  | 'failover';
+
+export const MAX_SEEK_TIMEOUT_ESCALATIONS = 2;
+
+export const isSeekRecoveryFailureDetail = (
+  detail: string | null | undefined,
+): boolean =>
+  Boolean(
+    detail &&
+      /seek_recovery_timeout|seek-recovery-watchdog|seek-recovery kind=/i.test(
+        detail,
+      ),
+  );
+
+export const decideSeekTimeoutRecovery = (input: {
+  detail?: string | null;
+  /** Playback had confirmed (real load/progress) before the seek. */
+  hadConfirmedPlayback: boolean;
+  /** A previously-playing source is retained to remount/preserve. */
+  hasPlayingSource: boolean;
+  /** Escalations already spent for this seek target. */
+  attempts: number;
+  fromSeconds?: number | null;
+  targetSeconds: number;
+  /** Ms since the seek-recovery rebuild started; stall failovers carry
+   * no seek detail, so recency is their only link to the seek. */
+  msSinceSeekRecovery?: number | null;
+}): SeekTimeoutAction => {
+  if (!input.hadConfirmedPlayback || !input.hasPlayingSource) {
+    return 'failover';
+  }
+  const seekShaped =
+    isSeekRecoveryFailureDetail(input.detail) ||
+    (input.msSinceSeekRecovery != null &&
+      input.msSinceSeekRecovery >= 0 &&
+      input.msSinceSeekRecovery <= 45_000);
+  if (!seekShaped) return 'failover';
+  const large =
+    isLargeSeek(input.fromSeconds, input.targetSeconds) ||
+    // Unknown delta + explicit seek-recovery timeout: eligible (above).
+    (input.fromSeconds == null && isSeekRecoveryFailureDetail(input.detail));
+  if (!large) return 'failover';
+  if (input.attempts <= 0) return 'remount-same';
+  if (input.attempts < MAX_SEEK_TIMEOUT_ESCALATIONS) {
+    return 'reextract-same-server';
+  }
+  return 'failover';
+};

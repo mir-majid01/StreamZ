@@ -571,12 +571,11 @@ describe('first-contact deadline', () => {
     const source = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(source).toContain('listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));');
     expect(source).toContain('listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));');
-    // First candidate attempt is extractor-aware (Batch 5): Tooniboy gets
-    // its patient budget up front, everyone else the first-contact budget
-    // via budgetForExtractor's fallback to budgetForAttempt(0, ...).
+    // First candidate attempt is extractor-aware; Batch 11A dropped
+    // Tooniboy's 12s patient budget (deterministic URL + no_embed cache).
     expect(source).toContain('budgetForExtractor(');
     expect(source).toContain('candidate.extractor');
-    expect(source).toContain('budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS)');
+    expect(source).toContain('budgetForExtractor(candidate.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS)'); // Batch11A patient turn is extractor-aware (Tooniboy capped)
     // The listing is replayed only when our own deadline is what failed, so an
     // error a host actually answered with still fails over at the server level.
     const listing = source.slice(
