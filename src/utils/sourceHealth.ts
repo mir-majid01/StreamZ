@@ -34,12 +34,28 @@ export const HEALTH_EWMA_ALPHA = 0.25;
 /** Consecutive hard failures that open the breaker. */
 export const BREAKER_FAILURE_THRESHOLD = 3;
 
-/** Cooldown per breaker level: 2 → 10 → 30 → 60 min, then capped. */
+/**
+ * Cooldown per breaker level: 2 → 10 → 30 → 60 min → 6 h → 24 h → 3 d → 7 d.
+ *
+ * The long tail is a long-term-stability measure, not impatience: free
+ * sources die for weeks (DNS pulled, domain rotated, API retired — the
+ * 2026-12-22 census found five main extractors dead). A source that keeps
+ * hard-failing through an hour of cooldowns is almost certainly one of
+ * those, and re-probing it every hour re-pays its timeout on every play
+ * for every user. Escalating to days means a dead host costs a title one
+ * early-wave slot a week instead of hourly; a single success at any point
+ * still resets the ladder to closed, so a revived provider is adopted the
+ * first time it answers.
+ */
 export const BREAKER_COOLDOWNS_MS: readonly number[] = [
   2 * 60_000,
   10 * 60_000,
   30 * 60_000,
   60 * 60_000,
+  6 * 60 * 60_000,
+  24 * 60 * 60_000,
+  3 * 24 * 60 * 60_000,
+  7 * 24 * 60 * 60_000,
 ];
 
 /** Ranking points for a circuit-open source (demote, never exclude). */
