@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#050505" />
+  <title>StreamZ Admin</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Unlock screen -->
+  <main id="lockScreen" class="lock-screen">
+    <div class="lock-card">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <div>
+          <h1>StreamZ Admin</h1>
+          <p class="muted">Operator console for the StreamZ Cloudflare Worker</p>
+        </div>
+      </div>
+
+      <form id="unlockForm" autocomplete="off">
+        <label>
+          Worker Base URL (optional)
+          <input id="lockBaseUrl" type="text" inputmode="url" spellcheck="false" placeholder="Leave empty for this origin, or enter https://… or /api" />
+        </label>
+        <label>
+          Admin Secret
+          <div class="input-row">
+            <input id="lockSecret" type="password" placeholder="WORKER_ADMIN_SECRET" autocomplete="current-password" />
+            <button id="lockToggleSecret" type="button" class="secondary">Show</button>
+          </div>
+        </label>
+        <button id="unlockBtn" type="submit" class="primary">Unlock</button>
+        <div id="lockOut" class="status" role="status"></div>
+      </form>
+
+      <p class="hint">
+        The secret is kept in <strong>sessionStorage</strong> only and cleared when this tab closes.
+        The Worker base URL is remembered on this device.
+      </p>
+    </div>
+  </main>
+
+  <!-- App shell -->
+  <div id="appShell" hidden>
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <span>StreamZ Admin</span>
+      </div>
+
+      <nav id="nav" aria-label="Sections">
+        <button type="button" class="nav-item" data-panel="overview">Overview</button>
+        <button type="button" class="nav-item" data-panel="maintenance">Maintenance</button>
+        <button type="button" class="nav-item" data-panel="broadcast">Broadcast</button>
+        <button type="button" class="nav-item" data-panel="cron">Checks &amp; Cron</button>
+        <button type="button" class="nav-item" data-panel="release">Release Policy</button>
+        <button type="button" class="nav-item" data-panel="freekey">Free Key</button>
+        <button type="button" class="nav-item" data-panel="vip">VIP</button>
+        <button type="button" class="nav-item" data-panel="integrity">Play Integrity</button>
+        <button type="button" class="nav-item" data-panel="telegram">Telegram</button>
+        <button type="button" class="nav-item" data-panel="ai">AI Config</button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <span id="lockBadge" class="badge locked">Locked</span>
+        <button id="lockBtn" type="button" class="secondary small">Lock</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <h2 id="panelTitle">Overview</h2>
+        <div class="topbar-actions">
+          <span id="baseUrlLabel" class="muted small"></span>
+          <button id="refreshBtn" type="button" class="secondary small">Refresh</button>
+        </div>
+      </header>
+
+      <main id="panels" class="panels">
+
+        <!-- Overview -->
+        <section class="panel" data-panel="overview" hidden>
+          <div class="card">
+            <h3>Worker Status</h3>
+            <div id="ovStats" class="grid-stats"></div>
+            <div id="ovOut" class="status" role="status"></div>
+          </div>
+        </section>
+
+        <!-- Maintenance -->
+        <section class="panel" data-panel="maintenance" hidden>
+          <div class="card">
+            <h3>Maintenance Mode</h3>
+            <p class="hint">
+              Publishes Firestore <strong>maintenancePolicy/latest</strong>, which every device reads
+              before it may open. Enabling blocks every user and pushes an all-user notification.
+            </p>
+
+            <div id="mpStats" class="grid-stats"></div>
+
+            <div class="row">
+              <label>
+                Maintenance Switch
+                <select id="mpEnabled">
+                  <option value="false">Disabled — app open</option>
+                  <option value="true">Enabled — all devices blocked</option>
+                </select>
+              </label>
+            </div>
+
+            <label>
+              Message to users
+              <textarea id="mpMessage" rows="4" maxlength="500" placeholder="StreamZ is being updated and will be back shortly. Thanks for your patience."></textarea>
+              <small id="mpMessageCount" class="muted"></small>
+            </label>
+
+            <div class="row">
+              <label>
+                Starts At (optional)
+                <input id="mpStartsAt" type="datetime-local" />
+              </label>
+              <label>
+                Ends At (optional)
+                <input id="mpEndsAt" type="datetime-local" />
+              </label>
+            </div>
+
+            <div class="actions">
+              <button id="mpSaveBtn" type="button" class="primary">Save Policy</button>
+              <button id="mpRefreshBtn" type="button" class="secondary">Refresh</button>
+              <button id="mpEnableNowBtn" type="button" class="danger">Enable Now</button>
+              <button id="mpDisableNowBtn" type="button" class="secondary">Disable Now</button>
+            </div>
+            <div id="mpOut" class="status" role="status"></div>
+          </div>
+        </section>
+
+        <!-- Broadcast -->
+        <section class="panel" data-panel="broadcast" hidden>
+          <div class="card">
+            <h3>Send Push Notification</h3>
+            <p class="hint">
+              Sends an FCM topic notification through the Worker. <code>streamz-users</code> reaches
+              every normal device.
+            </p>
+            <div class="row">
+              <label>
+                Target
+                <select id="bcTarget">
+                  <option value="streamz-users">streamz-users (all users)</option>
+                  <option value="keys-stock">keys-stock (staff)</option>
+                  <option value="expirations">expirations (staff)</option>
+                  <option value="abuse-signals">abuse-signals (staff)</option>
+                  <option value="all-admin">all-admin (all staff topics)</option>
+                </select>
+              </label>
+              <label>
+                Title
+                <input id="bcTitle" type="text" maxlength="120" placeholder="Notification title" />
+              </label>
+            </div>
+            <label>
+              Body
+              <textarea id="bcBody" rows="3" maxlength="500" placeholder="Notification message"></textarea>
+            </label>
+            <label>
+              Data (JSON, optional)
+              <input id="bcData" type="text" placeholder='{"screen":"Home"}' />
+            </label>
+            <label class="check">
+              <input id="bcDryRun" type="checkbox" /> Dry run (validate without sending)
+            </label>
+            <div class="actions">
+              <button id="bcSendBtn" type="button" class="primary">Send</button>
+            </div>
+            <div id="bcOut" class="status" role="status"></div>
+            <div id="bcResults" class="grid-stats"></div>
+          </div>
+        </section>
+
+        <!-- Cron -->
+        <section class="panel" data-panel="cron" hidden>
+          <div class="card">
+            <h3>Checks &amp; Cron</h3>
+            <p class="hint">
+              Runs the Worker's scheduled checks (stock threshold, expiring keys, abuse signals,
+              release announcements). A dry run reports what would happen without sending anything.
+            </p>
+            <div class="actions">
+              <button id="cronDryBtn" type="button" class="primary">Run Dry Run</button>
+              <button id="cronRunBtn" type="button" class="danger">Run For Real</button>
+              <button id="cronForceBtn" type="button" class="secondary">Force Run</button>
+            </div>
+            <div id="cronOut" class="status" role="status"></div>
+            <div id="cronStats" class="grid-stats"></div>
+          </div>
+        </section>
+
+        <!-- Release policy -->
+        <section class="panel" data-panel="release" hidden>
+          <div class="card">
+            <h3>App Release Policy</h3>
+            <p class="hint">
+              Syncs Firestore <strong>releasePolicy/latest</strong> from the latest GitHub release.
+            </p>
+            <div id="rpStats" class="grid-stats"></div>
+
+            <div class="row">
+              <label>
+                Update Enforcement
+                <select id="rpMandatory">
+                  <option value="false">Optional — keep current minimum</option>
+                  <option value="true">Mandatory — force update to latest</option>
+                </select>
+              </label>
+              <label>
+                Auto-Broadcast Safeguard
+                <select id="rpMarkAnnounced">
+                  <option value="true">Mark as announced</option>
+                  <option value="false">Allow cron push broadcast</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="actions">
+              <button id="rpSyncBtn" type="button" class="primary">Sync from GitHub</button>
+              <button id="rpRefreshBtn" type="button" class="secondary">Refresh</button>
+            </div>
+            <div id="rpOut" class="status" role="status"></div>
+          </div>
+        </section>
+
+        <!-- Free key -->
+        <section class="panel" data-panel="freekey" hidden>
+          <div class="card">
+            <h3>Free 24h Key</h3>
+            <div class="row">
+              <label>
+                Enabled
+                <select id="fkEnabled">
+                  <option value="false">Paused</option>
+                  <option value="true">Enabled</option>
+                </select>
+              </label>
+              <label>
+                Shortener URL
+                <input id="fkShortenerUrl" type="url" placeholder="https://linksterr.com/r/..." />
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                API Endpoint Template (optional)
+                <input id="fkApiTemplate" type="url" placeholder="https://..." />
+              </label>
+              <label>
+                API Key (leave blank to keep)
+                <input id="fkApiKey" type="password" autocomplete="off" />
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                Duration (hours, 1–24)
+                <input id="fkDurationHours" type="number" min="1" max="24" />
+              </label>
+              <label>
+                Cooldown (hours)
+                <input id="fkCooldownHours" type="number" min="0" max="168" />
+              </label>
+              <label>
+                Min Wait (seconds)
+                <input id="fkMinWaitSec" type="number" min="0" max="300" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="fkSaveBtn" type="button" class="primary">Save Config</button>
+              <button id="fkClearApiBtn" type="button" class="secondary">Clear API Key</button>
+              <button id="fkRefreshBtn" type="button" class="secondary">Refresh</button>
+            </div>
+            <div id="fkOut" class="status" role="status"></div>
+            <div id="fkStats" class="grid-stats"></div>
+            <h4>Recent Keys</h4>
+            <div id="fkKeysList" class="list"></div>
+            <h4>Recent Sessions</h4>
+            <div id="fkSessionsList" class="list"></div>
+          </div>
+        </section>
+
+        <!-- VIP -->
+        <section class="panel" data-panel="vip" hidden>
+          <div class="card">
+            <h3>VIP Catalog</h3>
+            <div class="row">
+              <label>
+                Playlist URL
+                <input id="vipPlaylistUrl" type="url" placeholder="https://..." />
+              </label>
+              <label>
+                Title
+                <input id="vipPlaylistTitle" type="text" placeholder="VIP Streams" />
+              </label>
+              <label>
+                Enabled
+                <select id="vipPlaylistEnabled">
+                  <option value="false">Disabled</option>
+                  <option value="true">Enabled</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                Telegram Channels (one per line)
+                <textarea id="vipTelegramChannels" rows="3"></textarea>
+              </label>
+              <label>
+                Terabox Links (one per line)
+                <textarea id="vipTeraboxLinks" rows="3"></textarea>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="vipSaveCatalogBtn" type="button" class="primary">Save Catalog</button>
+              <button id="vipRefreshBtn" type="button" class="secondary">Refresh</button>
+            </div>
+            <div id="vipOut" class="status" role="status"></div>
+          </div>
+
+          <div class="card">
+            <h3>VIP Keys</h3>
+            <div class="row">
+              <label>
+                Count (1–50)
+                <input id="vipCount" type="number" min="1" max="50" value="1" />
+              </label>
+              <label>
+                Duration (days)
+                <input id="vipDurationDays" type="number" min="1" max="3650" value="30" />
+              </label>
+              <label>
+                Batch Label
+                <input id="vipBatchLabel" type="text" placeholder="e.g. promo-dec" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="vipGenerateBtn" type="button" class="primary">Generate Keys</button>
+            </div>
+            <div id="vipGenOut" class="status" role="status"></div>
+            <div id="vipMintedList" class="list"></div>
+            <h4>Existing Keys</h4>
+            <div id="vipKeysList" class="list"></div>
+          </div>
+        </section>
+
+        <!-- Play Integrity -->
+        <section class="panel" data-panel="integrity" hidden>
+          <div class="card">
+            <h3>Play Integrity</h3>
+            <div class="row">
+              <label>
+                Mode
+                <select id="piMode">
+                  <option value="off">Off</option>
+                  <option value="monitor">Monitor</option>
+                  <option value="enforce">Enforce</option>
+                </select>
+              </label>
+              <label>
+                Cloud Project Number
+                <input id="piProjectNumber" type="text" />
+              </label>
+              <label>
+                Expected Package Name
+                <input id="piPackage" type="text" />
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                Require Device Integrity
+                <select id="piStrictDevice">
+                  <option value="false">No</option>
+                  <option value="true">Yes</option>
+                </select>
+              </label>
+              <label>
+                Allowed Cert SHA-256 (hex, optional)
+                <input id="piCerts" type="text" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="piSaveBtn" type="button" class="primary">Save Config</button>
+              <button id="piRefreshBtn" type="button" class="secondary">Refresh</button>
+            </div>
+            <div id="piOut" class="status" role="status"></div>
+            <div id="piStats" class="grid-stats"></div>
+            <h4>Recent Checks</h4>
+            <div id="piEventsList" class="list"></div>
+          </div>
+        </section>
+
+        <!-- Telegram -->
+        <section class="panel" data-panel="telegram" hidden>
+          <div class="card">
+            <h3>Telegram Growth Bot</h3>
+            <p class="hint">
+              Publishing also requires <strong>TELEGRAM_PUBLISHING_ENABLED=true</strong> in the Worker.
+            </p>
+            <div class="row">
+              <label>
+                Channel (@username or -100… ID)
+                <input id="tgChannelId" type="text" placeholder="@YourChannel" />
+              </label>
+              <label>
+                Enabled
+                <select id="tgEnabled">
+                  <option value="false">Paused</option>
+                  <option value="true">Enabled</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                Weekly Plan
+                <select id="tgWeekly">
+                  <option value="false">Off</option>
+                  <option value="true">On</option>
+                </select>
+              </label>
+              <label>
+                Announce Current Release on First Run
+                <select id="tgAnnounceFirst">
+                  <option value="false">No</option>
+                  <option value="true">Yes</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label>
+                Max Posts / Day
+                <input id="tgMaxPerDay" type="number" min="1" max="10" />
+              </label>
+              <label>
+                Minimum Gap (hours)
+                <input id="tgMinGap" type="number" min="0" max="72" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="tgSaveConfigBtn" type="button" class="primary">Save Config</button>
+              <button id="tgRefreshBtn" type="button" class="secondary">Refresh</button>
+              <button id="tgSetupWebhookBtn" type="button" class="secondary">Setup Webhook</button>
+              <button id="tgCommandsBtn" type="button" class="secondary">Set Commands</button>
+              <button id="tgTestBtn" type="button" class="secondary">Test Post</button>
+              <button id="tgDryRunBtn" type="button" class="secondary">Run Dry Run</button>
+              <button id="tgRunBtn" type="button" class="danger">Run For Real</button>
+            </div>
+            <div id="tgOut" class="status" role="status"></div>
+            <div id="tgStats" class="grid-stats"></div>
+          </div>
+
+          <div class="card">
+            <h3>Schedule a Post</h3>
+            <label>
+              Post Text (min 10 characters)
+              <textarea id="tgPostText" rows="4" maxlength="1024"></textarea>
+            </label>
+            <div class="row">
+              <label>
+                Scheduled At (optional)
+                <input id="tgPostSchedule" type="datetime-local" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="tgAddPostBtn" type="button" class="primary">Schedule / Add Post</button>
+            </div>
+            <div id="tgPostOut" class="status" role="status"></div>
+            <h4>Posts</h4>
+            <div id="tgPostsList" class="list"></div>
+          </div>
+        </section>
+
+        <!-- AI config -->
+        <section class="panel" data-panel="ai" hidden>
+          <div class="card">
+            <h3>AI Configuration</h3>
+            <div id="aiStats" class="grid-stats"></div>
+            <div class="row">
+              <label>
+                Default Model
+                <select id="aiModel"></select>
+              </label>
+              <label>
+                NVIDIA API Key (leave blank to keep)
+                <input id="aiApiKey" type="password" autocomplete="off" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="aiSaveBtn" type="button" class="primary">Save</button>
+              <button id="aiRefreshBtn" type="button" class="secondary">Refresh</button>
+            </div>
+            <div id="aiOut" class="status" role="status"></div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
