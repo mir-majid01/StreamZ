@@ -1119,7 +1119,28 @@ const VIDZEE_SERVERS = [
   { name: 'Malayalam', index: 13, language: 'Malayalam' },
 ] as const;
 
-const VIDZEE_DELISTED = true;
+/**
+ * Batch 14 census (live probe, 2026-12-22): these API listers are dead or
+ * blocked from the networks this app runs on, so listing them only spends
+ * the first-contact budget walking corpses. Evidence per id:
+ *   meowtv  — api.meowtv.ru connection-reset; meowtv.wtf DNS-gone
+ *   videasy — api.videasy.net 404 on every endpoint shape
+ *   vidzee  — core/player.vidzee.wtf endpoints 404
+ *   hexa    — cap.hexa.su challenge answers 403 Blocked
+ *   vidlink — vidlink.pro/api 403 Cloudflare (the WebView VidLink server
+ *             stays listed; only the JSON extractor is dead)
+ * Delisted like the catalog canary: extractor code and priors stay so legacy
+ * stubs still resolve, and re-listing is removing the id from this set.
+ */
+export const DELISTED_EXTRACTORS: ReadonlySet<string> = new Set([
+  'meowtv',
+  'videasy',
+  'vidzee',
+  'hexa',
+  'vidlink',
+]);
+
+const VIDZEE_DELISTED = DELISTED_EXTRACTORS.has('vidzee');
 const listVidzee = (req: StreamflixResolveRequest): StreamflixSource[] => {
   const tmdbId = Number(req.tmdbId);
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) return [];
@@ -3015,8 +3036,22 @@ const listSources = async (
   // (qa-2 diagnostics) before any candidate was even tried.
   const listers = [
     safeList('vidrock', () => listVidrock(req, signal), signal),
-    safeList('hexa', () => listHexa(req, signal), signal),
-    safeList('vidlink', () => listVidlinkApi(req, signal), signal),
+    safeList(
+      'hexa',
+      () =>
+        DELISTED_EXTRACTORS.has('hexa')
+          ? Promise.resolve([] as StreamflixSource[])
+          : listHexa(req, signal),
+      signal,
+    ),
+    safeList(
+      'vidlink',
+      () =>
+        DELISTED_EXTRACTORS.has('vidlink')
+          ? Promise.resolve([] as StreamflixSource[])
+          : listVidlinkApi(req, signal),
+      signal,
+    ),
   ];
   const LISTING_HARD_CAP_MS = 4_500;
   const listingStartedAt = Date.now();
@@ -3058,8 +3093,14 @@ const listSources = async (
     throw err;
   }
   const [vidrock, hexa, vidlink] = results;
-  const meowtv = isExtractorUnavailable('meowtv') ? [] : listMeowTv(req);
-  const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
+  const meowtv =
+    DELISTED_EXTRACTORS.has('meowtv') || isExtractorUnavailable('meowtv')
+      ? []
+      : listMeowTv(req);
+  const videasy =
+    DELISTED_EXTRACTORS.has('videasy') || isExtractorUnavailable('videasy')
+      ? []
+      : listVideasy(req);
   // Batch 11A: Vidzee delisted (key endpoint dead, 13 stubs flooded every
   // wave). Extractor code retained for a possible canary re-list.
   const vidzee: StreamflixSource[] = VIDZEE_DELISTED

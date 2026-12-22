@@ -453,6 +453,18 @@ describe('StreamflixService resilience and negative caching', () => {
     }
   });
 
+  it('adds the Batch 14 census replacement WebView servers as built-ins', () => {
+    const serversHook = readFileSync(resolve(ROOT, 'src/hooks/useServers.tsx'), 'utf8');
+    for (const id of ['vidsrc-sh', 'vidsrc-pm', '2embed']) {
+      const block = serversHook.slice(serversHook.indexOf(`id: '${id}'`));
+      const entry = block.slice(0, block.indexOf('},'));
+      expect(entry).toContain("builtIn: true");
+      expect(entry).toContain('embed/movie/{tmdbId}');
+      expect(entry).toContain('embed/tv/{tmdbId}/{season}/{episode}');
+    }
+    expect(serversHook).toContain("['vidsrc-sh', 7]");
+  });
+
   it('keeps automatic failover session-scoped without overwriting the saved server', () => {
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('if (opts?.persist) setActive(id);');
@@ -467,7 +479,7 @@ describe('StreamflixService resilience and negative caching', () => {
     expect(player).not.toContain('WEBVIEW_RACE_CONCURRENCY = 6');
   });
 
-  it('resolves Hexa and VidLink direct sources even when Vidrock fails', async () => {
+  it('delists census-dead API extractors even when their endpoints answer, but legacy stubs still resolve (Batch 14)', async () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('vidrock.net')) {
@@ -517,9 +529,18 @@ describe('StreamflixService resilience and negative caching', () => {
       mediaType: 'movie',
       title: 'Fight Club',
     });
-    expect(sources.some((s) => s.extractor === 'hexa' && s.uri.includes('cdn.hexa.example'))).toBe(true);
-    expect(sources.some((s) => s.extractor === 'vidlink' && s.uri.includes('cdn.vidlink.example'))).toBe(true);
-    expect(sources.some((s) => s.extractor === 'meowtv')).toBe(true);
+    // Batch 14 census: these API listers are dead or blocked in the wild
+    // (MeowTV DNS-gone, Videasy/Vidzee 404, Hexa 403 Blocked, VidLink API
+    // Cloudflare-403), so they are delisted from listing even though every
+    // mock here answers successfully. The WebView VidLink server is a
+    // separate, still-alive surface.
+    expect(sources.some((s) => s.extractor === 'hexa')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'vidlink')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'meowtv')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'videasy')).toBe(false);
+    // Canary revival path: extractor code and priors are retained, so
+    // re-listing is removing an id from DELISTED_EXTRACTORS. The resolve
+    // plumbing for legacy stubs is covered by the Videasy tests below.
   });
 
   it('negative-caches failing Videasy API calls and probes single direct REST candidates', async () => {

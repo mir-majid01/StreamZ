@@ -214,6 +214,38 @@ const EXTRA_BUILTIN_WEBVIEW_SERVERS: readonly PlaybackServer[] = [
     tvUrlPattern: '{url}/v2/embed/tv/{tmdbId}/{season}/{episode}?autoPlay=true',
     scraperTimeoutSeconds: 20,
   },
+  // Batch 14 census replacements (live-probed 2026-12-22): the JSON API
+  // extractors this pool lost (MeowTV, Videasy, Vidzee, Hexa, VidLink API)
+  // are dead or Cloudflare-blocked, so the WebView embed pool carries the
+  // replacement coverage instead. Each of these answered 200 with real
+  // player markup for both movie and TV paths at census time.
+  {
+    id: 'vidsrc-sh',
+    name: 'VidSrc',
+    url: 'https://vidsrc.sh',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
+  {
+    id: 'vidsrc-pm',
+    name: 'VidSrc PM',
+    url: 'https://vidsrc.pm',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
+  {
+    id: '2embed',
+    name: '2Embed',
+    url: 'https://2embed.cc',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
 ];
 
 /**
@@ -242,6 +274,10 @@ const WEBVIEW_PRIORITY_ORDER = new Map<string, number>([
   ['vixsrc', 4],
   ['vidsrc-cc', 5],
   ['rive', 6],
+  // Batch 14 census replacements slot in behind the proven five.
+  ['vidsrc-sh', 7],
+  ['vidsrc-pm', 8],
+  ['2embed', 9],
 ]);
 
 const withLocalResolvers = (

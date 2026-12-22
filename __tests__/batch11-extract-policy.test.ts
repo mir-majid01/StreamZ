@@ -184,7 +184,7 @@ describe('Batch11A transient retry policy', () => {
 });
 
 describe('Batch11A listing caps', () => {
-  it('delists Vidzee stubs and caps Videasy at 1 (Batch 13C zero-yield)', async () => {
+  it('delists census-dead API extractors from listing entirely (Batch 14)', async () => {
     installFetch(() => mockResponse(404, undefined, 'not found'));
     const listed = await StreamflixService.listSources({
       tmdbId: 123,
@@ -194,9 +194,14 @@ describe('Batch11A listing caps', () => {
       title: 'Doraemon',
       isAnime: true,
     });
+    // Batch 14 live census: MeowTV (DNS-gone), Videasy (404), Vidzee (404),
+    // Hexa (403), VidLink API (Cloudflare) no longer answer for real users,
+    // so none of them is listed even when a mock answers here.
     expect(listed.filter((s) => s.extractor === 'vidzee')).toEqual([]);
-    expect(listed.filter((s) => s.extractor === 'videasy')).toHaveLength(1);
-    expect(listed.filter((s) => s.extractor === 'meowtv')).toHaveLength(5);
+    expect(listed.filter((s) => s.extractor === 'videasy')).toEqual([]);
+    expect(listed.filter((s) => s.extractor === 'meowtv')).toEqual([]);
+    expect(listed.filter((s) => s.extractor === 'hexa')).toEqual([]);
+    expect(listed.filter((s) => s.extractor === 'vidlink')).toEqual([]);
   });
 });
 
