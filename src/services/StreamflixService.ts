@@ -3021,6 +3021,8 @@ const resolveSourceOutcome = async (
     // MeowTV/Vidzee already spent their internal retry on this attempt;
     // stacking the transient retry on top would double-retry one miss.
     first.retriedInternally ||
+    // Catalog fallback wave: one attempt only, no transient re-extraction.
+    isCatalogExtractor(source.extractor) ||
     !isTransientExtractOutcome(first)
   ) {
     return publicExtractOutcome(first);

@@ -2152,7 +2152,11 @@ export const PlayerScreen = ({
             }
           }
           for (const retryItem of race.retries) {
-            if (!timedOutExtractors.has(retryItem.extractor)) {
+            // Catalog fallback wave never earns a patient second turn.
+            if (
+              !timedOutExtractors.has(retryItem.extractor) &&
+              !isCatalogExtractor(retryItem.extractor)
+            ) {
               owedAPatientTurn.push(retryItem);
             }
           }
@@ -2696,7 +2700,12 @@ export const PlayerScreen = ({
         // Connection-failed hosts rarely recover for a sibling quality on
         // the same host; prefer a different host first.
         const next =
-          untried.find((s) => !failedHost || hostOfUri(s.uri) !== failedHost) ??
+          untried.find(
+            (s) =>
+              !isCatalogExtractor(s.extractor) &&
+              (!failedHost || hostOfUri(s.uri) !== failedHost),
+          ) ??
+          untried.find((s) => !isCatalogExtractor(s.extractor)) ??
           untried[0];
         if (next) {
           // Never substitute silently: the user watched something switch out
@@ -2862,7 +2871,12 @@ export const PlayerScreen = ({
         // Connection-failed hosts rarely recover for a sibling quality on
         // the same host; prefer a different host first.
         const next =
-          untried.find((s) => !failedHost || hostOfUri(s.uri) !== failedHost) ??
+          untried.find(
+            (s) =>
+              !isCatalogExtractor(s.extractor) &&
+              (!failedHost || hostOfUri(s.uri) !== failedHost),
+          ) ??
+          untried.find((s) => !isCatalogExtractor(s.extractor)) ??
           untried[0];
         if (next) {
           setTruncatedFailoverCount((n) => n + 1);
