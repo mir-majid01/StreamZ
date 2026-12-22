@@ -36,6 +36,7 @@ import {
 import {
   CATALOG_EXTRACTOR_IDS,
   CATALOG_PRIORS,
+  isCatalogExtractor,
 } from '@/src/services/catalog/providers';
 
 export { onDemandSourceType, type OnDemandSourceType };
@@ -933,6 +934,13 @@ export const rankSources = <T extends RankableSource>(
     })
     .sort(
       (a, b) =>
+        // Catalog providers are a fallback wave: every non-catalog candidate
+        // ranks ahead of every catalog stub, whatever the score. Their
+        // top-band priors + Hindi claims otherwise fill the first racing
+        // batches with multi-hop extractions and starve proven fast sources
+        // (qa-2 device regression). Within the catalog wave, score orders.
+        Number(isCatalogExtractor(a.source.extractor ?? '')) -
+          Number(isCatalogExtractor(b.source.extractor ?? '')) ||
         b.score.total - a.score.total ||
         compareStable(a.source.extractor, b.source.extractor) ||
         compareStable(a.source.id, b.source.id),

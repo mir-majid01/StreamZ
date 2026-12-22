@@ -24,7 +24,12 @@ import {
   rankSources,
 } from '@/src/utils/sourceRanking';
 import { selectDubDiscoveryCandidates } from '@/src/utils/dubEvidence';
-import { budgetForExtractor } from '@/src/utils/sourceResolution';
+import {
+  budgetForExtractor,
+  capCatalogCandidates,
+  CATALOG_FALLBACK_MAX_CANDIDATES,
+  FIRST_CONTACT_BUDGET_MS,
+} from '@/src/utils/sourceResolution';
 
 const fixture = (name: string): string =>
   readFileSync(join(process.cwd(), '__tests__', 'fixtures', 'catalog', name), 'utf8');
@@ -322,15 +327,45 @@ describe('catalog source lister and extraction', () => {
     );
   });
 
-  it('keeps catalog stubs out of background dub probing and gives them the patient budget', () => {
+  it('keeps catalog stubs out of background dub probing and off the patient budget', () => {
     const stubs = listCatalogSources({
       title: 'Avengers: Doomsday',
       year: '2026',
       mediaType: 'movie',
     });
     expect(selectDubDiscoveryCandidates(stubs)).toEqual([]);
-    expect(budgetForExtractor('hdhub4u', 0, 12_000)).toBe(12_000);
-    expect(budgetForExtractor('vidrock', 0, 12_000)).toBeLessThan(12_000);
+    // Fallback wave only: first-contact budget, never patient (qa-2 regression).
+    expect(budgetForExtractor('hdhub4u', 0, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS);
+    expect(budgetForExtractor('tooniboy', 0, 12_000)).toBe(12_000);
+  });
+
+  it('ranks every non-catalog candidate ahead of catalog stubs and caps the wave', () => {
+    const stubs = listCatalogSources({
+      title: 'Avengers: Doomsday',
+      year: '2026',
+      mediaType: 'movie',
+    });
+    const fast = {
+      id: 'vidrock-1',
+      name: 'Nova (Vidrock)',
+      kind: 'hls' as const,
+      uri: 'https://example.com/master.m3u8',
+      extractor: 'vidrock',
+      language: 'English',
+      headers: {},
+      subtitles: [],
+    };
+    const ranked = rankSources([fast, ...stubs], {
+      preferredAudioLanguages: ['hi', 'en'],
+    }).map((entry) => entry.source.extractor);
+    expect(ranked[0]).toBe('vidrock');
+    const capped = capCatalogCandidates([fast, ...stubs]);
+    expect(capped.filter((s) => s.extractor !== 'vidrock')).toHaveLength(
+      CATALOG_FALLBACK_MAX_CANDIDATES,
+    );
+    // An explicit user pick is never capped away.
+    const picked = stubs[stubs.length - 1];
+    expect(capCatalogCandidates(stubs, picked.id)).toContain(picked);
   });
 
   it('ranks the better catalog providers above weaker mirrors while keeping every extractor extractable', () => {

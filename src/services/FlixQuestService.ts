@@ -44,19 +44,29 @@ export const flixQuestServerId = (providerId: string): string =>
 export const isAnimeContent = (content?: string | null): boolean =>
   Boolean(content && /anime/i.test(content));
 
-/** Anime titles try anime-tagged FlixQuest providers first (stable otherwise). */
+/**
+ * Failover order for anime titles: anime-tagged FlixQuest providers first
+ * (they carry the episode numbering/dubs anime needs), then the Streamflix
+ * REST resolver (its listing includes anime extractors), then other
+ * FlixQuest providers, and generic WebView embed servers last — they are
+ * the slowest to fail (16s scrape timeout) and the least anime-aware.
+ * Stable within each tier; non-anime order is untouched.
+ */
 export const orderServersForAnime = <
-  T extends { scraperContent?: string; resolver?: string },
+  T extends { id?: string; scraperContent?: string; resolver?: string },
 >(
   servers: readonly T[],
   isAnime: boolean | undefined,
 ): T[] => {
   if (!isAnime) return [...servers];
-  return [...servers].sort((a, b) => {
-    const rank = (x: T) =>
-      x.resolver === 'flixquest' && isAnimeContent(x.scraperContent) ? 0 : 1;
-    return rank(a) - rank(b);
-  });
+  const rank = (x: T): number => {
+    if (x.resolver === 'flixquest') {
+      return isAnimeContent(x.scraperContent) ? 0 : 2;
+    }
+    if (x.resolver === 'streamflix' || x.id === 'streamflix') return 1;
+    return 3;
+  };
+  return [...servers].sort((a, b) => rank(a) - rank(b));
 };
 
 export const isFlixQuestServer = (server: {

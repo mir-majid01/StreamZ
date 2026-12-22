@@ -21,6 +21,7 @@ import {
 import { fetchHlsMasterInfo } from '@/src/utils/hlsVariants';
 import {
   CANDIDATE_CONCURRENCY,
+  capCatalogCandidates,
   raceCandidateBatch,
 } from '@/src/utils/sourceResolution';
 import {
@@ -53,10 +54,10 @@ const PICK_ATLAS_TIMEOUT_MS = 3500;
 const HEXA_TIMEOUT_MS = 4000;
 const VIDLINK_TIMEOUT_MS = 4500;
 const MEOWTV_TIMEOUT_MS = 3500;
-const VIDEASY_REQUEST_TIMEOUT_MS = 1500;
+const VIDEASY_REQUEST_TIMEOUT_MS = 3500;
 const VIDZEE_KEY_TIMEOUT_MS = 2500;
 const VIDZEE_KEY_NEGATIVE_TTL_MS = 120000;
-const VIDEASY_NEGATIVE_TTL_MS = 300000;
+const VIDEASY_NEGATIVE_TTL_MS = 30000;
 const HEXA_TOKEN_TTL_MS = 8 * 60 * 1000;
 const HEXA_TOKEN_MAX_USES = 18;
 const HEXA_NEGATIVE_TTL_MS = 45000;
@@ -158,6 +159,36 @@ export interface StreamflixSource {
   alternateSources?: StreamflixSource[];
 }
 
+export type ExtractReason =
+  | 'no_extract_url'
+  | 'unknown_extractor'
+  | 'negative_cache'
+  | 'key_unavailable'
+  | 'ticket_unavailable'
+  | 'upstream_http'
+  | 'dec_http'
+  | 'dec_parse'
+  | 'empty_sources'
+  | 'empty_url_list'
+  | 'decrypt_all_failed'
+  | 'search_http'
+  | 'search_parse'
+  | 'no_title_match'
+  | 'ambiguous_title'
+  | 'episode_not_found'
+  | 'no_embed'
+  | 'embed_failed'
+  | 'manifest_no_hindi'
+  | 'network'
+  | 'timeout'
+  | 'exception';
+
+export interface ExtractOutcome {
+  source: StreamflixSource | null;
+  reason: string | null;
+  httpStatus: number | null;
+}
+
 export interface StreamflixResolvedStream {
   uri: string;
   kind: 'file' | 'hls';
@@ -220,6 +251,77 @@ const isEnglish = (language?: string | null, flag?: string | null): boolean => {
 
 const isAbortError = (error: unknown): boolean =>
   error instanceof Error && error.name === 'AbortError';
+
+type InternalExtractOutcome = ExtractOutcome & {
+  /** True when MeowTV/Vidzee already used their one internal retry. */
+  retriedInternally?: boolean;
+};
+
+const extractSuccess = (
+  source: StreamflixSource,
+  retriedInternally = false,
+): InternalExtractOutcome => ({
+  source,
+  reason: null,
+  httpStatus: null,
+  ...(retriedInternally ? { retriedInternally: true } : {}),
+});
+
+const extractMiss = (
+  reason: ExtractReason,
+  httpStatus: number | null = null,
+  retriedInternally = false,
+): InternalExtractOutcome => ({
+  source: null,
+  reason,
+  httpStatus,
+  ...(retriedInternally ? { retriedInternally: true } : {}),
+});
+
+const publicExtractOutcome = (
+  outcome: InternalExtractOutcome,
+): ExtractOutcome => ({
+  source: outcome.source,
+  reason: outcome.reason,
+  httpStatus: outcome.httpStatus,
+});
+
+/**
+ * Classify a fetch/body-read rejection. An AbortError raised by
+ * streamflixFetch's own deadline is a timeout miss; only a parent-signal
+ * abort propagates, so callers can still cancel resolution outright.
+ */
+const fetchFailureOutcome = (
+  error: unknown,
+  signal?: AbortSignal,
+  retriedInternally = false,
+): InternalExtractOutcome => {
+  if (signal?.aborted) throw error;
+  return extractMiss(
+    isAbortError(error) ? 'timeout' : 'network',
+    null,
+    retriedInternally,
+  );
+};
+
+const bodyFailureOutcome = (
+  error: unknown,
+  signal: AbortSignal | undefined,
+  parseReason: ExtractReason,
+  retriedInternally = false,
+): InternalExtractOutcome => {
+  if (signal?.aborted) throw error;
+  if (isAbortError(error)) {
+    return extractMiss('timeout', null, retriedInternally);
+  }
+  if (error instanceof SyntaxError) {
+    return extractMiss(parseReason, null, retriedInternally);
+  }
+  if (error instanceof TypeError) {
+    return extractMiss('network', null, retriedInternally);
+  }
+  return extractMiss('exception', null, retriedInternally);
+};
 
 const streamflixFetch = async (
   url: string,
@@ -730,9 +832,11 @@ const extractVideasy = async (
   source: StreamflixSource,
   signal?: AbortSignal,
   fallbackImdbId?: string | null,
-): Promise<StreamflixSource | null> => {
-  if (!source.extractUrl) return null;
-  if (Date.now() < videasyFailedUntil) return null;
+): Promise<InternalExtractOutcome> => {
+  if (!source.extractUrl) return extractMiss('no_extract_url');
+  if (Date.now() < videasyFailedUntil) {
+    return extractMiss('negative_cache');
+  }
   const requestUrl = withFallbackImdb(source.extractUrl, fallbackImdbId);
   log('videasy: GET', source.name);
   let encRes: Response;
@@ -744,62 +848,84 @@ const extractVideasy = async (
       signal,
     );
   } catch (error) {
-    if (signal?.aborted) throw error;
+    const outcome = fetchFailureOutcome(error, signal);
     videasyFailedUntil = Date.now() + VIDEASY_NEGATIVE_TTL_MS;
     log('videasy: fetch fail', error instanceof Error ? error.message : error);
-    return null;
+    return outcome;
   }
   if (!encRes.ok) {
     log('videasy: http', encRes.status);
-    return null;
+    return extractMiss('upstream_http', encRes.status);
   }
-  const encData = await encRes.text();
-  const tmdbId =
-    new URL(requestUrl).searchParams.get('tmdbId') || '';
-  const decRes = await streamflixFetch(
-    VIDEASY_DEC,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: encData, id: tmdbId }),
-    },
-    REQUEST_TIMEOUT_MS,
-    signal,
-  );
+  let encData: string;
+  try {
+    encData = await encRes.text();
+  } catch (error) {
+    const outcome = fetchFailureOutcome(error, signal);
+    videasyFailedUntil = Date.now() + VIDEASY_NEGATIVE_TTL_MS;
+    log('videasy: body fail', error instanceof Error ? error.message : error);
+    return outcome;
+  }
+  let tmdbId = '';
+  try {
+    tmdbId = new URL(requestUrl).searchParams.get('tmdbId') || '';
+  } catch {
+    return extractMiss('no_extract_url');
+  }
+  let decRes: Response;
+  try {
+    decRes = await streamflixFetch(
+      VIDEASY_DEC,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: encData, id: tmdbId }),
+      },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    return fetchFailureOutcome(error, signal);
+  }
   if (!decRes.ok) {
     log('videasy: dec http', decRes.status);
-    return null;
+    return extractMiss('dec_http', decRes.status);
   }
-  const decJson = (await decRes.json()) as { result?: string | object };
-  const result =
-    typeof decJson.result === 'string'
-      ? (JSON.parse(decJson.result) as {
-          sources?: {
-            url?: string;
-            quality?: string;
-            lang?: string;
-            language?: string;
-            label?: string;
-          }[];
-          subtitles?: { lang?: string; url?: string }[];
-        })
-      : (decJson.result as {
-          sources?: {
-            url?: string;
-            quality?: string;
-            lang?: string;
-            language?: string;
-            label?: string;
-          }[];
-          subtitles?: { lang?: string; url?: string }[];
-        });
+  type VideasyDecoded = {
+    sources?: {
+      url?: string;
+      quality?: string;
+      lang?: string;
+      language?: string;
+      label?: string;
+    }[];
+    subtitles?: { lang?: string; url?: string }[];
+  };
+  let decJson: { result?: string | object };
+  try {
+    decJson = (await decRes.json()) as { result?: string | object };
+  } catch (error) {
+    return bodyFailureOutcome(error, signal, 'dec_parse');
+  }
+  let result: VideasyDecoded | null;
+  try {
+    result =
+      typeof decJson.result === 'string'
+        ? (JSON.parse(decJson.result) as VideasyDecoded)
+        : ((decJson.result as VideasyDecoded | undefined) ?? null);
+  } catch {
+    return extractMiss('dec_parse');
+  }
+  if (!result || typeof result !== 'object') {
+    return extractMiss('dec_parse');
+  }
   const validSources = (result?.sources ?? []).filter(
     (item): item is { url: string; quality?: string; lang?: string; language?: string; label?: string } =>
       typeof item?.url === 'string' && /^https?:\/\//i.test(item.url.trim()),
   );
   if (!validSources.length) {
     log('videasy: no source', source.name);
-    return null;
+    return extractMiss('empty_sources');
   }
   const subtitles = (result.subtitles ?? [])
     .filter((t) => t.url)
@@ -827,9 +953,11 @@ const extractVideasy = async (
   });
   const primary = built[0];
   log('videasy: ok', primary.name, shortUrl(primary.uri), 'variants', built.length, 'subs', subtitles.length);
-  return built.length > 1
-    ? { ...primary, alternateSources: built.slice(1) }
-    : primary;
+  return extractSuccess(
+    built.length > 1
+      ? { ...primary, alternateSources: built.slice(1) }
+      : primary,
+  );
 };
 
 /**
@@ -880,9 +1008,15 @@ const listVidzee = (req: StreamflixResolveRequest): StreamflixSource[] => {
   }));
 };
 
+interface VidzeeKeyOutcome {
+  key: string | null;
+  reason: ExtractReason | null;
+  httpStatus: number | null;
+}
+
 let vidzeeMasterKey = '';
 let vidzeeKeyFailedUntil = 0;
-let vidzeeKeyInFlight: Promise<string | null> | null = null;
+let vidzeeKeyInFlight: Promise<VidzeeKeyOutcome> | null = null;
 
 let hexaToken = '';
 let hexaTokenExpiresAt = 0;
@@ -890,10 +1024,16 @@ let hexaTokenUsesLeft = 0;
 let hexaTokenFailedUntil = 0;
 let hexaTokenInFlight: Promise<string | null> | null = null;
 
+interface MeowTicketOutcome {
+  ticket: string | null;
+  reason: ExtractReason | null;
+  httpStatus: number | null;
+}
+
 let meowTicket = '';
 let meowTicketExpiresAt = 0;
 let meowTicketFailedUntil = 0;
-let meowTicketInFlight: Promise<string | null> | null = null;
+let meowTicketInFlight: Promise<MeowTicketOutcome> | null = null;
 
 const resetTransientCaches = () => {
   videasyFailedUntil = 0;
@@ -949,6 +1089,19 @@ const noteCatalogOutcome = (providerId: string, resolved: boolean): void => {
   }
 };
 
+/**
+ * Clear only an extractor's negative-cache deadline (not a cached Vidzee
+ * master key or MeowTV ticket), so one transient retry can re-attempt it.
+ */
+export const clearExtractorNegativeCache = (
+  extractor: StreamflixSource['extractor'],
+): void => {
+  if (extractor === 'videasy') videasyFailedUntil = 0;
+  else if (extractor === 'vidzee') vidzeeKeyFailedUntil = 0;
+  else if (extractor === 'hexa') hexaTokenFailedUntil = 0;
+  else if (extractor === 'meowtv') meowTicketFailedUntil = 0;
+};
+
 const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
   if (!signal) return promise;
   if (signal.aborted) {
@@ -978,41 +1131,64 @@ const raceSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> =>
 
 const getVidzeeMasterKey = async (
   signal?: AbortSignal,
-): Promise<string | null> => {
-  if (vidzeeMasterKey) return vidzeeMasterKey;
-  if (Date.now() < vidzeeKeyFailedUntil) return null;
+): Promise<VidzeeKeyOutcome> => {
+  if (vidzeeMasterKey) {
+    return { key: vidzeeMasterKey, reason: null, httpStatus: null };
+  }
+  if (Date.now() < vidzeeKeyFailedUntil) {
+    return { key: null, reason: 'negative_cache', httpStatus: null };
+  }
   if (!vidzeeKeyInFlight) {
-    vidzeeKeyInFlight = (async (): Promise<string | null> => {
-      try {
-        const res = await streamflixFetch(
-          `${VIDZEE_CORE}/api-key`,
-          { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
-          VIDZEE_KEY_TIMEOUT_MS,
-        );
-        if (!res.ok) {
-          vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
-          return null;
-        }
-        const b64 = (await res.text()).trim();
-        const data = base64ToBytes(b64);
-        if (data.length < 28) {
-          vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
-          return null;
-        }
-        const iv = data.subarray(0, 12);
-        const tag = data.subarray(12, 28);
-        const ciphertext = data.subarray(28);
-        const key = sha256(utf8ToBytes(VIDZEE_PASS));
-        const combined = new Uint8Array(ciphertext.length + tag.length);
-        combined.set(ciphertext);
-        combined.set(tag, ciphertext.length);
-        vidzeeMasterKey = bytesToUtf8(gcm(key, iv).decrypt(combined));
-        vidzeeKeyFailedUntil = 0;
-        return vidzeeMasterKey;
-      } catch (error) {
-        log('vidzee: master key fail', error instanceof Error ? error.message : error);
+    vidzeeKeyInFlight = (async (): Promise<VidzeeKeyOutcome> => {
+      const fail = (
+        reason: ExtractReason,
+        httpStatus: number | null = null,
+      ): VidzeeKeyOutcome => {
         vidzeeKeyFailedUntil = Date.now() + VIDZEE_KEY_NEGATIVE_TTL_MS;
-        return null;
+        return { key: null, reason, httpStatus };
+      };
+      try {
+        let res: Response;
+        try {
+          res = await streamflixFetch(
+            `${VIDZEE_CORE}/api-key`,
+            { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
+            VIDZEE_KEY_TIMEOUT_MS,
+          );
+        } catch (error) {
+          log(
+            'vidzee: master key fetch fail',
+            error instanceof Error ? error.message : error,
+          );
+          return fail(isAbortError(error) ? 'timeout' : 'network');
+        }
+        if (!res.ok) return fail('key_unavailable', res.status);
+        let b64: string;
+        try {
+          b64 = (await res.text()).trim();
+        } catch (error) {
+          return fail(isAbortError(error) ? 'timeout' : 'network');
+        }
+        try {
+          const data = base64ToBytes(b64);
+          if (data.length < 28) return fail('key_unavailable');
+          const iv = data.subarray(0, 12);
+          const tag = data.subarray(12, 28);
+          const ciphertext = data.subarray(28);
+          const key = sha256(utf8ToBytes(VIDZEE_PASS));
+          const combined = new Uint8Array(ciphertext.length + tag.length);
+          combined.set(ciphertext);
+          combined.set(tag, ciphertext.length);
+          vidzeeMasterKey = bytesToUtf8(gcm(key, iv).decrypt(combined));
+        } catch (error) {
+          log(
+            'vidzee: master key decode fail',
+            error instanceof Error ? error.message : error,
+          );
+          return fail('key_unavailable');
+        }
+        vidzeeKeyFailedUntil = 0;
+        return { key: vidzeeMasterKey, reason: null, httpStatus: null };
       } finally {
         vidzeeKeyInFlight = null;
       }
@@ -1042,26 +1218,51 @@ const decryptVidzeeLink = (encLink: string, masterKey: string): string | null =>
 const extractVidzee = async (
   source: StreamflixSource,
   signal?: AbortSignal,
-): Promise<StreamflixSource | null> => {
-  if (!source.extractUrl) return null;
-  const masterKey = await getVidzeeMasterKey(signal);
-  if (!masterKey) return null;
+  allowInternalRetry = true,
+  retriedInternally = false,
+): Promise<InternalExtractOutcome> => {
+  if (!source.extractUrl) return extractMiss('no_extract_url');
+  const keyOutcome = await getVidzeeMasterKey(signal);
+  const masterKey = keyOutcome.key;
+  if (!masterKey) {
+    return extractMiss(
+      keyOutcome.reason ?? 'key_unavailable',
+      keyOutcome.httpStatus,
+      retriedInternally,
+    );
+  }
   log('vidzee: GET', source.name);
-  const res = await streamflixFetch(
-    source.extractUrl,
-    { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
-    REQUEST_TIMEOUT_MS,
-    signal,
-  );
+  let res: Response;
+  try {
+    res = await streamflixFetch(
+      source.extractUrl,
+      { headers: { Origin: VIDZEE_PLAYER, Referer: `${VIDZEE_PLAYER}/` } },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    return fetchFailureOutcome(error, signal, retriedInternally);
+  }
   if (!res.ok) {
     log('vidzee: http', res.status);
-    return null;
+    return extractMiss('upstream_http', res.status, retriedInternally);
   }
-  const json = (await res.json()) as {
+  let json: {
     url?: { link?: string; lang?: string; language?: string; name?: string }[];
     tracks?: { url?: string; lang?: string }[];
   };
-  const validEntries = (json.url ?? [])
+  try {
+    json = (await res.json()) as typeof json;
+  } catch (error) {
+    return bodyFailureOutcome(error, signal, 'exception', retriedInternally);
+  }
+  const linkEntries = (Array.isArray(json.url) ? json.url : []).filter(
+    (entry) => typeof entry?.link === 'string' && entry.link.trim().length > 0,
+  );
+  if (!linkEntries.length) {
+    return extractMiss('empty_url_list', null, retriedInternally);
+  }
+  const validEntries = linkEntries
     .map((entry) => {
       if (!entry?.link) return null;
       const decrypted = decryptVidzeeLink(entry.link, masterKey);
@@ -1077,7 +1278,19 @@ const extractVidzee = async (
       };
     })
     .filter((e): e is { uri: string; language: string | undefined; label: string | undefined } => e != null);
-  if (!validEntries.length) return null;
+  if (!validEntries.length) {
+    // Every link failed under this master key: it may have rotated after
+    // being cached. Drop it (only if it is still the cached key — a
+    // concurrent candidate may already have fetched a fresh one), refetch,
+    // and retry the extract exactly once.
+    if (allowInternalRetry && !signal?.aborted) {
+      if (vidzeeMasterKey === masterKey) vidzeeMasterKey = '';
+      vidzeeKeyFailedUntil = 0;
+      log('vidzee: decrypt all failed, refreshing master key');
+      return extractVidzee(source, signal, false, true);
+    }
+    return extractMiss('decrypt_all_failed', null, retriedInternally);
+  }
   const subtitles = (json.tracks ?? [])
     .filter((t) => t.url)
     .map((t) => ({ label: t.lang || 'Unknown', file: t.url as string }));
@@ -1095,9 +1308,12 @@ const extractVidzee = async (
   }));
   const primary = built[0];
   log('vidzee: ok', primary.name, shortUrl(primary.uri), 'entries', built.length, 'subs', subtitles.length);
-  return built.length > 1
-    ? { ...primary, alternateSources: built.slice(1) }
-    : primary;
+  return extractSuccess(
+    built.length > 1
+      ? { ...primary, alternateSources: built.slice(1) }
+      : primary,
+    retriedInternally,
+  );
 };
 
 const capitalize = (text: string): string =>
@@ -1429,43 +1645,64 @@ const MEOWTV_SERVERS = [
   { id: 'tik', name: 'TCloud' },
 ] as const;
 
-const getMeowTicket = async (signal?: AbortSignal): Promise<string | null> => {
-  if (meowTicket && Date.now() < meowTicketExpiresAt) return meowTicket;
-  if (Date.now() < meowTicketFailedUntil) return null;
+const getMeowTicket = async (
+  signal?: AbortSignal,
+): Promise<MeowTicketOutcome> => {
+  if (meowTicket && Date.now() < meowTicketExpiresAt) {
+    return { ticket: meowTicket, reason: null, httpStatus: null };
+  }
+  if (Date.now() < meowTicketFailedUntil) {
+    return { ticket: null, reason: 'negative_cache', httpStatus: null };
+  }
   if (!meowTicketInFlight) {
-    meowTicketInFlight = (async (): Promise<string | null> => {
+    meowTicketInFlight = (async (): Promise<MeowTicketOutcome> => {
+      const fail = (
+        reason: ExtractReason,
+        httpStatus: number | null = null,
+      ): MeowTicketOutcome => {
+        meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
+        return { ticket: null, reason, httpStatus };
+      };
       try {
-        const res = await streamflixFetch(
-          `${MEOWTV_API}/streams/ticket`,
-          {
-            method: 'POST',
-            headers: {
-              'User-Agent': DESKTOP_USER_AGENT,
-              Origin: MEOWTV_ORIGIN,
-              Referer: `${MEOWTV_ORIGIN}/`,
+        let res: Response;
+        try {
+          res = await streamflixFetch(
+            `${MEOWTV_API}/streams/ticket`,
+            {
+              method: 'POST',
+              headers: {
+                'User-Agent': DESKTOP_USER_AGENT,
+                Origin: MEOWTV_ORIGIN,
+                Referer: `${MEOWTV_ORIGIN}/`,
+              },
             },
-          },
-          MEOWTV_TIMEOUT_MS,
-        );
-        if (!res.ok) {
-          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
-          return null;
+            MEOWTV_TIMEOUT_MS,
+          );
+        } catch (error) {
+          log(
+            'meowtv: ticket fetch fail',
+            error instanceof Error ? error.message : error,
+          );
+          return fail(isAbortError(error) ? 'timeout' : 'network');
         }
-        const json = (await res.json()) as { ticket?: string };
-        if (!json.ticket) {
-          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
-          return null;
+        if (!res.ok) return fail('ticket_unavailable', res.status);
+        let json: { ticket?: string };
+        try {
+          json = (await res.json()) as { ticket?: string };
+        } catch (error) {
+          return fail(
+            isAbortError(error)
+              ? 'timeout'
+              : error instanceof SyntaxError
+                ? 'ticket_unavailable'
+                : 'network',
+          );
         }
+        if (!json.ticket) return fail('ticket_unavailable');
         meowTicket = json.ticket;
         meowTicketExpiresAt = Date.now() + MEOWTV_TICKET_TTL_MS;
         meowTicketFailedUntil = 0;
-        return meowTicket;
-      } catch (error) {
-        if (!isAbortError(error)) {
-          log('meowtv: ticket fail', error instanceof Error ? error.message : error);
-          meowTicketFailedUntil = Date.now() + MEOWTV_NEGATIVE_TTL_MS;
-        }
-        return null;
+        return { ticket: meowTicket, reason: null, httpStatus: null };
       } finally {
         meowTicketInFlight = null;
       }
@@ -1501,45 +1738,90 @@ const listMeowTv = (req: StreamflixResolveRequest): StreamflixSource[] => {
 const extractMeowTv = async (
   source: StreamflixSource,
   signal?: AbortSignal,
-): Promise<StreamflixSource | null> => {
-  if (!source.extractUrl) return null;
-  const ticket = await getMeowTicket(signal);
-  if (!ticket) return null;
-  log('meowtv: GET', source.name);
-  const res = await streamflixFetch(
-    source.extractUrl,
-    {
-      headers: {
-        'User-Agent': DESKTOP_USER_AGENT,
-        Origin: MEOWTV_ORIGIN,
-        Referer: `${MEOWTV_ORIGIN}/`,
-        'X-Stream-Ticket': ticket,
-      },
-    },
-    MEOWTV_TIMEOUT_MS,
-    signal,
-  );
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403) meowTicket = '';
-    log('meowtv: http', res.status, source.name);
-    return null;
+  allowInternalRetry = true,
+  retriedInternally = false,
+): Promise<InternalExtractOutcome> => {
+  if (!source.extractUrl) return extractMiss('no_extract_url');
+  const ticketOutcome = await getMeowTicket(signal);
+  const ticket = ticketOutcome.ticket;
+  if (!ticket) {
+    return extractMiss(
+      ticketOutcome.reason ?? 'ticket_unavailable',
+      ticketOutcome.httpStatus,
+      retriedInternally,
+    );
   }
-  const encrypted = (await res.json()) as unknown;
-  const decRes = await streamflixFetch(
-    `${ENC_DEC_API}/dec-meowtv`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: encrypted }),
-    },
-    MEOWTV_TIMEOUT_MS,
-    signal,
-  );
+  log('meowtv: GET', source.name);
+  let res: Response;
+  try {
+    res = await streamflixFetch(
+      source.extractUrl,
+      {
+        headers: {
+          'User-Agent': DESKTOP_USER_AGENT,
+          Origin: MEOWTV_ORIGIN,
+          Referer: `${MEOWTV_ORIGIN}/`,
+          'X-Stream-Ticket': ticket,
+        },
+      },
+      MEOWTV_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    return fetchFailureOutcome(error, signal, retriedInternally);
+  }
+  if (!res.ok) {
+    log('meowtv: http', res.status, source.name);
+    if (
+      (res.status === 401 || res.status === 403) &&
+      allowInternalRetry &&
+      !signal?.aborted
+    ) {
+      // The cached ticket was rejected (rotated/expired server-side):
+      // clear it, fetch a fresh ticket, and retry exactly once. Only
+      // clear when it is still the cached ticket — a concurrent candidate
+      // may already have replaced it with a fresh one worth reusing.
+      if (meowTicket === ticket) {
+        meowTicket = '';
+        meowTicketExpiresAt = 0;
+      }
+      meowTicketFailedUntil = 0;
+      return extractMeowTv(source, signal, false, true);
+    }
+    if (res.status === 401 || res.status === 403) {
+      if (meowTicket === ticket) {
+        meowTicket = '';
+        meowTicketExpiresAt = 0;
+      }
+    }
+    return extractMiss('upstream_http', res.status, retriedInternally);
+  }
+  let encrypted: unknown;
+  try {
+    encrypted = (await res.json()) as unknown;
+  } catch (error) {
+    return bodyFailureOutcome(error, signal, 'dec_parse', retriedInternally);
+  }
+  let decRes: Response;
+  try {
+    decRes = await streamflixFetch(
+      `${ENC_DEC_API}/dec-meowtv`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: encrypted }),
+      },
+      MEOWTV_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    return fetchFailureOutcome(error, signal, retriedInternally);
+  }
   if (!decRes.ok) {
     log('meowtv: dec http', decRes.status);
-    return null;
+    return extractMiss('dec_http', decRes.status, retriedInternally);
   }
-  const decJson = (await decRes.json()) as {
+  let decJson: {
     status?: number;
     result?: {
       url?: string;
@@ -1548,8 +1830,15 @@ const extractMeowTv = async (
       subtitles?: { url?: string; label?: string; lang?: string }[];
     };
   };
+  try {
+    decJson = (await decRes.json()) as typeof decJson;
+  } catch (error) {
+    return bodyFailureOutcome(error, signal, 'dec_parse', retriedInternally);
+  }
   const url = decJson.result?.url?.trim();
-  if (!url || !/^https?:\/\//i.test(url)) return null;
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return extractMiss('empty_sources', null, retriedInternally);
+  }
   const subtitles = (decJson.result?.subtitles ?? [])
     .filter((t): t is { url: string; label?: string; lang?: string } => Boolean(t?.url))
     .map((t) => ({ label: t.label || t.lang || 'Unknown', file: t.url }));
@@ -1559,14 +1848,17 @@ const extractMeowTv = async (
     ...(decJson.result?.headers ?? {}),
   };
   log('meowtv: ok', source.name, shortUrl(url));
-  return {
-    ...source,
-    uri: url,
-    headers: resultHeaders,
-    language: source.language || decJson.result?.language || undefined,
-    kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
-    subtitles,
-  };
+  return extractSuccess(
+    {
+      ...source,
+      uri: url,
+      headers: resultHeaders,
+      language: source.language || decJson.result?.language || undefined,
+      kind: /\.(mp4|mkv|webm|mov)(\?|#|$)/i.test(url) ? 'file' : 'hls',
+      subtitles,
+    },
+    retriedInternally,
+  );
 };
 
 const TOONIBOY_TITLE_NOISE =
@@ -1675,28 +1967,66 @@ const listTooniboy = (req: StreamflixResolveRequest): StreamflixSource[] => {
   ];
 };
 
+type TooniboyTextOutcome =
+  | {
+      ok: true;
+      text: string;
+      finalUrl: string;
+      origin: string;
+      httpStatus: number;
+    }
+  | { ok: false; reason: ExtractReason; httpStatus: number | null };
+
 const fetchTooniboyText = async (
   url: string,
   referer: string,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ text: string; finalUrl: string; origin: string } | null> => {
-  const res = await streamflixFetch(
-    url,
-    {
-      headers: {
-        Accept:
-          'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-        Referer: referer,
+): Promise<TooniboyTextOutcome> => {
+  let res: Response;
+  try {
+    res = await streamflixFetch(
+      url,
+      {
+        headers: {
+          Accept:
+            'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+          Referer: referer,
+        },
       },
-    },
-    timeoutMs,
-    signal,
-  );
-  if (!res.ok) return null;
-  const text = await res.text();
+      timeoutMs,
+      signal,
+    );
+  } catch (error) {
+    const outcome = fetchFailureOutcome(error, signal);
+    return {
+      ok: false,
+      reason: (outcome.reason as ExtractReason) ?? 'network',
+      httpStatus: outcome.httpStatus,
+    };
+  }
+  if (!res.ok) {
+    return { ok: false, reason: 'upstream_http', httpStatus: res.status };
+  }
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (error) {
+    const outcome = fetchFailureOutcome(error, signal);
+    return {
+      ok: false,
+      reason: (outcome.reason as ExtractReason) ?? 'network',
+      httpStatus: outcome.httpStatus,
+    };
+  }
   const finalUrl = res.url || url;
-  return { text, finalUrl, origin: originOfUrl(finalUrl) || originOfUrl(url) };
+  return {
+    ok: true,
+    text,
+    finalUrl,
+    origin: originOfUrl(finalUrl) || originOfUrl(url),
+    httpStatus: res.status,
+  };
 };
 
 const findTooniboyEpisodeUrl = (
@@ -1747,13 +2077,13 @@ const parseTooniboySubtitles = (html: string): StreamflixSubtitle[] => {
 const extractTooniboy = async (
   source: StreamflixSource,
   signal?: AbortSignal,
-): Promise<StreamflixSource | null> => {
-  if (!source.extractUrl) return null;
+): Promise<InternalExtractOutcome> => {
+  if (!source.extractUrl) return extractMiss('no_extract_url');
   let params: URLSearchParams;
   try {
     params = new URL(source.extractUrl).searchParams;
   } catch {
-    return null;
+    return extractMiss('no_extract_url');
   }
   const query = params.get('q')?.trim() || '';
   const mediaType = params.get('mediaType') === 'movie' ? 'movie' : 'tv';
@@ -1761,12 +2091,12 @@ const extractTooniboy = async (
   const episode = Number(params.get('episode') ?? 1);
   const year = params.get('year')?.trim() || '';
   const absoluteEpisode = Number(params.get('absoluteEpisode') ?? NaN);
-  if (!query) return null;
+  if (!query) return extractMiss('no_extract_url');
   if (
     mediaType === 'tv' &&
     (!Number.isFinite(season) || !Number.isFinite(episode))
   ) {
-    return null;
+    return extractMiss('no_extract_url');
   }
   // Year disambiguates remakes/same-title series in scoring: a candidate
   // carrying the same year scores 100, no year 60, a different year 0.
@@ -1794,15 +2124,31 @@ const extractTooniboy = async (
     TOONIBOY_SEARCH_TIMEOUT_MS,
     signal,
   );
-  if (!search) return null;
+  // A search HTTP/parse/ambiguous/no-match miss is not terminal for TV:
+  // the deterministic title slug (e.g. Doraemon) often exists even when
+  // search lists only movies or errors, so record the reason and fall
+  // through to the slug candidate below. Network/timeout stays terminal
+  // here so the outer transient retry can repeat the whole extract.
+  let searchFailure: InternalExtractOutcome | null = null;
   let rows: Array<{ title?: string; type?: string; url?: string }> = [];
-  try {
-    const parsed = JSON.parse(search.text) as {
-      data?: Array<{ title?: string; type?: string; url?: string }>;
-    };
-    rows = Array.isArray(parsed.data) ? parsed.data : [];
-  } catch {
-    return null;
+  if (!search.ok) {
+    if (search.reason === 'network' || search.reason === 'timeout') {
+      return extractMiss(search.reason, search.httpStatus);
+    }
+    searchFailure = extractMiss('search_http', search.httpStatus);
+  } else {
+    try {
+      const parsed = JSON.parse(search.text) as {
+        data?: Array<{ title?: string; type?: string; url?: string }>;
+      };
+      if (Array.isArray(parsed.data)) {
+        rows = parsed.data;
+      } else {
+        searchFailure = extractMiss('search_parse');
+      }
+    } catch {
+      searchFailure = extractMiss('search_parse');
+    }
   }
   const wantedType = mediaType === 'movie' ? 'movie' : 'series';
   type Candidate = {
@@ -1832,13 +2178,18 @@ const extractTooniboy = async (
     })
     .slice(0, 2);
 
-  // Content identity: multiple >=85 candidates is ambiguous — refuse rather
-  // than substitute a remake. (Year scoring above already resolves the
-  // common same-title-different-year case before this check.)
+  // Content identity: multiple >=85 candidates is ambiguous — refuse the
+  // search candidates rather than substitute a remake, but still fall
+  // through to the deterministic title slug below. (Year scoring above
+  // already resolves the common same-title-different-year case.)
   const highScored = candidates.filter((c) => c.score >= 85);
+  let candidatesToTry = candidates;
   if (highScored.length > 1) {
     log('tooniboy: ambiguous title match', candidates.map((c) => c.row.title));
-    return null;
+    searchFailure = extractMiss('ambiguous_title');
+    candidatesToTry = [];
+  } else if (!candidates.length && !searchFailure) {
+    searchFailure = extractMiss('no_title_match');
   }
 
   const slugCandidate = (): Candidate | null => {
@@ -1863,7 +2214,7 @@ const extractTooniboy = async (
   const extractRuby = async (
     rubyUrl: string,
     episodeUrl: string,
-  ): Promise<StreamflixSource | null> => {
+  ): Promise<InternalExtractOutcome> => {
     let rubyRes: Response;
     try {
       rubyRes = await streamflixFetch(
@@ -1879,19 +2230,18 @@ const extractTooniboy = async (
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      return null;
+      return fetchFailureOutcome(error, signal);
     }
-    if (!rubyRes.ok) return null;
+    if (!rubyRes.ok) return extractMiss('embed_failed', rubyRes.status);
     await rubyRes.text().catch(() => '');
     const rubyFinal = rubyRes.url || rubyUrl;
     const rubyOrigin = originOfUrl(rubyFinal) || originOfUrl(rubyUrl);
-    if (!rubyOrigin) return null;
+    if (!rubyOrigin) return extractMiss('embed_failed');
     const code =
       /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyFinal)?.[1] ??
       /\/e\/([A-Za-z0-9]+)\.html?/i.exec(rubyUrl)?.[1] ??
       '';
-    if (!code) return null;
+    if (!code) return extractMiss('embed_failed');
     let dlRes: Response;
     try {
       dlRes = await streamflixFetch(
@@ -1911,18 +2261,24 @@ const extractTooniboy = async (
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      return null;
+      return fetchFailureOutcome(error, signal);
     }
-    if (!dlRes.ok) return null;
-    const dlHtml = (await dlRes.text()).replace(/\\\//g, '/');
+    if (!dlRes.ok) return extractMiss('embed_failed', dlRes.status);
+    let dlHtml: string;
+    try {
+      dlHtml = (await dlRes.text()).replace(/\\\//g, '/');
+    } catch (error) {
+      return fetchFailureOutcome(error, signal);
+    }
     const fileMatch =
       /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(dlHtml);
     const masterUrl =
       fileMatch?.[1]?.trim() ||
       /https?:\/\/[^"'\s<>]+master\.m3u8[^"'\s<>]*/.exec(dlHtml)?.[0] ||
       '';
-    if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) return null;
+    if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) {
+      return extractMiss('embed_failed');
+    }
     const streamHeaders: Record<string, string> = {
       Referer: `${rubyOrigin}/`,
       Origin: rubyOrigin,
@@ -1942,15 +2298,19 @@ const extractTooniboy = async (
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      return null;
+      return fetchFailureOutcome(error, signal);
     }
-    if (!masterRes.ok) return null;
-    const manifest = await masterRes.text();
-    if (!manifest.includes('#EXTM3U')) return null;
+    if (!masterRes.ok) return extractMiss('embed_failed', masterRes.status);
+    let manifest: string;
+    try {
+      manifest = await masterRes.text();
+    } catch (error) {
+      return fetchFailureOutcome(error, signal);
+    }
+    if (!manifest.includes('#EXTM3U')) return extractMiss('embed_failed');
     if (!tooniboyManifestHasHindiDefault(manifest)) {
       log('tooniboy: no default Hindi audio', shortUrl(masterUrl));
-      return null;
+      return extractMiss('manifest_no_hindi');
     }
     let resolution: number | undefined;
     const resRe = /RESOLUTION=(\d+)x(\d+)/g;
@@ -1966,7 +2326,7 @@ const extractTooniboy = async (
       }
     }
     log('tooniboy: ok', query, `${season}x${episode}`, shortUrl(masterUrl));
-    return {
+    return extractSuccess({
       ...source,
       uri: masterUrl,
       kind: 'hls',
@@ -1976,13 +2336,13 @@ const extractTooniboy = async (
       headers: streamHeaders,
       subtitles: parseTooniboySubtitles(dlHtml),
       ...(resolution ? { resolution, quality: `${resolution}p` } : {}),
-    };
+    });
   };
 
   const extractVidmoly = async (
     vidmolyUrl: string,
     episodeUrl: string,
-  ): Promise<StreamflixSource | null> => {
+  ): Promise<InternalExtractOutcome> => {
     let vmRes: Response;
     try {
       vmRes = await streamflixFetch(
@@ -1998,16 +2358,22 @@ const extractTooniboy = async (
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      return null;
+      return fetchFailureOutcome(error, signal);
     }
-    if (!vmRes.ok) return null;
-    const vmHtml = (await vmRes.text()).replace(/\\\//g, '/');
+    if (!vmRes.ok) return extractMiss('embed_failed', vmRes.status);
+    let vmHtml: string;
+    try {
+      vmHtml = (await vmRes.text()).replace(/\\\//g, '/');
+    } catch (error) {
+      return fetchFailureOutcome(error, signal);
+    }
     const vmFile =
       /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/.exec(vmHtml)?.[1]?.trim() ||
       /https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/.exec(vmHtml)?.[0] ||
       '';
-    if (!vmFile || !/^https?:\/\//i.test(vmFile)) return null;
+    if (!vmFile || !/^https?:\/\//i.test(vmFile)) {
+      return extractMiss('embed_failed');
+    }
     const vmOrigin = originOfUrl(vmRes.url || vidmolyUrl) || 'https://vidmoly.net';
     const vmHeaders: Record<string, string> = {
       Referer: vidmolyUrl,
@@ -2028,12 +2394,18 @@ const extractTooniboy = async (
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      return null;
+      return fetchFailureOutcome(error, signal);
     }
-    if (!vmMasterRes.ok) return null;
-    const vmManifest = await vmMasterRes.text();
-    if (!vmManifest.includes('#EXTM3U')) return null;
+    if (!vmMasterRes.ok) {
+      return extractMiss('embed_failed', vmMasterRes.status);
+    }
+    let vmManifest: string;
+    try {
+      vmManifest = await vmMasterRes.text();
+    } catch (error) {
+      return fetchFailureOutcome(error, signal);
+    }
+    if (!vmManifest.includes('#EXTM3U')) return extractMiss('embed_failed');
     // Vidmoly muxes one untagged audio track; only claim Hindi when the
     // manifest proves a default Hindi track, else strip the claim/name.
     const provenHindi = tooniboyManifestHasHindiDefault(vmManifest);
@@ -2055,7 +2427,7 @@ const extractTooniboy = async (
       provenHindi ? 'verified Hindi' : 'no Hindi track (labelled as non-Hindi)',
       shortUrl(vmFile),
     );
-    return {
+    return extractSuccess({
       ...source,
       uri: vmFile,
       kind: 'hls',
@@ -2071,30 +2443,50 @@ const extractTooniboy = async (
       ...(vmResolution
         ? { resolution: vmResolution, quality: `${vmResolution}p` }
         : {}),
-    };
+    });
   };
 
   const firstSuccess = async (
     urls: string[],
-    fn: (url: string, episodeUrl: string) => Promise<StreamflixSource | null>,
+    fn: (
+      url: string,
+      episodeUrl: string,
+    ) => Promise<InternalExtractOutcome>,
     episodeUrl: string,
-  ): Promise<StreamflixSource | null> => {
+  ): Promise<InternalExtractOutcome> => {
+    let lastOutcome = extractMiss('embed_failed');
     for (const u of urls) {
-      const hit = await fn(u, episodeUrl);
-      if (hit) return hit;
+      const outcome = await fn(u, episodeUrl);
+      if (outcome.source) return outcome;
+      lastOutcome = outcome;
     }
-    return null;
+    return lastOutcome;
   };
+
+  // When several targets/candidates/embeds miss, keep the most actionable
+  // reason: transient network/timeout (outer retry can help) first, then a
+  // proven manifest_no_hindi, then the structural episode/embed misses.
+  const failureRank = (outcome: InternalExtractOutcome): number => {
+    if (outcome.reason === 'network' || outcome.reason === 'timeout') return 3;
+    if (outcome.reason === 'manifest_no_hindi') return 2;
+    return 1;
+  };
+  const preferFailure = (
+    current: InternalExtractOutcome | null,
+    next: InternalExtractOutcome,
+  ): InternalExtractOutcome =>
+    !current || failureRank(next) > failureRank(current) ? next : current;
 
   const tryCandidate = async (
     candidate: Candidate,
-  ): Promise<StreamflixSource | null> => {
+  ): Promise<InternalExtractOutcome> => {
     const relativeUrl = candidate.row.url || '';
     const slug = relativeUrl
       .replace(/^\/?(?:series|movies|episode)\//, '')
       .replace(/\/+$/, '')
       .split(/[?#]/)[0];
-    if (!slug) return null;
+    if (!slug) return extractMiss('episode_not_found');
+    let lastOutcome: InternalExtractOutcome | null = null;
     for (const target of episodeTargets) {
       let episodeUrl = '';
       if (mediaType === 'movie') {
@@ -2108,12 +2500,14 @@ const extractTooniboy = async (
           TOONIBOY_PAGE_TIMEOUT_MS,
           signal,
         );
-        if (seasonPage) {
+        if (seasonPage.ok) {
           episodeUrl = findTooniboyEpisodeUrl(
             seasonPage.text,
             target.season,
             target.episode,
           );
+        } else if (seasonPage.reason === 'timeout') {
+          return extractMiss('timeout', seasonPage.httpStatus);
         }
         if (!episodeUrl) {
           const seriesPage = await fetchTooniboyText(
@@ -2122,12 +2516,14 @@ const extractTooniboy = async (
             TOONIBOY_PAGE_TIMEOUT_MS,
             signal,
           );
-          if (seriesPage) {
+          if (seriesPage.ok) {
             episodeUrl = findTooniboyEpisodeUrl(
               seriesPage.text,
               target.season,
               target.episode,
             );
+          } else if (seriesPage.reason === 'timeout') {
+            return extractMiss('timeout', seriesPage.httpStatus);
           }
         }
         if (!episodeUrl) {
@@ -2137,14 +2533,31 @@ const extractTooniboy = async (
           episodeUrl = `${TOONIBOY_ORIGIN}/episode/${baseSlug}-${target.season}x${target.episode}/`;
         }
       }
-      if (!episodeUrl) continue;
+      if (!episodeUrl) {
+        lastOutcome = preferFailure(
+          lastOutcome,
+          extractMiss('episode_not_found'),
+        );
+        continue;
+      }
       const episodePage = await fetchTooniboyText(
         episodeUrl,
         `${TOONIBOY_ORIGIN}/`,
         TOONIBOY_PAGE_TIMEOUT_MS,
         signal,
       );
-      if (!episodePage) continue;
+      if (!episodePage.ok) {
+        if (episodePage.reason === 'timeout') {
+          return extractMiss('timeout', episodePage.httpStatus);
+        }
+        lastOutcome = preferFailure(
+          lastOutcome,
+          episodePage.reason === 'network'
+            ? extractMiss('network', episodePage.httpStatus)
+            : extractMiss('episode_not_found', episodePage.httpStatus),
+        );
+        continue;
+      }
       const pageHtml = episodePage.text.replace(/\\\//g, '/');
       const rubyUrls = Array.from(
         new Set(
@@ -2160,7 +2573,10 @@ const extractTooniboy = async (
           ) ?? [],
         ),
       ).slice(0, 2);
-      if (!rubyUrls.length && !vidmolyUrls.length) continue;
+      if (!rubyUrls.length && !vidmolyUrls.length) {
+        lastOutcome = preferFailure(lastOutcome, extractMiss('no_embed'));
+        continue;
+      }
       // Extract both embeds concurrently: the second becomes an
       // alternateSource so a probe-dead primary falls through to its sibling
       // instead of discarding it (Ruby dead => Vidmoly never tried before).
@@ -2168,30 +2584,44 @@ const extractTooniboy = async (
         firstSuccess(rubyUrls, extractRuby, episodeUrl),
         firstSuccess(vidmolyUrls, extractVidmoly, episodeUrl),
       ]);
-      const found = [ruby, vidmoly].filter(
-        (x): x is StreamflixSource => x != null,
-      );
-      if (!found.length) continue;
+      const found = [ruby, vidmoly]
+        .map((outcome) => outcome.source)
+        .filter((x): x is StreamflixSource => x != null);
+      if (!found.length) {
+        const failures = [
+          ...(rubyUrls.length ? [ruby] : []),
+          ...(vidmolyUrls.length ? [vidmoly] : []),
+        ];
+        for (const failure of failures) {
+          lastOutcome = preferFailure(lastOutcome, failure);
+        }
+        continue;
+      }
       const [primary, ...rest] = found;
-      if (!rest.length) return primary;
-      return {
+      if (!rest.length) return extractSuccess(primary);
+      return extractSuccess({
         ...primary,
         alternateSources: rest.map((alt, i) => ({
           ...alt,
           id: `${source.id}-alt${i + 1}`,
           alternateSources: undefined,
         })),
-      };
+      });
     }
-    return null;
+    return lastOutcome ?? extractMiss('episode_not_found');
   };
 
-  for (const candidate of candidates) {
-    const hit = await tryCandidate(candidate);
-    if (hit) return hit;
+  let lastCandidateOutcome: InternalExtractOutcome | null = null;
+  for (const candidate of candidatesToTry) {
+    const outcome = await tryCandidate(candidate);
+    if (outcome.source) return outcome;
+    lastCandidateOutcome = preferFailure(lastCandidateOutcome, outcome);
   }
-  // Search lists only movies for some series (e.g. Doraemon) and episode
-  // lookup can miss on a listed candidate: fall back to the title slug.
+  // Search lists only movies for some series (e.g. Doraemon), search can
+  // error/parse-fail/be ambiguous/find nothing, and episode lookup can miss
+  // on a listed candidate: fall back to the deterministic title slug. A
+  // search failure forces the slug attempt even when it names the same
+  // slug as an ambiguous candidate.
   const slug = slugCandidate();
   const slugOf = (url?: string) =>
     (url || '')
@@ -2200,11 +2630,18 @@ const extractTooniboy = async (
       .replace(/-hindi-dub$/i, '');
   if (
     slug &&
-    !candidates.some((c) => slugOf(c.row.url) === slugOf(slug.row.url))
+    (searchFailure ||
+      !candidatesToTry.some((c) => slugOf(c.row.url) === slugOf(slug.row.url)))
   ) {
-    return tryCandidate(slug);
+    const slugOutcome = await tryCandidate(slug);
+    if (slugOutcome.source || searchFailure) return slugOutcome;
+    return preferFailure(lastCandidateOutcome, slugOutcome);
   }
-  return null;
+  return (
+    searchFailure ??
+    lastCandidateOutcome ??
+    extractMiss('no_title_match')
+  );
 };
 
 const safeList = async (
@@ -2450,47 +2887,176 @@ const probeLanguageDubs = async (
   }
 };
 
+const TRANSIENT_EXTRACT_REASONS: ReadonlySet<string> = new Set([
+  'network',
+  'timeout',
+  'key_unavailable',
+  'ticket_unavailable',
+  'negative_cache',
+]);
+
+const isTransientExtractOutcome = (outcome: InternalExtractOutcome): boolean =>
+  !outcome.source &&
+  ((outcome.reason != null &&
+    TRANSIENT_EXTRACT_REASONS.has(outcome.reason)) ||
+    outcome.httpStatus === 429 ||
+    (outcome.httpStatus != null && outcome.httpStatus >= 500));
+
+const abortableDelay = (
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+const extractSourceOutcome = async (
+  source: StreamflixSource,
+  signal: AbortSignal | undefined,
+  fallbackImdbId: string | null | undefined,
+  allowInternalRetry: boolean,
+): Promise<InternalExtractOutcome> => {
+  if (source.uri) return extractSuccess(source);
+  const knownExtractor =
+    source.extractor === 'meowtv' ||
+    source.extractor === 'videasy' ||
+    source.extractor === 'vidzee' ||
+    source.extractor === 'tooniboy' ||
+    isCatalogExtractor(source.extractor);
+  if (!knownExtractor) return extractMiss('unknown_extractor');
+  if (!source.extractUrl) return extractMiss('no_extract_url');
+  try {
+    // A malformed extract URL is a listing bug, not a network failure.
+    new URL(source.extractUrl);
+  } catch {
+    return extractMiss('no_extract_url');
+  }
+  try {
+    if (source.extractor === 'meowtv') {
+      return await extractMeowTv(source, signal, allowInternalRetry);
+    }
+    if (source.extractor === 'videasy') {
+      return await extractVideasy(source, signal, fallbackImdbId);
+    }
+    if (source.extractor === 'vidzee') {
+      return await extractVidzee(source, signal, allowInternalRetry);
+    }
+    if (source.extractor === 'tooniboy') {
+      return await extractTooniboy(source, signal);
+    }
+    if (isCatalogProviderBackedOff(source.extractor)) {
+      log('catalog: backing off', source.extractor);
+      return extractMiss('negative_cache');
+    }
+    const resolved = (await extractCatalogSource(
+      source as unknown as Parameters<typeof extractCatalogSource>[0],
+      signal,
+    )) as StreamflixSource | null;
+    noteCatalogOutcome(source.extractor, resolved !== null);
+    return resolved ? extractSuccess(resolved) : extractMiss('empty_sources');
+  } catch (error) {
+    // Parent abort propagates; an internal streamflixFetch deadline
+    // (AbortError with the parent signal still live) is a timeout miss.
+    if (signal?.aborted) throw error;
+    if (isAbortError(error)) return extractMiss('timeout');
+    log(
+      'resolveSource: error',
+      source.name,
+      error instanceof Error ? error.message : error,
+    );
+    return extractMiss('exception');
+  }
+};
+
+const resolveSourceOutcome = async (
+  source: StreamflixSource,
+  signal: AbortSignal | undefined,
+  fallbackImdbId: string | null | undefined,
+  allowTransientRetry: boolean,
+): Promise<ExtractOutcome> => {
+  const first = await extractSourceOutcome(
+    source,
+    signal,
+    fallbackImdbId,
+    true,
+  );
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  if (
+    first.source ||
+    !allowTransientRetry ||
+    // MeowTV/Vidzee already spent their internal retry on this attempt;
+    // stacking the transient retry on top would double-retry one miss.
+    first.retriedInternally ||
+    !isTransientExtractOutcome(first)
+  ) {
+    return publicExtractOutcome(first);
+  }
+  clearExtractorNegativeCache(source.extractor);
+  await abortableDelay(250, signal);
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  // The internal-retry flag carries over: it is still available on this
+  // attempt only because the first attempt did not spend it.
+  const second = await extractSourceOutcome(
+    source,
+    signal,
+    fallbackImdbId,
+    !first.retriedInternally,
+  );
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  return publicExtractOutcome(second);
+};
+
+const resolveSourceWithReason = async (
+  source: StreamflixSource,
+  signal?: AbortSignal,
+  imdbId?: string | null,
+): Promise<ExtractOutcome> =>
+  resolveSourceOutcome(source, signal, imdbId, true);
+
 const resolveSource = async (
   source: StreamflixSource,
   signal?: AbortSignal,
   fallbackImdbId?: string | null,
-): Promise<StreamflixSource | null> => {
-  if (source.uri) return source;
-  try {
-    if (source.extractor === 'meowtv') return await extractMeowTv(source, signal);
-    if (source.extractor === 'videasy') {
-      return await extractVideasy(source, signal, fallbackImdbId);
-    }
-    if (source.extractor === 'vidzee') return await extractVidzee(source, signal);
-    if (source.extractor === 'tooniboy') {
-      return await extractTooniboy(source, signal);
-    }
-    if (isCatalogExtractor(source.extractor)) {
-      if (isCatalogProviderBackedOff(source.extractor)) {
-        log('catalog: backing off', source.extractor);
-        return null;
-      }
-      const resolved = (await extractCatalogSource(
-        source as unknown as Parameters<typeof extractCatalogSource>[0],
-        signal,
-      )) as StreamflixSource | null;
-      noteCatalogOutcome(source.extractor, resolved !== null);
-      return resolved;
-    }
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
-    log('resolveSource: error', source.name, error instanceof Error ? error.message : error);
-  }
-  return null;
-};
+): Promise<StreamflixSource | null> =>
+  (await resolveSourceOutcome(source, signal, fallbackImdbId, false)).source;
 
 const resolve = async (
   req: StreamflixResolveRequest,
   signal?: AbortSignal,
 ): Promise<StreamflixResolvedStream | null> => {
   const sources = await listSources(req, signal);
-  const ordered = rankSources(sources, { isAnime: req.isAnime === true }).map(
-    (entry) => entry.source,
+  const ordered = capCatalogCandidates(
+    rankSources(sources, { isAnime: req.isAnime === true }).map(
+      (entry) => entry.source,
+    ),
   );
   const toResolved = (winner: StreamflixSource): StreamflixResolvedStream => ({
     uri: winner.uri,
@@ -2553,10 +3119,12 @@ export const isStreamflixServer = (server: {
 export const StreamflixService = {
   listSources,
   resolveSource,
+  resolveSourceWithReason,
   resolve,
   probeStreamUrl,
   probeLanguageDubs,
   flattenAlternates,
   isExtractorUnavailable,
   resetTransientCaches,
+  clearExtractorNegativeCache,
 };

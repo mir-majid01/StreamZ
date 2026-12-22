@@ -977,12 +977,14 @@ describe('maintenance policy', () => {
       { enabled: true, message: 'hi', startsAt: -1 }, // negative epoch
       { enabled: true, message: 'hi', startsAt: 1_000_000, endsAt: 500_000 }, // end before start
       { enabled: true, message: 'hi', updatedAt: 'now' }, // not a number
-      { message: 'hi' },                   // missing required enabled
-      { enabled: true },                   // missing required message
     ];
     for (const over of bad) {
       await assertFails(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), { ...GOOD, ...over }));
     }
+    // Missing-field cases must be written as complete documents: spreading
+    // over GOOD would keep the field, producing a valid notice.
+    await assertFails(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), { message: 'hi' }));
+    await assertFails(setDoc(doc(staff('admin'), 'maintenancePolicy', 'latest'), { enabled: true }));
   });
 
   it('refuses an extra field', async () => {
