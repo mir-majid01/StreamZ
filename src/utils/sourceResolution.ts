@@ -191,6 +191,29 @@ export function capCatalogCandidates<T extends { extractor?: string; id?: string
   });
 }
 
+/** Dedupe direct candidates by host+path (volatile query stripped) before
+ * probing: mirrors of the same file waste wave slots. Rank order preserved,
+ * explicit pick always kept. Extractable stubs (no uri) pass through. */
+export function dedupeCandidates<T extends { uri?: string; id?: string }>(
+  candidates: readonly T[],
+  keepId?: string | null,
+): T[] {
+  const seen = new Set<string>();
+  return candidates.filter((candidate) => {
+    if (!candidate.uri || (keepId && candidate.id === keepId)) return true;
+    let key = candidate.uri;
+    try {
+      const parsed = new URL(candidate.uri);
+      key = `${parsed.host}${parsed.pathname}`;
+    } catch {
+      // Unparseable URI: dedupe on the raw string.
+    }
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Tooniboy (search->episode->embed->master) cannot finish inside the 5s
  * first-contact budget by construction, so it gets the patient budget up
  * front. Catalog extractors deliberately do NOT: they run only in the
@@ -202,7 +225,8 @@ export function budgetForExtractor(extractor: string|undefined, attempt: number,
 }
 
 /** Max concurrent candidate checks per batch so dead hosts fail together. */
-export const CANDIDATE_CONCURRENCY = 4;
+/** Wave size: top candidates race together (research target 6-10 first wave). */
+export const CANDIDATE_CONCURRENCY = 8;
 
 export type BatchCandidateOutcome<R> =
   | { status: 'ok'; value: R }
@@ -379,10 +403,11 @@ export function raceCandidateBatch<T, R>(
  * (12s) could hold "choosing the best match" for ~70s before failover.
  * At the deadline the resolver stops probing new candidates, plays the
  * best unverified direct fallback if one exists, else fails over to the
- * next server. 25s keeps a slow-but-alive listing+candidate path viable
+ * next server. 15s (research target 12-15s to first proven source; catalog
+ * fallback runs inside it, after the fast wave) keeps a slow-but-alive path viable
  * while guaranteeing the user sees playback or a failover, not a spinner.
  */
-export const SELECTION_DEADLINE_MS = 25_000;
+export const SELECTION_DEADLINE_MS = 15_000;
 
 export function remainingSelectionBudgetMs(
   startedAtMs: number,

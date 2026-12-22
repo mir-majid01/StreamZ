@@ -98,6 +98,7 @@ import {
   budgetForAttempt,
   budgetForExtractor,
   capCatalogCandidates,
+  dedupeCandidates,
   CANDIDATE_CONCURRENCY,
   deriveStage,
   isBudgetFailure,
@@ -1650,8 +1651,11 @@ export const PlayerScreen = ({
           : orderedWithLangFallback;
         // Then the failover bookkeeping, unchanged: a candidate that already
         // yielded nothing for this target does not get a second turn.
-        const order = capCatalogCandidates(
-          attempted.filter((s) => !triedStreamflixIdsRef.current.has(s.id)),
+        const order = dedupeCandidates(
+          capCatalogCandidates(
+            attempted.filter((s) => !triedStreamflixIdsRef.current.has(s.id)),
+            picked?.id,
+          ),
           picked?.id,
         );
         const rankIndexOf = new Map(order.map((c, i) => [c.id, i]));

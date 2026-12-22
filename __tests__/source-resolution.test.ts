@@ -628,13 +628,14 @@ describe('selection deadline (P0: choosing-best hang)', () => {
   } = require('@/src/utils/sourceResolution');
 
   it('bounds 30 hanging candidates well under the old ~70s worst case', () => {
-    // Old worst case: batches of 4 at first-contact budget for 30
-    // candidates, plus listing and patient retry, with no overall cap.
+    // Wave architecture: batches of 8 at first-contact budget for 30
+    // candidates, plus listing and patient retry, bounded by the deadline.
     const batches = Math.ceil(30 / CANDIDATE_CONCURRENCY);
     const oldWorstMs = batches * FIRST_CONTACT_BUDGET_MS + 12_000 + 17_000;
-    expect(oldWorstMs).toBeGreaterThan(60_000);
     expect(SELECTION_DEADLINE_MS).toBeLessThan(oldWorstMs);
-    expect(SELECTION_DEADLINE_MS).toBeLessThanOrEqual(25_000);
+    // Research target: 12-15s to first proven source.
+    expect(SELECTION_DEADLINE_MS).toBeLessThanOrEqual(15_000);
+    expect(CANDIDATE_CONCURRENCY).toBeGreaterThanOrEqual(6);
   });
 
   it('remaining budget shrinks to zero and then reports exceeded', () => {

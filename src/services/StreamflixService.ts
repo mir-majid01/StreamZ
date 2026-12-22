@@ -22,6 +22,7 @@ import { fetchHlsMasterInfo } from '@/src/utils/hlsVariants';
 import {
   CANDIDATE_CONCURRENCY,
   capCatalogCandidates,
+  dedupeCandidates,
   raceCandidateBatch,
 } from '@/src/utils/sourceResolution';
 import {
@@ -63,7 +64,7 @@ const HEXA_TOKEN_MAX_USES = 18;
 const HEXA_NEGATIVE_TTL_MS = 45000;
 const MEOWTV_TICKET_TTL_MS = 8 * 60 * 1000;
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 2600;
+const PROBE_TIMEOUT_MS = 1500;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36';
 const DESKTOP_USER_AGENT =
@@ -3069,9 +3070,11 @@ const resolve = async (
   signal?: AbortSignal,
 ): Promise<StreamflixResolvedStream | null> => {
   const sources = await listSources(req, signal);
-  const ordered = capCatalogCandidates(
-    rankSources(sources, { isAnime: req.isAnime === true }).map(
-      (entry) => entry.source,
+  const ordered = dedupeCandidates(
+    capCatalogCandidates(
+      rankSources(sources, { isAnime: req.isAnime === true }).map(
+        (entry) => entry.source,
+      ),
     ),
   );
   const toResolved = (winner: StreamflixSource): StreamflixResolvedStream => ({

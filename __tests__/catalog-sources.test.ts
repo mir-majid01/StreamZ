@@ -27,6 +27,7 @@ import { selectDubDiscoveryCandidates } from '@/src/utils/dubEvidence';
 import {
   budgetForExtractor,
   capCatalogCandidates,
+  dedupeCandidates,
   CATALOG_FALLBACK_MAX_CANDIDATES,
   FIRST_CONTACT_BUDGET_MS,
 } from '@/src/utils/sourceResolution';
@@ -363,6 +364,10 @@ describe('catalog source lister and extraction', () => {
     expect(capped.filter((s) => s.extractor !== 'vidrock')).toHaveLength(
       CATALOG_FALLBACK_MAX_CANDIDATES,
     );
+    // Dedupe mirrors of the same file before probing.
+    const mirror = { ...fast, id: 'vidrock-2', uri: 'https://example.com/master.m3u8?token=abc' };
+    expect(dedupeCandidates([fast, mirror])).toEqual([fast]);
+    expect(dedupeCandidates([fast, mirror], 'vidrock-2')).toHaveLength(2);
     // An explicit user pick is never capped away.
     const picked = stubs[stubs.length - 1];
     expect(capCatalogCandidates(stubs, picked.id)).toContain(picked);
