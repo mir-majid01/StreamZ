@@ -619,7 +619,14 @@ export const VipDetailScreen = ({
               ) : (
                 <Play size={16} color="#FFFFFF" fill="#FFFFFF" />
               )}
-              <Text size="sm" bold numberOfLines={1} className="text-white">
+              <Text
+                size="sm"
+                bold
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{ flexShrink: 1 }}
+                className="text-white"
+              >
                 Watch in Landscape
               </Text>
             </Pressable>
@@ -637,7 +644,14 @@ export const VipDetailScreen = ({
                 ) : (
                   <Download size={15} color="#FFFFFF" />
                 )}
-                <Text size="xs" bold className="text-white">
+                <Text
+                  size="xs"
+                  bold
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={{ flexShrink: 1 }}
+                  className="text-white"
+                >
                   {isSaved ? 'Saved' : isDownloading ? 'Saving' : 'Download'}
                 </Text>
               </Pressable>
@@ -908,11 +922,13 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     height: 46,
+    paddingHorizontal: 14,
     borderRadius: 12,
     backgroundColor: '#E50914',
   },

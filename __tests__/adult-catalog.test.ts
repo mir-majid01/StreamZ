@@ -4,6 +4,7 @@ jest.mock('@/src/firebase/vip/api', () => ({
 
 import {
   ADULT_CATEGORIES,
+  ADULT_CATEGORY_GROUPS,
   epornerHexHashToBase36,
   extractEpornerHashFromHtml,
   fetchAdultVideos,
@@ -29,6 +30,20 @@ describe('AdultCatalogService', () => {
     expect(labels).toEqual(
       expect.arrayContaining(['Hentai 18+']),
     );
+  });
+
+  it('keeps the vault chip row short and unambiguous', () => {
+    expect(ADULT_CATEGORY_GROUPS.length).toBeLessThanOrEqual(10);
+    expect(ADULT_CATEGORY_GROUPS[0].id).toBe('mixed');
+    expect(ADULT_CATEGORY_GROUPS[0].query).toBe('__mixed__');
+    const ids = new Set(ADULT_CATEGORY_GROUPS.map((c) => c.id));
+    expect(ids.size).toBe(ADULT_CATEGORY_GROUPS.length);
+    // Every group shares the AdultCategory shape the screen already consumes.
+    for (const group of ADULT_CATEGORY_GROUPS) {
+      expect(typeof group.label).toBe('string');
+      expect(group.label.length).toBeGreaterThan(0);
+      expect(typeof group.query).toBe('string');
+    }
   });
 
   it('merges sibling hentai/3D feeds round-robin and dedupes repeated videos', async () => {

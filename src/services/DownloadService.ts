@@ -6,6 +6,11 @@ import type { ReactVideoSource } from 'react-native-video';
 import { getTitle, type MediaItem } from '@/src/types';
 import { originOf } from '@/src/utils/streamUrl';
 import { downloadRetryDelayMs } from '@/src/utils/downloadRetry';
+import {
+  downloadFileRanged,
+  probeRangeSupport,
+  RANGED_MIN_FILE_BYTES,
+} from '@/src/utils/rangedDownload';
 import type { PlaybackServer } from '@/src/hooks/useServers';
 import {
   WEBVIEW_USER_AGENT,
@@ -956,19 +961,39 @@ class DownloadServiceImpl {
       const controller = new AbortController();
       this.trackAbort(id, controller);
       try {
-        await File.downloadFileAsync(url, partFile, {
-          headers: job.headers,
-          idempotent: true,
-          signal: controller.signal,
-          onProgress: ({ bytesWritten, totalBytes }) => {
-            if (this.cancelled.has(id)) return;
-            if (totalBytes > 0) reportedTotal = totalBytes;
-            this.updateJob(id, {
-              bytesWritten,
-              totalBytes: totalBytes > 0 ? totalBytes : undefined,
-            });
-          },
-        });
+        // Big direct files go through parallel range requests when the host
+        // honours them (signed R2, workers.dev and cdn fronts overwhelmingly
+        // do): one connection's throughput is the old ceiling, and a failure
+        // at 90% restarted from zero. Small files, or hosts that answer a
+        // range probe with 200, keep the plain single-stream path.
+        const probe = await probeRangeSupport(url, job.headers, controller.signal);
+        if (probe.supported && probe.totalSize >= RANGED_MIN_FILE_BYTES) {
+          reportedTotal = probe.totalSize;
+          this.updateJob(id, { totalBytes: probe.totalSize });
+          await downloadFileRanged(url, partFile, {
+            headers: job.headers,
+            totalSize: probe.totalSize,
+            signal: controller.signal,
+            onProgress: (bytes, total) => {
+              if (this.cancelled.has(id)) return;
+              this.updateJob(id, { bytesWritten: bytes, totalBytes: total });
+            },
+          });
+        } else {
+          await File.downloadFileAsync(url, partFile, {
+            headers: job.headers,
+            idempotent: true,
+            signal: controller.signal,
+            onProgress: ({ bytesWritten, totalBytes }) => {
+              if (this.cancelled.has(id)) return;
+              if (totalBytes > 0) reportedTotal = totalBytes;
+              this.updateJob(id, {
+                bytesWritten,
+                totalBytes: totalBytes > 0 ? totalBytes : undefined,
+              });
+            },
+          });
+        }
         await assertPlausibleDownload(partFile, 'file');
         // Container sniff on a bounded head read: an error page or wrong
         // content must not complete as a movie. (assertPlausibleDownload

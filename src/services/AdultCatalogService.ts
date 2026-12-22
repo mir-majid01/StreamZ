@@ -172,6 +172,14 @@ export const ADULT_CATEGORIES: AdultCategory[] = [
  * Parody, Cosplay, POV/VR, Uncensored) plus anime 18+ content feed into this one catalog.
  */
 const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
+  // Broad group feeds: each vault chip below interleaves several granular queries so the
+  // main row stays short while the feed stays wide. (The granular ADULT_CATEGORIES list
+  // stays available in Browse All.)
+  'western': ['american', 'european'],
+  'asian desi': ['asian', 'indian desi'],
+  'amateur pov': ['amateur', 'homemade', 'pov', 'solo'],
+  'couples groups': ['lesbian', 'threesome', 'interracial', 'romantic', 'cosplay'],
+  'hardcore fetish': ['hardcore', 'anal', 'blowjob', 'bdsm'],
   'hentai 18+': [
     'hentai',
     '3d hentai',
@@ -197,6 +205,25 @@ const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
     'animated adult',
   ],
 };
+
+/**
+ * The short chip row shown at the top of the vault: broad groups instead of the full
+ * granular list, so the default browsing surface stays clean. Every group either reuses
+ * a single query or interleaves several through `ADULT_CATEGORY_MULTI_FEEDS`, so grouping
+ * changes what is fetched, not just what is labelled. The full granular list remains one
+ * tap away in Browse All.
+ */
+export const ADULT_CATEGORY_GROUPS: AdultCategory[] = [
+  { id: 'mixed', label: 'Mixed Feed', query: '__mixed__' },
+  { id: 'g-milf', label: 'MILF', query: 'milf' },
+  { id: 'g-teen18', label: 'Teen 18+', query: 'teen' },
+  { id: 'g-western', label: 'Western', query: 'western' },
+  { id: 'g-asian-desi', label: 'Asian & Desi', query: 'asian desi' },
+  { id: 'g-amateur-pov', label: 'Amateur & POV', query: 'amateur pov' },
+  { id: 'g-couples', label: 'Couples & Groups', query: 'couples groups' },
+  { id: 'g-hardcore', label: 'Hardcore & Fetish', query: 'hardcore fetish' },
+  { id: 'g-hentai', label: 'Hentai 18+', query: 'hentai 18+' },
+];
 
 export type AdultSortOrder = 'latest' | 'top-weekly' | 'most-popular' | 'top-rated';
 

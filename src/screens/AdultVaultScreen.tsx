@@ -48,6 +48,7 @@ import {
 } from '@/src/firebase/vip/api';
 import {
   ADULT_CATEGORIES,
+  ADULT_CATEGORY_GROUPS,
   ADULT_SORT_OPTIONS,
   fetchAdultVideos,
   loadVipCustomFeed,
@@ -172,7 +173,7 @@ export const AdultVaultScreen = ({
 
   const [tab, setTab] = useState<VaultTab>('videos');
   const [query, setQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState(ADULT_CATEGORIES[0]);
+  const [selectedCategory, setSelectedCategory] = useState(ADULT_CATEGORY_GROUPS[0]);
   const [sortOrder, setSortOrder] = useState<AdultSortOrder>('latest');
 
   const [videos, setVideos] = useState<AdultVideoItem[]>([]);
@@ -931,7 +932,7 @@ export const AdultVaultScreen = ({
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.spaciousChipRow}
           >
-            {ADULT_CATEGORIES.map((cat) => {
+            {ADULT_CATEGORY_GROUPS.map((cat) => {
               const active = selectedCategory.id === cat.id && !query.trim();
               return (
                 <Pressable
