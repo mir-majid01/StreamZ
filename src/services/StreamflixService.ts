@@ -2707,42 +2707,56 @@ const listSources = async (
     req.tmdbId,
     req.mediaType === 'tv' ? `${req.season}x${req.episode}` : 'movie',
   );
-  // Start primary direct lister alongside Hexa and VidLink. As soon as Vidrock
-  // returns playable sources, cap how long slow/failing secondary listers can
-  // hold playback preparation before the app starts resolving a stream.
-  const vidrockPromise = safeList('vidrock', () => listVidrock(req, signal), signal);
-  const hexaPromise = safeList('hexa', () => listHexa(req, signal), signal);
-  const vidlinkPromise = safeList('vidlink', () => listVidlinkApi(req, signal), signal);
-
-  const vidrock = await vidrockPromise;
+  // Race all direct listers: first non-empty result wins, the rest get a
+  // short grace, and listing is hard-capped. Previously Vidrock was awaited
+  // unbounded — a slow Vidrock blew the 5s first-contact listing budget,
+  // PlayerScreen retried the whole listing, and "listed" landed at ~10s
+  // (qa-2 diagnostics) before any candidate was even tried.
+  const listers = [
+    safeList('vidrock', () => listVidrock(req, signal), signal),
+    safeList('hexa', () => listHexa(req, signal), signal),
+    safeList('vidlink', () => listVidlinkApi(req, signal), signal),
+  ];
+  const LISTING_HARD_CAP_MS = 4_500;
+  const listingStartedAt = Date.now();
+  const results: StreamflixSource[][] = [[], [], []];
+  let settledCount = 0;
+  let firstNonEmptyAt: number | null = null;
+  await new Promise<void>((resolveWait) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        clearTimeout(capTimer);
+        resolveWait();
+      }
+    };
+    const capTimer = setTimeout(finish, LISTING_HARD_CAP_MS);
+    listers.forEach((promise, index) => {
+      void promise.then((sources) => {
+        results[index] = sources;
+        settledCount += 1;
+        if (sources.length > 0 && firstNonEmptyAt === null) {
+          firstNonEmptyAt = Date.now();
+          const graceMs =
+            sources.length >= 3 ||
+            sources.some((s) => !WEAK_PRIMARY_HOST_RE.test(s.uri))
+              ? SECONDARY_LIST_GRACE_MS
+              : WEAK_PRIMARY_SECONDARY_GRACE_MS;
+          const remainingCap =
+            LISTING_HARD_CAP_MS - (Date.now() - listingStartedAt);
+          setTimeout(finish, Math.max(0, Math.min(graceMs, remainingCap)));
+        }
+        if (settledCount === listers.length) finish();
+      });
+    });
+  });
   if (signal?.aborted) {
     const err = new Error('Aborted');
     err.name = 'AbortError';
     throw err;
   }
-
-  const hasFastPrimary =
-    vidrock.length >= 3 ||
-    vidrock.some((s) => !WEAK_PRIMARY_HOST_RE.test(s.uri));
-  const secondaryGraceMs = hasFastPrimary
-    ? SECONDARY_LIST_GRACE_MS
-    : WEAK_PRIMARY_SECONDARY_GRACE_MS;
-
-  const secondaryWait =
-    vidrock.length > 0
-      ? settleWithin(
-          Promise.all([hexaPromise, vidlinkPromise]),
-          secondaryGraceMs,
-          [[], []] as [StreamflixSource[], StreamflixSource[]],
-        )
-      : Promise.all([hexaPromise, vidlinkPromise]);
-
-  const [hexa, vidlink] = await secondaryWait;
-  if (signal?.aborted) {
-    const err = new Error('Aborted');
-    err.name = 'AbortError';
-    throw err;
-  }
+  const [vidrock, hexa, vidlink] = results;
   const meowtv = isExtractorUnavailable('meowtv') ? [] : listMeowTv(req);
   const videasy = isExtractorUnavailable('videasy') ? [] : listVideasy(req);
   const vidzee = isExtractorUnavailable('vidzee') ? [] : listVidzee(req);
