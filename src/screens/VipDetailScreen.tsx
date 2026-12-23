@@ -320,7 +320,9 @@ export const VipDetailScreen = ({
       let directFallbacks: Array<{ url: string; label: string }> = [];
       vipDebugLog('play:resolve-start', { source: params.source });
       if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id);
+        const resolved = await resolveAdultVideoStreams(params.video.id, {
+          expectedDurationSec: params.video.durationSec,
+        });
         playbackUrl = resolved.bestPlaybackUrl;
         headers = resolved.headers;
         // Same-video failover chain (HLS -> MP4 renditions): the player
@@ -449,7 +451,9 @@ export const VipDetailScreen = ({
       let qualities: AdultStreamQuality[] = [];
       let headers: Record<string, string> = {};
       if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id);
+        const resolved = await resolveAdultVideoStreams(params.video.id, {
+          expectedDurationSec: params.video.durationSec,
+        });
         qualities = resolved.mp4Qualities;
         headers = resolved.headers;
       } else {

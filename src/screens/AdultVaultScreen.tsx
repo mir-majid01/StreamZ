@@ -638,7 +638,9 @@ export const AdultVaultScreen = ({
     setActionNotice(null);
     setResolvingId(video.id);
     try {
-      const resolved = await resolveAdultVideoStreams(video.id);
+      const resolved = await resolveAdultVideoStreams(video.id, {
+        expectedDurationSec: video.durationSec,
+      });
       if (!mountedRef.current || !isFocusedRef.current || appStateRef.current !== 'active') {
         return;
       }

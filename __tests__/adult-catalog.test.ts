@@ -5,6 +5,7 @@ jest.mock('@/src/firebase/vip/api', () => ({
 import {
   ADULT_CATEGORIES,
   buildAdultPlaybackCandidates,
+  epornerDurationMatches,
   epornerPayloadIdentity,
   ADULT_CATEGORY_GROUPS,
   epornerHexHashToBase36,
@@ -507,6 +508,21 @@ describe('Batch 12-C VIP playback candidates + identity + debug log', () => {
     expect(epornerPayloadIdentity({ id: 98765, vid: 'abc123' }, 'abc123')).toBe(true);
     expect(epornerPayloadIdentity({ vid: 'other' }, 'abc123')).toBe(false);
     expect(epornerPayloadIdentity({}, 'abc123')).toBeNull();
+  });
+
+  it('duration guard refuses a resolved stream far off the searched length', () => {
+    // Live-verified: the xhr duration equals the search length_sec exactly.
+    expect(epornerDurationMatches(415, 415)).toBe(true);
+    expect(epornerDurationMatches(1209, 1209)).toBe(true);
+    // 20% tolerance absorbs rounding and encoder differences.
+    expect(epornerDurationMatches(480, 415)).toBe(true);
+    // A trailer/sample resolved for a feature: refuse.
+    expect(epornerDurationMatches(1200, 7200)).toBe(false);
+    expect(epornerDurationMatches(7200, 1200)).toBe(false);
+    // Missing or unusable duration on either side: no verdict, never blocks.
+    expect(epornerDurationMatches(undefined, 415)).toBeNull();
+    expect(epornerDurationMatches(0, 415)).toBeNull();
+    expect(epornerDurationMatches(415, undefined)).toBeNull();
   });
 
   it('resolved streams carry the failover candidate chain', async () => {

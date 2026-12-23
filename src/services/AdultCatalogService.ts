@@ -330,6 +330,37 @@ export function epornerPayloadIdentity(
   return named.includes(wanted);
 }
 
+/**
+ * Second, independent identity signal: the search API reported the video's
+ * length (`length_sec`) and the stream endpoint reports the duration of the
+ * video it actually resolved — verified byte-identical on live pages
+ * (415s→415s, 1209s→1209s). A divergence beyond 20% means the pipeline
+ * resolved something other than the card the user tapped; refusing beats
+ * playing a different movie under this card's artwork.
+ */
+export function epornerDurationMatches(
+  streamDuration: unknown,
+  expectedDurationSec: number | undefined,
+): boolean | null {
+  if (
+    typeof streamDuration !== 'number' ||
+    !Number.isFinite(streamDuration) ||
+    streamDuration <= 0
+  ) {
+    return null;
+  }
+  if (
+    expectedDurationSec == null ||
+    !Number.isFinite(expectedDurationSec) ||
+    expectedDurationSec <= 0
+  ) {
+    return null;
+  }
+  return (
+    Math.abs(streamDuration - expectedDurationSec) / expectedDurationSec <= 0.2
+  );
+}
+
 /** One request, own timeout — a slow embed fetch must not starve the XHR. */
 async function fetchWithTimeout(
   url: string,
@@ -870,7 +901,10 @@ async function resolveRedTubeVideoStreams(rawId: string): Promise<ResolvedAdultS
   }
 }
 
-export async function resolveAdultVideoStreams(videoId: string): Promise<ResolvedAdultStreams> {
+export async function resolveAdultVideoStreams(
+  videoId: string,
+  options: { expectedDurationSec?: number } = {},
+): Promise<ResolvedAdultStreams> {
   const cleanId = videoId.trim();
   if (!cleanId) throw new Error('Missing video ID');
   if (cleanId.startsWith('rt:')) {
@@ -949,6 +983,18 @@ export async function resolveAdultVideoStreams(videoId: string): Promise<Resolve
     });
     if (identity === false) {
       throw new Error('Stream identity mismatch for this video.');
+    }
+    const durationOk = epornerDurationMatches(
+      (payload as { duration?: unknown }).duration,
+      options.expectedDurationSec,
+    );
+    if (durationOk === false) {
+      const streamDuration = (payload as { duration?: unknown }).duration;
+      vipDebugLog('resolve:duration-mismatch', {
+        stream: typeof streamDuration === 'number' ? streamDuration : null,
+        expected: options.expectedDurationSec ?? null,
+      });
+      throw new Error('Stream duration mismatch for this video.');
     }
 
     const mp4Qualities: AdultStreamQuality[] = [];
