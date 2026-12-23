@@ -101,7 +101,13 @@ describe('batch6 hls classification carries totalDuration', () => {
     );
     // The decided assignment sits after the skipped block (checked only).
     expect(core.slice(skippedAt, decidedAt)).toContain('reportedSkippedTruncationRef');
-    expect(core).toContain('playlistDurationSeconds: hlsClassification.resolved');
+    // Playlist-less progressive media passes `undefined` (native container
+    // duration is the whole story); playlist-backed media passes the probed
+    // sum, and probed-but-unknown stays `null` (wait for corroboration).
+    expect(core).toContain('playlistDurationSeconds: hlsClassification.hasPlaylist');
+    expect(core).toContain(
+      'hlsClassification.resolved\n          ? hlsClassification.totalDurationSeconds',
+    );
     const screen = fs.readFileSync(
       path.join(process.cwd(), 'src/screens/PlayerScreen.tsx'),
       'utf8',

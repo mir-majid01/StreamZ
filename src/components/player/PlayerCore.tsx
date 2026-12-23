@@ -1181,11 +1181,19 @@ export const PlayerCore = ({
     resolved: boolean;
     /** Playlist #EXTINF sum corroborating (or refuting) native duration. */
     totalDurationSeconds: number | null;
+    /**
+     * False when this media has no playlist at all — a remote progressive
+     * file (mp4/mkv) is VOD by construction and its native duration is
+     * definitive, so the truncation guard must not wait for playlist
+     * corroboration that can never exist.
+     */
+    hasPlaylist: boolean;
   }>({
     mediaKey: '',
     type: 'UNKNOWN',
     resolved: false,
     totalDurationSeconds: null,
+    hasPlaylist: true,
   });
   const [nativeVideoTracks, setNativeVideoTracks] = useState<VideoTrack[]>([]);
   const [detectedResolutionLabel, setDetectedResolutionLabel] = useState<string | null>(null);
@@ -1955,12 +1963,29 @@ export const PlayerCore = ({
       type: 'UNKNOWN',
       resolved: false,
       totalDurationSeconds: null,
+      hasPlaylist: true,
     });
     if (!isHls || !masterUri || isOfflineSource) {
       setHlsVariants([]);
       setHlsAudioRenditions([]);
       hlsAudioRenditionsRef.current = [];
       hlsRenditionsSettledRef.current = true;
+      // A remote progressive file (mp4/mkv) has no manifest to classify, but
+      // it is VOD by construction — a single self-contained media file cannot
+      // be a sliding live window, and the player reads its duration straight
+      // from the container. Leaving it unclassified kept the truncated-stream
+      // guard pending forever, which is how a 20-minute sample/teaser played
+      // to the end as a full movie. Offline sources stay unclassified: local
+      // downloads are excluded from the guard anyway.
+      if (!isOfflineSource && masterUri) {
+        setHlsClassification({
+          mediaKey: mediaIdentityKey,
+          type: 'VOD',
+          resolved: true,
+          totalDurationSeconds: null,
+          hasPlaylist: false,
+        });
+      }
       evaluateAudioMismatch();
       return;
     }
@@ -1985,6 +2010,7 @@ export const PlayerCore = ({
           type: info.playlistType,
           resolved: true,
           totalDurationSeconds: info.playlistDurationSeconds,
+          hasPlaylist: true,
         });
         evaluateAudioMismatch();
       }
@@ -2040,6 +2066,7 @@ export const PlayerCore = ({
           type,
           resolved: true,
           totalDurationSeconds,
+          hasPlaylist: true,
         };
       });
     });
@@ -2403,8 +2430,14 @@ export const PlayerCore = ({
       durationSeconds: duration,
       expectedRuntimeMinutes,
       expectedRuntimeSettled: expectedRuntimeSettled === true,
-      playlistDurationSeconds: hlsClassification.resolved
-        ? hlsClassification.totalDurationSeconds
+      // A playlist-less progressive file has no #EXTINF sum to corroborate
+      // with — `undefined` tells the guard the native container duration is
+      // the whole story, while a probed-but-unknown playlist (`null`) still
+      // means "wait for corroboration".
+      playlistDurationSeconds: hlsClassification.hasPlaylist
+        ? hlsClassification.resolved
+          ? hlsClassification.totalDurationSeconds
+          : undefined
         : undefined,
     });
     // Still waiting for evidence — do NOT consume the one-shot decision.
