@@ -107,10 +107,12 @@ export const getAndroidBufferConfigValues = (
     minBufferMs,
     maxBufferMs,
     // A 1.2 s start threshold keeps the first frame quick; the rebuffer
-    // threshold is the one that decides how big a hiccup must be to stall
-    // playback and is deliberately left at the measured default (B3).
+    // threshold decides how big a hiccup must be to stall playback. Raised
+    // from the measured 2.5 s default (B3) to 4 s: the device logs showed
+    // stop-start storms (18 rebuffers in 30 s) on marginal sources where
+    // 2.5 s let playback resume into an empty pipe every time.
     bufferForPlaybackMs: 1200,
-    bufferForPlaybackAfterRebufferMs: 2500,
+    bufferForPlaybackAfterRebufferMs: 4000,
     cacheSizeMB,
   };
 };

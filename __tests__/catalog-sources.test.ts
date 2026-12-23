@@ -474,6 +474,41 @@ describe('catalog source lister and extraction', () => {
     expect(resolved!.quality).toBe('1080p');
   });
 
+  it('demotes sample/trailer-labelled candidates below the full movie', () => {
+    const ranked = rankMediaCandidates([
+      {
+        url: 'https://x.r2.cloudflarestorage.com/doomsday-teaser-4k.mkv?X-Amz=1',
+        resolution: 2160,
+        size: '300MB',
+        label: 'Doomsday Teaser 4K',
+      },
+      {
+        url: 'https://x.r2.cloudflarestorage.com/doomsday-full-1080.mkv?X-Amz=2',
+        resolution: 1080,
+        size: '2.4GB',
+        label: 'Doomsday 1080p',
+      },
+    ]);
+    expect(ranked[0].label).toBe('Doomsday 1080p');
+    expect(ranked[1].label).toBe('Doomsday Teaser 4K');
+  });
+
+  it('demotes files far smaller than the largest sibling even without labels', () => {
+    const ranked = rankMediaCandidates([
+      {
+        url: 'https://x.r2.cloudflarestorage.com/movie-part-sample.mkv',
+        resolution: 1080,
+        size: '400MB',
+      },
+      {
+        url: 'https://x.r2.cloudflarestorage.com/movie-full.mkv',
+        resolution: 1080,
+        size: '2.4GB',
+      },
+    ]);
+    expect(ranked[0].url).toContain('movie-full');
+  });
+
   it('returns null when the title has no matching hit on the provider', async () => {
     installFetchMock([
       domainsRoute,

@@ -39,6 +39,7 @@ import { CastSheet } from '@/src/components/CastSheet';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { isCatalogExtractor } from '@/src/services/catalog/providers';
+import { resolveAdultVideoByTitle } from '@/src/services/AdultCatalogService';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
@@ -255,6 +256,12 @@ export const DetailScreen = ({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [resolvingDownload, setResolvingDownload] = useState(false);
   const [imdbId, setImdbId] = useState<string | null>(null);
+  // Hentai TMDB catalog (privateVault): playback resolves through the adult
+  // catalog by title — the general stream chain has no hentai sources and
+  // returns wrong content for these titles. State drives the Play spinner
+  // and the refusal notice when nothing matches closely enough.
+  const [adultResolving, setAdultResolving] = useState(false);
+  const [adultNotice, setAdultNotice] = useState<string | null>(null);
   const imdbIdForDownloadRef = useRef<string | null>(null);
   imdbIdForDownloadRef.current = imdbId;
   const manualDownloadSourcePickRef = useRef(false);
@@ -455,6 +462,53 @@ export const DetailScreen = ({
       episode?: number;
       label?: string;
     }) => {
+      // Hentai TMDB catalog: never run the general stream chain for these
+      // titles — it has no hentai sources, so every server returns whatever
+      // it can find and the user watches a different show under this poster.
+      // Resolve through the adult catalog by title instead; on refusal stay
+      // on this screen with a notice rather than playing something wrong.
+      if (privateVault) {
+        if (adultResolving) return;
+        setAdultNotice(null);
+        setAdultResolving(true);
+        void (async () => {
+          try {
+            const runtimeMinutes = movie
+              ? ((details as MovieDetails | null)?.runtime ?? null)
+              : (episodes.find(
+                  (e) =>
+                    e.season_number === (opts?.season ?? selectedSeason) &&
+                    e.episode_number ===
+                      (opts?.episode ?? firstEpisode?.episode_number),
+                )?.runtime ?? null);
+            const match = await resolveAdultVideoByTitle({
+              title: opts?.label ?? getTitle(item),
+              expectedRuntimeMinutes: runtimeMinutes,
+            });
+            navigation.navigate('Player', {
+              item,
+              title: opts?.label ?? getTitle(item),
+              videoUrl: match.streams.bestPlaybackUrl,
+              customHeaders: match.streams.headers,
+              directPlayback: true,
+              directFallbacks: match.streams.playbackCandidates
+                .filter((c) => c.url !== match.streams.bestPlaybackUrl)
+                .map((c) => ({ url: c.url, label: c.label })),
+              privateVault: true,
+              isAnime: true,
+            });
+          } catch (e) {
+            setAdultNotice(
+              e instanceof Error
+                ? e.message
+                : 'No 18+ source could be resolved for this title.',
+            );
+          } finally {
+            setAdultResolving(false);
+          }
+        })();
+        return;
+      }
       // Resume like Home/History do, but only when the history entry is for
       // the exact target being played: a position from S2E3 must not be
       // applied to S1E1 (the hero Play target) or to another episode the
@@ -491,7 +545,20 @@ export const DetailScreen = ({
         })),
       });
     },
-    [item, navigation, privateVault, isAnime, getWatchHistoryEntry, seasons],
+    [
+      item,
+      navigation,
+      privateVault,
+      isAnime,
+      getWatchHistoryEntry,
+      seasons,
+      adultResolving,
+      movie,
+      details,
+      episodes,
+      selectedSeason,
+      firstEpisode,
+    ],
   );
 
   const onShare = async () => {
@@ -1579,6 +1646,7 @@ export const DetailScreen = ({
             <Button
               size="lg"
               className="w-full bg-foreground"
+              disabled={adultResolving}
               onPress={() =>
                 play(
                   !movie && selectedSeason != null && firstEpisode
@@ -1591,10 +1659,21 @@ export const DetailScreen = ({
                 )
               }
             >
-              <ButtonIcon as={Play} className="text-background" />
-              <ButtonText className="text-background">Play</ButtonText>
+              {adultResolving ? (
+                <Spinner className="text-background" size="small" />
+              ) : (
+                <ButtonIcon as={Play} className="text-background" />
+              )}
+              <ButtonText className="text-background">
+                {adultResolving ? 'Finding source…' : 'Play'}
+              </ButtonText>
             </Button>
           )}
+          {privateVault && adultNotice ? (
+            <Text size="xs" className="px-1 text-destructive">
+              {adultNotice}
+            </Text>
+          ) : null}
 
           {!privateVault && movie && !coming.comingSoon && (
             <MovieDownloadButton

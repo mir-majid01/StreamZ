@@ -3256,11 +3256,21 @@ export const PlayerScreen = ({
             );
             if (dubValidationTokenRef.current !== token) return;
             const hit = verified.find((v) => v.id === id);
-            // Alive is enough for an explicit pick (intent), unless the
-            // stream's own renditions contradict the claimed language.
-            if (!hit?.uri || hit.languageContradicted) {
+            // Refuse only on POSITIVE evidence: the probe answered for this
+            // source and found it dead, or its own renditions contradict the
+            // claimed language. A probe that timed out / rate-limited / never
+            // answered for this id is NOT evidence of absence — refusing here
+            // blocked every explicit source switch on slow days (the source
+            // may well be alive and dub-carrying). Switch anyway.
+            if (hit && (hit.languageContradicted || !hit.uri)) {
               notifySelectedDubUnavailableRef.current('Kept the current audio.');
               return;
+            }
+            if (!hit) {
+              notifySelectedDubUnavailableRef.current(
+                'Could not verify the audio in time — switching anyway.',
+                'Dub unverified',
+              );
             }
             const byId = new Map(verified.map((v) => [v.id, v]));
             setVerifiedDubIds((prev) => {
@@ -3298,7 +3308,15 @@ export const PlayerScreen = ({
             }
           } catch {
             if (dubValidationTokenRef.current === token) {
-              notifySelectedDubUnavailableRef.current('Kept the current audio.');
+              // The probe itself failed (network, timeout, rate limit). That
+              // is not evidence the dub is absent — the user explicitly asked
+              // for this source, so honour the pick instead of blocking it
+              // behind a red toast.
+              notifySelectedDubUnavailableRef.current(
+                'Could not verify the audio in time — switching anyway.',
+                'Dub unverified',
+              );
+              switchToSource();
             }
           } finally {
             if (dubValidationRef.current?.token === token) {

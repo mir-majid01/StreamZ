@@ -12,6 +12,8 @@ import {
   extractEpornerHashFromHtml,
   fetchAdultVideos,
   interleaveAdultFeeds,
+  resolveAdultVideoByTitle,
+  tokenizeAdultTitle,
   parseVipPlaylistPayload,
   resolveAdultVideoStreams,
   type AdultVideoItem,
@@ -595,6 +597,121 @@ describe('Batch 12-C VIP playback candidates + identity + debug log', () => {
     const resolved = await resolveAdultVideoStreams('vid123');
     expect(resolved.bestPlaybackUrl).toBe('https://cdn.example.com/720.mp4');
     expect(global.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('tokenizes catalog titles without season/episode noise', () => {
+    expect(tokenizeAdultTitle('Some Name The Animation Season 2 Episode 3')).toEqual(
+      expect.arrayContaining(['some', 'name', 'animation']),
+    );
+    expect(
+      tokenizeAdultTitle('Some Name The Animation Season 2 Episode 3'),
+    ).not.toContain('season');
+    // Single-letter words drop by design (they match nothing useful).
+    expect(tokenizeAdultTitle('A: B! C?')).toEqual([]);
+  });
+
+  it('resolves a title only when a search hit covers enough of it', async () => {
+    const searchResponse = {
+      ok: true,
+      json: async () => ({
+        total_pages: 1,
+        videos: [
+          {
+            id: 'goodmatch',
+            title: 'Some Name The Animation Uncensored',
+            length_sec: 1500,
+            length_min: '25:00',
+            views: 10,
+            embed: 'https://www.eporner.com/embed/goodmatch/',
+            default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+          },
+          {
+            id: 'otherclip',
+            title: 'Totally Different Show Parody',
+            length_sec: 600,
+            views: 9000,
+            embed: 'https://www.eporner.com/embed/otherclip/',
+            default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+          },
+        ],
+      }),
+    };
+    const embedResponse = {
+      ok: true,
+      text: async () =>
+        `EP.video.player.vid = 'goodmatch'; EP.video.player.hash = 'ce914a2f38a085e39220ed1001698243';`,
+    };
+    const xhrResponse = {
+      ok: true,
+      json: async () => ({
+        available: true,
+        vid: 'goodmatch',
+        duration: 1500,
+        sources: { mp4: { auto: { src: 'https://cdn.example.com/v.mp4' } } },
+      }),
+    };
+    global.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v2/video/search/')) return searchResponse;
+      if (url.includes('/embed/goodmatch/')) return embedResponse;
+      if (url.includes('/xhr/video/')) return xhrResponse;
+      throw new Error(`unexpected fetch ${url}`);
+    }) as unknown as typeof fetch;
+
+    const match = await resolveAdultVideoByTitle({
+      title: 'Some Name The Animation Season 1 Episode 2',
+      expectedRuntimeMinutes: 25,
+    });
+    expect(match.streams.videoId).toBe('goodmatch');
+    expect(match.matchedTitle).toContain('Some Name');
+    expect(match.score).toBeGreaterThanOrEqual(0.6);
+  });
+
+  it('refuses when no search hit covers the title tokens', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        total_pages: 1,
+        videos: [
+          {
+            id: 'otherclip',
+            title: 'Totally Different Show Parody',
+            length_sec: 600,
+            views: 9000,
+            embed: 'https://www.eporner.com/embed/otherclip/',
+            default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+          },
+        ],
+      }),
+    } as unknown as Response);
+    await expect(
+      resolveAdultVideoByTitle({ title: 'Some Name The Animation' }),
+    ).rejects.toThrow(/closely enough|carries this title/);
+  });
+
+  it('refuses full-movie compilations for episode-length titles', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        total_pages: 1,
+        videos: [
+          {
+            id: 'compilation',
+            title: 'Some Name The Animation Complete Collection',
+            length_sec: 14400,
+            views: 9000,
+            embed: 'https://www.eporner.com/embed/compilation/',
+            default_thumb: { src: 'https://cdn.example.com/t.jpg' },
+          },
+        ],
+      }),
+    } as unknown as Response);
+    await expect(
+      resolveAdultVideoByTitle({
+        title: 'Some Name The Animation Episode 3',
+        expectedRuntimeMinutes: 24,
+      }),
+    ).rejects.toThrow(/closely enough|carries this title/);
   });
 
   it('vipDebugLog redacts URLs, query secrets and long hex', async () => {

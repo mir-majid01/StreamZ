@@ -215,8 +215,34 @@ export const dedupeCandidates = (candidates: MediaCandidate[]): MediaCandidate[]
 };
 
 /**
+ * Byte estimate from a size label like "2.3GB" / "700MB". Null when the
+ * candidate carries no size (the sort then treats it as full-size).
+ */
+export const sizeBytesOf = (size: string | undefined): number | null => {
+  const m = /\b(\d+(?:\.\d+)?)\s*(GB|MB|KB)\b/i.exec(String(size ?? ''));
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const unit = m[2].toUpperCase();
+  return Math.round(value * (unit === 'GB' ? 1024 ** 3 : unit === 'MB' ? 1024 ** 2 : 1024));
+};
+
+/** Sample/trailer markers that mark a candidate as NOT the full title. */
+const SAMPLE_LABEL_RE =
+  /\b(sample|trailer|teaser|preview|promo|clip)\b/i;
+
+/**
  * Best-quality, fastest-host-first ordering. Higher resolution wins, then
  * direct-CDN host priority; ties keep discovery order.
+ *
+ * Two wrong-file guards ride on top (the Doomsday 20-minute bug):
+ *  - a candidate explicitly labelled sample/trailer/teaser sinks below every
+ *    full-size sibling, whatever its resolution — a 4K trailer must never
+ *    outrank the 1080p full movie on the same page;
+ *  - when the batch carries size labels and one candidate is less than a
+ *    quarter of the largest sibling (and the largest is a plausible movie
+ *    size), it is treated as a partial/sample and demoted too — resolution
+ *    metadata on sample files is often copied from the real upload.
  */
 export const rankMediaCandidates = (
   candidates: MediaCandidate[],
@@ -225,7 +251,28 @@ export const rankMediaCandidates = (
     candidate,
     index,
   }));
+  let maxSizeBytes = 0;
+  for (const { candidate } of indexed) {
+    const bytes = sizeBytesOf(candidate.size) ?? 0;
+    if (bytes > maxSizeBytes) maxSizeBytes = bytes;
+  }
+  const demotionOf = (candidate: MediaCandidate): number => {
+    const haystack = `${candidate.label ?? ''} ${candidate.quality ?? ''} ${candidate.url}`;
+    if (SAMPLE_LABEL_RE.test(haystack)) return 2;
+    const bytes = sizeBytesOf(candidate.size);
+    if (
+      bytes != null &&
+      maxSizeBytes >= 400 * 1024 * 1024 &&
+      bytes < maxSizeBytes * 0.25
+    ) {
+      return 1;
+    }
+    return 0;
+  };
   indexed.sort((a, b) => {
+    const demA = demotionOf(a.candidate);
+    const demB = demotionOf(b.candidate);
+    if (demA !== demB) return demA - demB;
     const resA = a.candidate.resolution ?? parseResolution(a.candidate.url) ?? 0;
     const resB = b.candidate.resolution ?? parseResolution(b.candidate.url) ?? 0;
     if (resA !== resB) return resB - resA;

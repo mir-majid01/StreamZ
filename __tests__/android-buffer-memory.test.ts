@@ -66,7 +66,7 @@ describe('getAndroidBufferConfigValues', () => {
     // changed as a side effect of the memory fix.
     const values = getAndroidBufferConfigValues(60, 4 * GB);
     expect(values.bufferForPlaybackMs).toBe(1200);
-    expect(values.bufferForPlaybackAfterRebufferMs).toBe(2500);
+    expect(values.bufferForPlaybackAfterRebufferMs).toBe(4000);
   });
 
   it('sizes the on-disk cache down for small devices', () => {

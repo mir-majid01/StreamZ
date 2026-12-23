@@ -1043,3 +1043,138 @@ export async function resolveAdultVideoStreams(
     throw err;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Title-based resolution (hentai TMDB catalog)
+// ---------------------------------------------------------------------------
+
+/**
+ * Tokenize a title for adult-catalog matching. Punctuation, season/episode
+ * markers and filler words are dropped: a TMDB title like
+ * "Some Name The Animation Season 2 Episode 3" must search as its core
+ * words only, because catalog titles never carry season/episode markers.
+ */
+const ADULT_TITLE_STOPWORDS = new Set([
+  'the', 'a', 'an', 'of', 'and', 'or', 'to', 'in', 'on', 'with', 'for',
+  'episode', 'ep', 'season', 'part', 'movie', 'special', 'ova', 'dubbed',
+  'subbed', 'english', 'raw', 'hd', 'uncensored', 'censored',
+]);
+
+export const tokenizeAdultTitle = (title: string): string[] =>
+  title
+    .toLowerCase()
+    .replace(/\b(season|episode|part|vol|volume)\s*\d+\b/gi, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 1 && !ADULT_TITLE_STOPWORDS.has(w));
+
+export interface AdultTitleMatch {
+  streams: ResolvedAdultStreams;
+  matchedTitle: string;
+  matchedDurationSec: number;
+  /** Token-overlap score of the winning search hit (0..1). */
+  score: number;
+}
+
+/**
+ * Minimum share of the catalog title's tokens that a search hit's title must
+ * contain before it may be played. Below this the hit is *some other video*
+ * that merely shares a word — playing it is exactly the wrong-content bug
+ * the hentai catalog shipped with (TMDB titles resolved through the general
+ * stream chain, which has no hentai sources and returns whatever it can).
+ */
+const ADULT_TITLE_MIN_OVERLAP = 0.6;
+
+/**
+ * Resolve playback for a TMDB hentai-catalog title by *searching the adult
+ * catalog* for the title, then running the same identity-guarded embed/xhr
+ * resolution used by every vault card. Duration sanity against the TMDB
+ * runtime rejects full-movie compilations matched for an episode-length
+ * title; the returned streams are the matched video's own, so id/title/
+ * duration stay internally consistent by construction.
+ */
+export async function resolveAdultVideoByTitle(options: {
+  title: string;
+  /** TMDB runtime (minutes) of the movie/episode, when known. */
+  expectedRuntimeMinutes?: number | null;
+}): Promise<AdultTitleMatch> {
+  const tokens = tokenizeAdultTitle(options.title);
+  if (tokens.length === 0) {
+    throw new Error('This title has no searchable words.');
+  }
+  const expectedSec =
+    options.expectedRuntimeMinutes != null &&
+    Number.isFinite(options.expectedRuntimeMinutes) &&
+    options.expectedRuntimeMinutes > 0
+      ? options.expectedRuntimeMinutes * 60
+      : null;
+
+  // Two pages, most-relevant ordering the API offers. A failure of the
+  // second page must not sink the search.
+  const pages = await Promise.allSettled([
+    fetchEpornerSearchPage(tokens.join(' '), 'top-weekly', 1, 20),
+    fetchEpornerSearchPage(tokens.join(' '), 'top-weekly', 2, 20),
+  ]);
+  const items = pages.flatMap((p) =>
+    p.status === 'fulfilled' ? p.value.items : [],
+  );
+  if (items.length === 0) {
+    throw new Error('No 18+ source carries this title.');
+  }
+
+  const queryTokens = new Set(tokens);
+  const scored = items
+    .map((item) => {
+      const hitTokens = new Set(tokenizeAdultTitle(item.title));
+      let hits = 0;
+      for (const t of queryTokens) if (hitTokens.has(t)) hits += 1;
+      const overlap = hits / queryTokens.size;
+      // Duration sanity: the match may be shorter (a clip of a scene) but a
+      // match many times LONGER than the expected runtime is a compilation
+      // of something else.
+      let durationPenalty = 0;
+      let refused = false;
+      if (expectedSec != null && item.durationSec > 0) {
+        if (item.durationSec > expectedSec * 2.5) refused = true;
+        else {
+          durationPenalty =
+            Math.abs(item.durationSec - expectedSec) / expectedSec;
+        }
+      }
+      return { item, overlap, durationPenalty, refused };
+    })
+    .filter((c) => c.overlap >= ADULT_TITLE_MIN_OVERLAP && !c.refused)
+    .sort(
+      (a, b) =>
+        b.overlap - a.overlap ||
+        a.durationPenalty - b.durationPenalty ||
+        b.item.views - a.item.views,
+    );
+  if (scored.length === 0) {
+    throw new Error('No 18+ source matches this title closely enough.');
+  }
+
+  let lastError: unknown = null;
+  for (const candidate of scored.slice(0, 3)) {
+    try {
+      const streams = await resolveAdultVideoStreams(candidate.item.id, {
+        expectedDurationSec: candidate.item.durationSec,
+      });
+      vipDebugLog('resolve:by-title', {
+        overlap: Math.round(candidate.overlap * 100),
+        host: vipDebugHost(streams.bestPlaybackUrl),
+      });
+      return {
+        streams,
+        matchedTitle: candidate.item.title,
+        matchedDurationSec: candidate.item.durationSec,
+        score: candidate.overlap,
+      };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('No 18+ source could be resolved for this title.');
+}

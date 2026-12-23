@@ -953,6 +953,20 @@ export const WebViewScraper = ({
   const hookSeenRef = useRef(false);
   const jsErrorCountRef = useRef(0);
   const httpStatusRef = useRef<number | null>(null);
+  // Armed when the main frame answers 403/429: a Cloudflare challenge can
+  // clear itself, but it never takes more than a few seconds. Capping that
+  // wait stops a walled embed from burning the whole scrape budget doing
+  // nothing (the device race showed 403 pages stalling 22 s and yielding
+  // nothing, tripling a failing wave's wall time).
+  const challengeGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const clearChallengeGrace = useCallback(() => {
+    if (challengeGraceTimerRef.current) {
+      clearTimeout(challengeGraceTimerRef.current);
+      challengeGraceTimerRef.current = null;
+    }
+  }, []);
   const siteLabel = serverName ?? (() => {
     try { return new URL(server.url).host; } catch { return 'embed'; }
   })();
@@ -1034,6 +1048,7 @@ export const WebViewScraper = ({
     hookSeenRef.current = false;
     jsErrorCountRef.current = 0;
     httpStatusRef.current = null;
+    clearChallengeGrace();
     log(`scrape start site=${siteLabel} budgetMs=${timeoutMs}`);
     setWebViewKey((prev) => prev + 1);
     if (loadingTimerRef.current) {
@@ -1084,6 +1099,7 @@ export const WebViewScraper = ({
       if (hasExtractedDataRef.current || settledRef.current) return;
       hasExtractedDataRef.current = true;
       settledRef.current = true;
+      clearChallengeGrace();
       if (loadingTimerRef.current) {
         clearTimeout(loadingTimerRef.current);
         loadingTimerRef.current = null;
@@ -1168,10 +1184,32 @@ export const WebViewScraper = ({
       httpStatusRef.current = statusCode;
       log(`scrape http site=${siteLabel} status=${statusCode}`);
       if (!debug && isTerminalHttpStatus(statusCode)) {
+        clearChallengeGrace();
         failScrape('http-error');
+        return;
+      }
+      if (statusCode < 400) {
+        // The challenge cleared — the page is back to normal; restore the
+        // full budget instead of failing on the armed grace timer.
+        clearChallengeGrace();
+        return;
+      }
+      if (
+        !debug &&
+        (statusCode === 403 || statusCode === 429) &&
+        !challengeGraceTimerRef.current &&
+        timeoutMs > 0
+      ) {
+        const graceMs = Math.min(6000, Math.max(3000, Math.floor(timeoutMs / 4)));
+        challengeGraceTimerRef.current = setTimeout(() => {
+          challengeGraceTimerRef.current = null;
+          if (!hasExtractedDataRef.current && !settledRef.current) {
+            failScrape('http-error');
+          }
+        }, graceMs);
       }
     },
-    [embedUrl, debug, failScrape, siteLabel],
+    [embedUrl, debug, failScrape, siteLabel, timeoutMs, clearChallengeGrace],
   );
 
   const handleError = useCallback(
