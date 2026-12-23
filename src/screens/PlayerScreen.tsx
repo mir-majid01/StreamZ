@@ -268,6 +268,7 @@ export const PlayerScreen = ({
     privateVault = false,
     isAnime: routeIsAnime,
     absoluteEpisode: routeAbsoluteEpisode,
+    initialSourceId,
     seasonEpisodeCounts,
   } = route.params;
   const [item, setItem] = useState<MediaItem>(routeItem);
@@ -1953,7 +1954,7 @@ export const PlayerScreen = ({
     string | null
   >(null);
   const [preferredStreamflixSourceId, setPreferredStreamflixSourceId] =
-    useState<string | null>(null);
+    useState<string | null>(initialSourceId ?? null);
   const [extractorSubtitles, setExtractorSubtitles] = useState<
     StreamflixSubtitle[]
   >([]);
@@ -4781,7 +4782,13 @@ export const PlayerScreen = ({
     // plain WebView server for an anime title and the user has made no
     // explicit pick this session, hand the session to the Streamflix chain
     // first; Smart Play failover walks back into the WebView pool after.
-    if (isAnime === true && sessionServerId == null) {
+    // A hand-picked source (detail-screen picker) needs the same routing:
+    // its id lives in the Streamflix chain's listing, not in any WebView
+    // server's scrape.
+    if (
+      (isAnime === true || initialSourceId != null) &&
+      sessionServerId == null
+    ) {
       const streamflixServer = servers.find(isStreamflixServer);
       if (streamflixServer) {
         setSessionServerId(streamflixServer.id);
@@ -4808,6 +4815,7 @@ export const PlayerScreen = ({
     startWebviewRace,
     resolutionRetryNonce,
     isAnime,
+    initialSourceId,
     sessionServerId,
     servers,
     setSessionServerId,

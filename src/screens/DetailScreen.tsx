@@ -44,7 +44,7 @@ import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
 import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
-import { rankSources } from '@/src/utils/sourceRanking';
+import { languageLabelFor, rankSources } from '@/src/utils/sourceRanking';
 import {
   raceCandidateBatch,
   withinBudget,
@@ -262,6 +262,14 @@ export const DetailScreen = ({
   // and the refusal notice when nothing matches closely enough.
   const [adultResolving, setAdultResolving] = useState(false);
   const [adultNotice, setAdultNotice] = useState<string | null>(null);
+  // Source picker (non-vault titles): the listing fetched by the dwell
+  // prefetch also drives this section — every source that carries the
+  // title, with its quality and audio-language claim, one tap to play.
+  const [sourcesList, setSourcesList] = useState<StreamflixSource[] | null>(
+    null,
+  );
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [sourcesError, setSourcesError] = useState(false);
   const imdbIdForDownloadRef = useRef<string | null>(null);
   imdbIdForDownloadRef.current = imdbId;
   const manualDownloadSourcePickRef = useRef(false);
@@ -361,81 +369,126 @@ export const DetailScreen = ({
 
   const firstEpisode = episodes[0];
 
-  // Detail-dwell prefetch (Batch 12): after ~1.2s on this screen,
-  // speculatively run the candidate LISTING for the hero Play target
-  // into the shared cache PlayerScreen reads, so Play goes straight
-  // to wave-1 racing. Listing only — no speculative extraction or
-  // probing (provider load, signed-URL rot). Gated hard: REST server
-  // only, not private vault, not upcoming, target known, and imdbId
-  // resolved (a listing fetched without it can be thinner and must
-  // not be replayed as the player's listing). Navigating away aborts.
+  // Detail-dwell listing (Batch 12 + source picker): after ~1.2s on this
+  // screen, run the candidate LISTING for the hero Play target once — it
+  // feeds BOTH the shared cache PlayerScreen replays (so Play goes straight
+  // to wave-1 racing) and the on-screen Sources section the user can pick
+  // from. Listing only — no speculative extraction or probing (provider
+  // load, signed-URL rot). The cache write stays gated on imdbId: a listing
+  // fetched without it can be thinner and must not be replayed as the
+  // player's listing. On a WebView-server session there is no REST prefetch
+  // target, so the section fetches the Streamflix listing directly into
+  // local state only (never the shared cache — no imdbId gate guarantee
+  // there). Navigating away aborts.
   const prefetchSeason = movie ? undefined : selectedSeason ?? undefined;
   const prefetchEpisode = movie ? undefined : firstEpisode?.episode_number;
   useEffect(() => {
     if (
       privateVault ||
       coming ||
-      !imdbId ||
-      !isRestResolverServer(activeServer) ||
       (!movie && (prefetchSeason == null || prefetchEpisode == null))
     ) {
       return;
     }
+    setSourcesList(null);
+    setSourcesError(false);
+    setSourcesLoading(true);
     const controller = new AbortController();
+    const settleSection = (listed: StreamflixSource[] | null) => {
+      setSourcesLoading(false);
+      if (listed && listed.length > 0) {
+        setSourcesList(listed);
+        setSourcesError(false);
+      } else {
+        setSourcesList(null);
+        setSourcesError(true);
+      }
+    };
     const timer = setTimeout(() => {
       const startedAt = Date.now();
-      const key = resolvedSourceCacheKey({
-        serverId: activeServer.id,
-        itemId: item.id,
-        type: movie ? 'movie' : 'tv',
-        season: prefetchSeason,
-        episode: prefetchEpisode,
-        isAnime,
-      });
-      void prefetchListing(
-        key,
-        (signal) =>
-          isFlixQuestServer(activeServer)
-            ? FlixQuestService.listSources(
-                {
-                  providerId:
-                    activeServer.scraperProviderId ||
-                    activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
-                  tmdbId: item.id,
-                  mediaType: movie ? 'movie' : 'tv',
-                  season: prefetchSeason,
-                  episode: prefetchEpisode,
-                  full: true,
-                },
-                signal,
-              )
-            : StreamflixService.listSources(
-                {
-                  tmdbId: item.id,
-                  mediaType: movie ? 'movie' : 'tv',
-                  season: prefetchSeason,
-                  episode: prefetchEpisode,
-                  title: getTitle(item),
-                  year: year ? String(year) : undefined,
-                  imdbId,
-                  isAnime,
-                  absoluteEpisode: computeAbsoluteEpisode(
-                    seasons,
-                    prefetchSeason,
-                    prefetchEpisode,
-                  ),
-                },
-                signal,
-              ),
-        controller.signal,
-      ).then((listed) => {
-        if (listed) {
-          debugResolution('detail-prefetch', {
-            count: listed.length,
-            durationMs: Date.now() - startedAt,
+      if (isRestResolverServer(activeServer)) {
+        const key = resolvedSourceCacheKey({
+          serverId: activeServer.id,
+          itemId: item.id,
+          type: movie ? 'movie' : 'tv',
+          season: prefetchSeason,
+          episode: prefetchEpisode,
+          isAnime,
+        });
+        void prefetchListing(
+          key,
+          (signal) =>
+            isFlixQuestServer(activeServer)
+              ? FlixQuestService.listSources(
+                  {
+                    providerId:
+                      activeServer.scraperProviderId ||
+                      activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                    tmdbId: item.id,
+                    mediaType: movie ? 'movie' : 'tv',
+                    season: prefetchSeason,
+                    episode: prefetchEpisode,
+                    full: true,
+                  },
+                  signal,
+                )
+              : StreamflixService.listSources(
+                  {
+                    tmdbId: item.id,
+                    mediaType: movie ? 'movie' : 'tv',
+                    season: prefetchSeason,
+                    episode: prefetchEpisode,
+                    title: getTitle(item),
+                    year: year ? String(year) : undefined,
+                    imdbId: imdbId ?? undefined,
+                    isAnime,
+                    absoluteEpisode: computeAbsoluteEpisode(
+                      seasons,
+                      prefetchSeason,
+                      prefetchEpisode,
+                    ),
+                  },
+                  signal,
+                ),
+          controller.signal,
+        ).then((listed) => {
+          if (listed) {
+            debugResolution('detail-prefetch', {
+              count: listed.length,
+              durationMs: Date.now() - startedAt,
+            });
+          }
+          if (!controller.signal.aborted) settleSection(listed);
+        });
+      } else {
+        // WebView-server session: list the Streamflix chain for the picker
+        // only. Tapping a row routes the session to that server (the player
+        // already handles a preferred source on a REST server).
+        StreamflixService.listSources(
+          {
+            tmdbId: item.id,
+            mediaType: movie ? 'movie' : 'tv',
+            season: prefetchSeason,
+            episode: prefetchEpisode,
+            title: getTitle(item),
+            year: year ? String(year) : undefined,
+            imdbId: imdbId ?? undefined,
+            isAnime,
+            absoluteEpisode: computeAbsoluteEpisode(
+              seasons,
+              prefetchSeason,
+              prefetchEpisode,
+            ),
+          },
+          controller.signal,
+        )
+          .then((listed) => {
+            if (!controller.signal.aborted) settleSection(listed);
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) settleSection(null);
           });
-        }
-      });
+      }
     }, DETAIL_DWELL_PREFETCH_MS);
     return () => {
       clearTimeout(timer);
@@ -461,6 +514,8 @@ export const DetailScreen = ({
       season?: number;
       episode?: number;
       label?: string;
+      /** Hand-picked source id from the Sources list; it leads resolution. */
+      sourceId?: string;
     }) => {
       // Hentai TMDB catalog: never run the general stream chain for these
       // titles — it has no hentai sources, so every server returns whatever
@@ -543,6 +598,7 @@ export const DetailScreen = ({
           season_number: x.season_number,
           episode_count: x.episode_count,
         })),
+        initialSourceId: opts?.sourceId,
       });
     },
     [
@@ -1675,6 +1731,25 @@ export const DetailScreen = ({
             </Text>
           ) : null}
 
+          {!privateVault && !coming.comingSoon ? (
+            <SourcePickerSection
+              sources={sourcesList}
+              loading={sourcesLoading}
+              errored={sourcesError}
+              onPick={(sourceId) =>
+                play(
+                  movie
+                    ? { sourceId }
+                    : {
+                        sourceId,
+                        season: selectedSeason ?? undefined,
+                        episode: firstEpisode?.episode_number,
+                      },
+                )
+              }
+            />
+          ) : null}
+
           {!privateVault && movie && !coming.comingSoon && (
             <MovieDownloadButton
               status={movieJob?.status}
@@ -2011,6 +2086,105 @@ const Badge = ({ label }: { label: string }) => (
     </Text>
   </Box>
 );
+
+/** Human name for a source extractor id. */
+const extractorLabel = (extractor: string): string => {
+  const pretty = extractor
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return isCatalogExtractor(extractor) ? `${pretty} · catalog` : pretty;
+};
+
+/**
+ * Detail-screen source picker: every source whose chain carries this title,
+ * with its quality and audio-language claim, one tap to play it. Listing
+ * data comes from the same dwell prefetch the Play button reuses, so the
+ * section is usually populated before the user scrolls down. Audio labels
+ * are provider claims — the player still gates the actual track evidence.
+ */
+export const SourcePickerSection = ({
+  sources,
+  loading,
+  errored,
+  onPick,
+}: {
+  sources: StreamflixSource[] | null;
+  loading: boolean;
+  errored: boolean;
+  onPick: (sourceId: string) => void;
+}) => {
+  const ranked = useMemo(
+    () => (sources ? rankSources(sources).map((entry) => entry.source) : []),
+    [sources],
+  );
+  return (
+    <Box className="mt-3 rounded-lg border border-muted-foreground/30 p-3">
+      <HStack className="items-center justify-between">
+        <Text size="sm" bold className="text-foreground">
+          Sources
+        </Text>
+        {sources && sources.length > 0 ? (
+          <Text size="2xs" className="text-muted-foreground">
+            {sources.length} available · pick one to play
+          </Text>
+        ) : null}
+      </HStack>
+      {loading ? (
+        <HStack className="items-center pt-2" space="sm">
+          <Spinner size="small" />
+          <Text size="xs" className="text-muted-foreground">
+            Finding sources…
+          </Text>
+        </HStack>
+      ) : null}
+      {!loading && errored ? (
+        <Text size="xs" className="pt-2 text-muted-foreground">
+          No sources listed right now. Play still searches live — servers that
+          answer only at play time are tried there.
+        </Text>
+      ) : null}
+      {!loading && ranked.length > 0 ? (
+        <VStack className="pt-1" space="xs">
+          {ranked.slice(0, 8).map((source) => (
+            <Focusable
+              key={source.id}
+              onPress={() => onPick(source.id)}
+              className="flex-row items-center justify-between rounded-md px-2 py-2"
+              focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
+            >
+              <HStack className="flex-1 items-center" space="sm">
+                <Text
+                  size="xs"
+                  className="flex-1 text-foreground"
+                  numberOfLines={1}
+                >
+                  {extractorLabel(source.extractor)}
+                </Text>
+              </HStack>
+              <HStack className="items-center" space="xs">
+                {source.quality ? (
+                  <Badge label={source.quality} />
+                ) : null}
+                <Badge
+                  label={
+                    source.language?.trim()
+                      ? `${languageLabelFor(source.language) ?? source.language} (claimed)`
+                      : 'audio unstated'
+                  }
+                />
+              </HStack>
+            </Focusable>
+          ))}
+          {ranked.length > 8 ? (
+            <Text size="2xs" className="px-2 pt-1 text-muted-foreground">
+              +{ranked.length - 8} more in the player’s source list
+            </Text>
+          ) : null}
+        </VStack>
+      ) : null}
+    </Box>
+  );
+};
 
 /**
  * Stateful "Download" button for movies. Morphs between:

@@ -94,6 +94,10 @@ export type RootStackParamList = {
     absoluteEpisode?: number;
     /** Per-season episode counts so Player can recompute absolute on switch. */
     seasonEpisodeCounts?: Array<{ season_number: number; episode_count?: number }>;
+    /** Source the user hand-picked from the detail-screen source list; it
+     * leads the resolution (explicit pick beats ranking) and auto-failover
+     * still applies when it fails. */
+    initialSourceId?: string;
   };
 };
 
