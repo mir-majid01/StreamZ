@@ -4773,6 +4773,21 @@ export const PlayerScreen = ({
       return;
     }
     if (source && handoff.status !== 'pending') return;
+    // Anime-first routing: a generic WebView server knows nothing about
+    // anime, and a failed race burns the whole deadline before the
+    // anime-capable Streamflix chain (Tooniboy) ever gets its turn — the
+    // device race log showed 15 WebView attempts and a 45 s total deadline
+    // with the anime chain never reached. When the session starts on a
+    // plain WebView server for an anime title and the user has made no
+    // explicit pick this session, hand the session to the Streamflix chain
+    // first; Smart Play failover walks back into the WebView pool after.
+    if (isAnime === true && sessionServerId == null) {
+      const streamflixServer = servers.find(isStreamflixServer);
+      if (streamflixServer) {
+        setSessionServerId(streamflixServer.id);
+        return;
+      }
+    }
     if (!startWebviewRace('webview')) {
       // Every WebView server already raced/tried this chain: fail over
       // instead of sitting on the loader with nothing scraping.
@@ -4792,6 +4807,10 @@ export const PlayerScreen = ({
     handoff.status,
     startWebviewRace,
     resolutionRetryNonce,
+    isAnime,
+    sessionServerId,
+    servers,
+    setSessionServerId,
   ]);
 
   const handleBatchScrapeError = useCallback(
