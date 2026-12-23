@@ -220,6 +220,44 @@ export const evaluateTruncation = (
   return { status: 'checked', reason: 'short-cut' };
 };
 
+/**
+ * Last-resort truncation verdict for the cases the manifest pipeline
+ * cannot classify (child playlist fetch failed → UNKNOWN, or the
+ * expected-runtime lookup never resolved evidence). If playback ran to
+ * its natural end at a position far short of the expected runtime, the
+ * stream really did end early — no playlist metadata can argue with
+ * that. Same thresholds as the duration comparison: under half the
+ * expected runtime AND at least 20 minutes short.
+ */
+export const evaluateEndedEarly = (
+  input: {
+    /** Position (seconds) playback had reached when the stream ended. */
+    endedAtSeconds: number | null | undefined;
+    /** Expected runtime from TMDB (minutes), or null/undefined. */
+    expectedRuntimeMinutes: number | null | undefined;
+  },
+): TruncationEvaluation => {
+  const { endedAtSeconds, expectedRuntimeMinutes } = input;
+  if (
+    endedAtSeconds == null ||
+    !Number.isFinite(endedAtSeconds) ||
+    endedAtSeconds <= 0 ||
+    expectedRuntimeMinutes == null ||
+    !Number.isFinite(expectedRuntimeMinutes) ||
+    expectedRuntimeMinutes <= 0
+  ) {
+    return { status: 'pending' };
+  }
+  const expectedSeconds = expectedRuntimeMinutes * 60;
+  if (
+    endedAtSeconds < expectedSeconds * TRUNCATION_MIN_RATIO &&
+    expectedSeconds - endedAtSeconds >= TRUNCATION_MIN_SHORT_MINUTES * 60
+  ) {
+    return { status: 'checked', reason: 'truncated' };
+  }
+  return { status: 'skipped', reason: 'valid-duration' };
+};
+
 export interface PlaybackIdentityInput {
   itemId?: string | number | null;
   mediaType?: string | null;

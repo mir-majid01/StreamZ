@@ -57,9 +57,10 @@ export const DEFAULT_PREFERRED_AUDIO_LANGUAGES: readonly string[] = ['en', 'hi']
  * add it here.
  */
 export const DEFAULT_EXTRACTABLE_EXTRACTORS: readonly string[] = [
-  'meowtv',
-  'videasy',
-  'vidzee',
+  // meowtv/videasy/vidzee delisted (cf5b20f): their JSON APIs are census-dead.
+  // Only legacy persisted stubs can still carry these ids, and ranking them
+  // as "one hop away" (extractable, +130 readiness) let corpses outrank the
+  // live catalog sources in wave one. Extractable = tooniboy + catalog only.
   'tooniboy',
   ...CATALOG_EXTRACTOR_IDS,
 ];
@@ -203,10 +204,8 @@ const EXTRACTOR_PRIORS: Record<string, { points: number; reason: string }> = {
     points: 44,
     reason: 'returns direct stream URLs and subtitle tracks from the TMDB API without a WebView',
   },
-  meowtv: {
-    points: 42,
-    reason: 'provides language-labelled streams resolved in a single ticketed decrypt call',
-  },
+  // meowtv prior removed: the extractor is delisted (census-dead JSON API).
+  // A legacy persisted stub must not outrank live sources on a shipped prior.
   videasy: {
     points: 10,
     reason: 'zero probe-ok in sweep-b12 (extract timeout every time); fallback-only tier, two extra requests before it can play',

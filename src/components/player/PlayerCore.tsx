@@ -213,6 +213,7 @@ import {
 import {
   buildPlaybackIdentityKey,
   evaluateTruncation,
+  evaluateEndedEarly,
   isTruncationDecisionPending,
   type TruncationReason,
 } from '@/src/utils/truncationGuard';
@@ -1773,6 +1774,10 @@ export const PlayerCore = ({
     playbackErrorLatchedRef.current = false;
   }, [selectedVariantUri]);
   const [duration, setDuration] = useState(0);
+  // Bumped when playback runs to its natural end; re-runs the truncation
+  // guard effect so an ended-early verdict is evaluated with the same
+  // one-shot/identity discipline as the duration-based one.
+  const [endedEarlyNonce, setEndedEarlyNonce] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [playableDuration, setPlayableDuration] = useState(0);
   const buffered =
@@ -1877,6 +1882,14 @@ export const PlayerCore = ({
   // effect below, once `nextEpisodeLoading` confirms we actually know
   // whether there's a next episode (see comment on `pendingAdvance` above).
   const onEnd = useCallback(() => {
+    // The stream ran to its natural end. If the truncation guard never
+    // got enough evidence to decide (UNKNOWN classification, missing
+    // playlist corroboration), this is the one signal that cannot lie:
+    // a real movie never ends at 15 minutes. Record the position; the
+    // guard effect converts it into a failover when it is far short of
+    // the expected runtime (evaluateEndedEarly).
+    endedEarlyRef.current = true;
+    setEndedEarlyNonce((n) => n + 1);
     if (autoplayNextEnabled) {
       setPendingAdvance(true);
       return;
@@ -2025,6 +2038,66 @@ export const PlayerCore = ({
     sourceObj?.headers,
     mediaIdentityKey,
     evaluateAudioMismatch,
+  ]);
+
+  // Re-probe an UNKNOWN classification once, after playback has settled.
+  // The first probe races the player's own manifest fetch; a slow child
+  // playlist (or a 9s probe timeout) leaves UNKNOWN, which the guard
+  // treats as "never decide" — exactly how a 15-minute stub played to
+  // the end. Wait for real playback evidence (duration > 0), then retry
+  // with a fresh fetch (not the 60s cache) pinned to the rendition the
+  // player is actually playing when one is known.
+  useEffect(() => {
+    if (!isHls || !masterUri || isOfflineSource) return;
+    if (hlsClassification.mediaKey !== mediaIdentityKey) return;
+    if (!hlsClassification.resolved || hlsClassification.type !== 'UNKNOWN') return;
+    if (unknownReprobedRef.current === mediaIdentityKey) return;
+    if (!(duration > 0)) return;
+    unknownReprobedRef.current = mediaIdentityKey;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      fetchHlsMasterInfo(
+        masterUri,
+        sourceObj?.headers,
+        undefined,
+        {
+          classifyFromChildren: true,
+          reuseCached: false,
+          preferredVariantUri: selectedVariantUri ?? undefined,
+        },
+      )
+        .then((info) => {
+          if (cancelled || !info.ok) return;
+          setHlsClassification((current) => {
+            if (current.mediaKey !== mediaIdentityKey) return current;
+            if (current.type === info.playlistType && current.resolved) {
+              return current;
+            }
+            return {
+              mediaKey: mediaIdentityKey,
+              type: info.playlistType,
+              resolved: true,
+              totalDurationSeconds: info.playlistDurationSeconds,
+              hasPlaylist: true,
+            };
+          });
+        })
+        .catch(() => undefined);
+    }, 4_000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    isHls,
+    masterUri,
+    isOfflineSource,
+    hlsClassification,
+    mediaIdentityKey,
+    duration,
+    selectedVariantUri,
+    sourceObj?.headers,
   ]);
 
   /**
@@ -2406,6 +2479,15 @@ export const PlayerCore = ({
   // -------------------------------------------------------------------------
   const decidedTruncationIdentityRef = useRef<string | null>(null);
   const reportedSkippedTruncationRef = useRef<string | null>(null);
+  // One-shot re-probe when the manifest classification came back UNKNOWN
+  // (a child playlist fetch failed or renditions disagreed). Without it
+  // the guard stays skipped forever and a truncated stub plays to its
+  // natural end — the Doomsday "ends after ~15 minutes" report.
+  const unknownReprobedRef = useRef<string | null>(null);
+  // Set when the stream reached its natural end early; consumed by the
+  // guard effect so the ended-early verdict obeys the one-shot/identity
+  // rules instead of firing side effects from the onEnd handler.
+  const endedEarlyRef = useRef(false);
   const onTruncatedStreamRef = useRef(onTruncatedStream);
   const onTruncatedDiagnosticsRef = useRef(onTruncatedDiagnostics);
   onTruncatedStreamRef.current = onTruncatedStream;
@@ -2440,6 +2522,37 @@ export const PlayerCore = ({
           : undefined
         : undefined,
     });
+    // Last-resort evidence: playback reached its natural end far short of
+    // the expected runtime. No manifest metadata can argue with that, so
+    // it overrides a pending/skipped duration comparison (UNKNOWN
+    // classification, missing playlist corroboration, live-suspected
+    // playlists) — the Doomsday "plays ~15 minutes then stops" shape.
+    if (endedEarlyRef.current) {
+      const endedEarly = evaluateEndedEarly({
+        endedAtSeconds: currentTimeRef.current,
+        expectedRuntimeMinutes,
+      });
+      if (endedEarly.status === 'checked') {
+        decidedTruncationIdentityRef.current = playbackIdentityKey;
+        onTruncatedDiagnosticsRef.current?.({
+          expectedRuntimeMinutes,
+          actualDurationSeconds: duration,
+          isVod: hlsClassification.type === 'VOD',
+          reason: endedEarly.reason,
+        });
+        if (
+          endedEarly.reason === 'truncated' ||
+          endedEarly.reason === 'wrong-content'
+        ) {
+          onTruncatedStreamRef.current?.(
+            duration,
+            currentTimeRef.current,
+            endedEarly.reason,
+          );
+        }
+        return;
+      }
+    }
     // Still waiting for evidence — do NOT consume the one-shot decision.
     if (evaluation.status === 'pending') return;
 
@@ -2483,6 +2596,7 @@ export const PlayerCore = ({
     }
   }, [
     duration,
+    endedEarlyNonce,
     expectedRuntimeMinutes,
     expectedRuntimeSettled,
     isLocalDownload,

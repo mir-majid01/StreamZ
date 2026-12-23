@@ -18,6 +18,8 @@ export const VDRK_TIMEOUT_MS = 4000;
  * the host is alive then, and one missing title must not block the rest.
  */
 export const VDRK_CIRCUIT_OPEN_MS = 10 * 60 * 1000;
+/** Short self-healing circuit for transient (non-hang) network errors. */
+export const VDRK_CIRCUIT_SHORT_OPEN_MS = 30 * 1000;
 let circuitOpenUntil = 0;
 export const __resetVdrkCircuitForTests = (): void => {
   circuitOpenUntil = 0;
@@ -32,6 +34,8 @@ interface SearchParams {
   tmdbId: number;
   season?: number;
   episode?: number;
+  /** TV vs movie — a TV id without S/E must never hit the movie catalog. */
+  mediaType?: 'movie' | 'tv';
 }
 
 export interface VdrkSearchResult {
@@ -67,12 +71,19 @@ class VdrkSubtitleServiceImpl {
     tmdbId,
     season,
     episode,
+    mediaType,
   }: SearchParams): Promise<VdrkSearchResult> {
     if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
       return { tracks: [], error: null };
     }
     if (Date.now() < circuitOpenUntil) {
       return { tracks: [], error: 'could not be reached' };
+    }
+    // A TV title whose season/episode is unknown must NOT fall back to
+    // `movie/{tvId}`: that is a different catalog entry entirely, so the
+    // tracks (if any) would be the wrong show's subtitles. Skip instead.
+    if (mediaType === 'tv' && (season == null || episode == null)) {
+      return { tracks: [], error: null };
     }
     const isTv = season != null && episode != null;
     const path = isTv
@@ -136,11 +147,16 @@ class VdrkSubtitleServiceImpl {
       return { tracks, error: null };
     } catch (err) {
       // Hang or unreachable: open the circuit so the next titles do not each
-      // pay the timeout for a host that is not answering anyone.
-      circuitOpenUntil = Date.now() + VDRK_CIRCUIT_OPEN_MS;
+      // pay the timeout for a host that is not answering anyone. A hang
+      // (abort) earns the full 10-minute open; a plain network error (a
+      // DNS blip, airplane mode) used to open it too — one offline moment
+      // then silenced every subtitle search for ten minutes app-wide.
+      // Those get a short circuit that self-heals almost immediately.
       if (err instanceof Error && err.name === 'AbortError') {
+        circuitOpenUntil = Date.now() + VDRK_CIRCUIT_OPEN_MS;
         return { tracks: [], error: 'timed out' };
       }
+      circuitOpenUntil = Date.now() + VDRK_CIRCUIT_SHORT_OPEN_MS;
       return { tracks: [], error: 'could not be reached' };
     } finally {
       clearTimeout(timer);

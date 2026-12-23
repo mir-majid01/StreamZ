@@ -36,11 +36,50 @@ const parseAssTimestamp = (raw: string): number => {
   return hours * 3600 + minutes * 60 + seconds;
 };
 
-const stripTags = (text: string): string =>
+/**
+ * Decode the HTML entities subtitle sites leave in cue text — without this
+ * the viewer reads literal `&amp;#39;`-style fragments instead of dialogue.
+ */
+const decodeHtmlEntities = (text: string): string =>
   text
-    .replace(/<[^>]+>/g, '')
-    .replace(/\{[^}]*\}/g, '')
-    .trim();
+    .replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (m, hex, dec, name) => {
+      if (hex) return String.fromCodePoint(parseInt(hex, 16));
+      if (dec) return String.fromCodePoint(parseInt(dec, 10));
+      const entity = HTML_ENTITIES[name.toLowerCase()];
+      return entity ?? m;
+    });
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  hellip: '…',
+  mdash: '—',
+  ndash: '–',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201C',
+  rdquo: '\u201D',
+  eacute: '\u00E9',
+  egrave: '\u00E8',
+  agrave: '\u00E0',
+  ccedil: '\u00E7',
+  uuml: '\u00FC',
+  ouml: '\u00F6',
+  auml: '\u00E4',
+  szlig: '\u00DF',
+  ntilde: '\u00F1',
+};
+
+export const stripTags = (text: string): string =>
+  decodeHtmlEntities(
+    text
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{[^}]*\}/g, ''),
+  ).trim();
 
 const hasAssMarkers = (text: string): boolean =>
   /(?:^|\n)\s*\[(?:Script Info|V4\+? Styles|Events)\]/i.test(text) ||
@@ -279,7 +318,21 @@ export const decodeSubtitleBytes = (bytes: Uint8Array): string => {
     bytes[2] === 0xbf
       ? 3
       : 0;
-  return decodeUtf8Bytes(bytes, start);
+  const utf8 = decodeUtf8Bytes(bytes, start);
+  // Legacy SRT files are often Latin-1/CP1252. A mis-decoded byte shows up
+  // as U+FFFD; re-reading those bytes as Latin-1 recovers the accented
+  // characters instead of rendering "�" in every second line of dialogue.
+  if (utf8.includes('\uFFFD')) {
+    let latin = '';
+    for (let i = start; i < bytes.length; i += 1) latin += String.fromCharCode(bytes[i]);
+    // Keep the UTF-8 reading when it has no replacement chars outside the
+    // few the Latin-1 reading would corrupt — prefer whichever decodes
+    // cleaner. (If both are dirty, UTF-8 wins: it is the more common form.)
+    const latinDirty = (latin.match(/\uFFFD/g) ?? []).length;
+    const utf8Dirty = (utf8.match(/\uFFFD/g) ?? []).length;
+    if (latinDirty < utf8Dirty) return latin;
+  }
+  return utf8;
 };
 
 /** Convert SRT/VTT/ASS text into a WebVTT document for native sidecars. */

@@ -29,7 +29,10 @@ describe('batch4 anime playback', () => {
   it('hostOfUri + tooniboy budget', () => {
     expect(hostOfUri('https://CDN.Example/a.m3u8')).toBe('cdn.example');
     expect(hostOfUri('')).toBeNull();
-    expect(budgetForExtractor('tooniboy', 0, 12000)).toBe(5000); // Batch11A: 12s patient dropped
+    // Batch14: Tooniboy's four sequential hops (3.2+3.6+3.6+3.6s) can
+    // never finish inside the 5s first-contact budget, so it gets the
+    // patient budget up front.
+    expect(budgetForExtractor('tooniboy', 0, 12000)).toBe(12000);
     expect(budgetForExtractor('vidzee', 0, 12000)).toBe(5000);
   });
 
@@ -48,11 +51,36 @@ describe('batch4 anime playback', () => {
         return playlist('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n');
       if (url.endsWith('/variant.m3u8'))
         return playlist('#EXTM3U\n#EXTINF:6,\nhttps://dead.example/seg0.ts\n');
-      return { ok: false, status: 502, body: { cancel: async () => {} } };
+      // 404 on the segment hop: the variant points at a deleted segment —
+      // definitive evidence, stays `dead`. (A 502/503 gateway blip is
+      // `uncertain` since Batch14: a busy CDN must not be written off.)
+      return { ok: false, status: 404, body: { cancel: async () => {} } };
     }) as unknown as typeof fetch;
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/master.m3u8', {}),
     ).resolves.toMatchObject({ status: 'dead' });
+  });
+
+  it('probe gateway blip (502) on the segment hop is uncertain, not dead', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const playlist = (body: string) => ({
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: () => 'application/vnd.apple.mpegurl' },
+        text: async () => body,
+        body: { cancel: async () => {} },
+      });
+      if (url.endsWith('/master.m3u8'))
+        return playlist('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n');
+      if (url.endsWith('/variant.m3u8'))
+        return playlist('#EXTM3U\n#EXTINF:6,\nhttps://flaky.example/seg0.ts\n');
+      return { ok: false, status: 502, body: { cancel: async () => {} } };
+    }) as unknown as typeof fetch;
+    await expect(
+      StreamflixService.probeStreamUrl('https://cdn.example/master.m3u8', {}),
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('probe segment-deep ok path still ok (movie regression)', async () => {

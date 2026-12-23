@@ -400,14 +400,24 @@ describe('truncated-stream guard', () => {
     });
 
     it('does not consume the one-shot decision on a pending evaluation', () => {
-      // The guard must return before recording a decision.
+      // The guard must return before recording a decision. The ended-early
+      // branch (guarded by `endedEarlyRef.current`) may decide first — it
+      // never runs on a pending duration evaluation, it is its own
+      // evidence path — so the *last* decision write must still come
+      // after the pending return of the duration comparison.
       expect(core).toContain("if (evaluation.status === 'pending') return;");
-      const decideIndex = core.indexOf(
-        'decidedTruncationIdentityRef.current = playbackIdentityKey;',
-      );
       const pendingIndex = core.indexOf("if (evaluation.status === 'pending') return;");
       expect(pendingIndex).toBeGreaterThan(-1);
-      expect(decideIndex).toBeGreaterThan(pendingIndex);
+      // Every decision write inside the ended-early branch must be guarded.
+      const endedEarlyBranch = core.slice(
+        core.indexOf('if (endedEarlyRef.current) {'),
+        core.indexOf('// Still waiting for evidence'),
+      );
+      expect(endedEarlyBranch).toContain('endedEarly.status');
+      const lastDecideIndex = core.lastIndexOf(
+        'decidedTruncationIdentityRef.current = playbackIdentityKey;',
+      );
+      expect(lastDecideIndex).toBeGreaterThan(pendingIndex);
     });
 
     it('scopes the classification to the manifest it probed', () => {

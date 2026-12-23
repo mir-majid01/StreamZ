@@ -247,10 +247,14 @@ export function dedupeCandidates<T extends { uri?: string; id?: string }>(
  * fallback wave, inside the first-contact budget, so a slow multi-hop chain
  * can never hold the selection deadline hostage. */
 export function budgetForExtractor(extractor: string|undefined, attempt: number, patientMs: number): number {
-  // Batch 11A: Tooniboy's 12s patient budget is dropped — deterministic
-  // episode URL first + no_embed negative cache make the chain short,
-  // and 12s sequential patience starved every other candidate (QA115).
-  if (extractor==='tooniboy') return Math.min(FIRST_CONTACT_BUDGET_MS, patientMs);
+  // Tooniboy is the only Hindi-anime extractor, and its chain is four
+  // sequential hops with per-hop budgets (3.2s search + 3.6s page + 3.6s
+  // embed + 3.6s master) — it cannot finish inside the 5s first-contact
+  // budget by construction, so the 5s cap made the anime's best source
+  // time out on every attempt before it ever reached the manifest. Give
+  // it the patient budget up front (the wave interleaver still caps it
+  // at 2 candidates per wave, so it cannot starve the others).
+  if (extractor==='tooniboy') return patientMs;
   // Batch 13C: zero-yield fallback extractors (Videasy, catalog) never
   // earn the patient retry either — sweep-b12 showed their failures are
   // timeouts/empty answers, and 12s of patience on one is deadline taken

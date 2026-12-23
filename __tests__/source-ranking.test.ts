@@ -51,8 +51,11 @@ const videasy = (id: string, over: Partial<RankableSource> = {}): RankableSource
 
 const vidzee = (id: string, language?: string): RankableSource =>
   make({
+    // vidzee is delisted (census-dead JSON API), so it is no longer in the
+    // extractable set — tests that need a stub needing one extraction hop
+    // use tooniboy, which is still extractable.
     id,
-    extractor: 'vidzee',
+    extractor: 'tooniboy',
     language,
     uri: '',
     extractUrl: `https://player.vidzee.example/api/server?id=1&sr=9#${id}`,
@@ -313,18 +316,23 @@ describe('rankSources', () => {
   });
 
   it('keeps a source with an empty uri, because that is one hop away rather than broken', () => {
-    const listed = [vidrock('vidrock-a', 'English'), videasy('videasy-neon'), vidzee('vidzee-nflix')];
+    // videasy is delisted and no longer extractable — a legacy stub must
+    // rank as unreachable, not "one hop away". tooniboy stays extractable.
+    const listed = [vidrock('vidrock-a', 'English'), videasy('videasy-neon'), vidzee('tooniboy-nflix')];
     const ranked = rankSources(listed);
 
     expect(ranked).toHaveLength(3);
-    expect(idsOf(ranked)).toContain('videasy-neon');
+    expect(idsOf(ranked)).toContain('tooniboy-nflix');
 
-    const extracted = ranked.find((e) => e.source.id === 'videasy-neon')!;
+    const extracted = ranked.find((e) => e.source.id === 'tooniboy-nflix')!;
     expect(extracted.score.readiness.state).toBe('extractable');
     expect(extracted.score.readiness.points).toBeGreaterThan(0);
     // Its container is only knowable after extraction, and the scorer says so
     // instead of trusting the extractor's list-time `kind` guess.
     expect(extracted.score.format.container).toBe('unknown');
+
+    const delisted = ranked.find((e) => e.source.id === 'videasy-neon')!;
+    expect(delisted.score.readiness.state).toBe('unreachable');
   });
 
   it('keeps, but ranks last, a candidate with no URL and no extraction path', () => {

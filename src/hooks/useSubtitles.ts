@@ -296,6 +296,7 @@ export const useSubtitles = ({
       tmdbId,
       season,
       episode,
+      mediaType,
     }).then(
       (vdrk) => {
         outcome.vdrkTracks = vdrk.tracks;
@@ -313,7 +314,7 @@ export const useSubtitles = ({
     return () => {
       cancelled = true;
     };
-  }, [mediaKey, tmdbId, season, episode, enabled, useLocal, format]);
+  }, [mediaKey, tmdbId, mediaType, season, episode, enabled, useLocal, format]);
 
   // Auto-select the first track that matches the default language (once per
   // media identity). For offline local tracks, auto-select the first track.

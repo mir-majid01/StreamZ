@@ -1093,11 +1093,90 @@ const ADULT_TITLE_MIN_OVERLAP = 0.6;
  * title; the returned streams are the matched video's own, so id/title/
  * duration stay internally consistent by construction.
  */
+/**
+ * Strip the player/Detail label suffixes from a catalog title so the
+ * search query is the work's own name. DetailScreen passes
+ * `${title} — ${episode.name}` for TV, and episode names ("The Beginning")
+ * pollute both the search and the token-overlap math: the search then
+ * returns tag-stuffed videos matching the episode's generic words, which
+ * is exactly the wrong-content bug. Only em/en-dash separators are
+ * stripped — they are this app's own label format, not title punctuation.
+ */
+export const stripEpisodeLabelSuffix = (title: string): string =>
+  title
+    .split(/\s+[—–]\s+/)[0]
+    .replace(/\s*[[(](?:[^\])]*)[\])]$/g, '')
+    .trim();
+
+export interface AdultTitleCandidateScore {
+  item: AdultVideoItem;
+  overlap: number;
+  /** The hit's title contains the full work title as a contiguous phrase. */
+  phraseMatch: boolean;
+  durationPenalty: number;
+  refused: boolean;
+}
+
+/**
+ * Pure scoring for by-title adult resolution. Refusal rules:
+ *  - token overlap below {@link ADULT_TITLE_MIN_OVERLAP};
+ *  - with a known expected runtime, duration outside [0.5×, 2.0×] — the
+ *    old rule only refused >2.5×, so a 3-minute scene clip of a 20-minute
+ *    episode (and a 50-minute compilation) both passed and played;
+ *  - with a known expected runtime and no phrase match anywhere, a hit
+ *    must contain EVERY query token — generic English titles ("Angel of
+ *    Darkness") tag-match junk at 0.6–0.9 overlap, and the phrase test is
+ *    what separates the actual work from keyword spam.
+ */
+export const scoreAdultTitleCandidates = (
+  items: readonly AdultVideoItem[],
+  tokens: readonly string[],
+  expectedSec: number | null,
+  normalizedTitle: string,
+): AdultTitleCandidateScore[] => {
+  const queryTokens = new Set(tokens);
+  return items
+    .map((item) => {
+      const hitTitle = (item.title || '').toLowerCase();
+      const hitTokens = new Set(tokenizeAdultTitle(item.title));
+      let hits = 0;
+      for (const t of queryTokens) if (hitTokens.has(t)) hits += 1;
+      const overlap = queryTokens.size ? hits / queryTokens.size : 0;
+      const phraseMatch =
+        normalizedTitle.length > 0 && hitTitle.includes(normalizedTitle);
+      let durationPenalty = 0;
+      let refused = false;
+      if (expectedSec != null && item.durationSec > 0) {
+        // Both sides bounded now: a clip far SHORTER than the episode is
+        // a scene, not the episode; a far longer one is a compilation.
+        if (
+          item.durationSec < expectedSec * 0.5 ||
+          item.durationSec > expectedSec * 2.0
+        ) {
+          refused = true;
+        } else {
+          durationPenalty =
+            Math.abs(item.durationSec - expectedSec) / expectedSec;
+        }
+      }
+      return { item, overlap, phraseMatch, durationPenalty, refused };
+    })
+    .filter((c) => c.overlap >= ADULT_TITLE_MIN_OVERLAP && !c.refused)
+    .sort(
+      (a, b) =>
+        (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
+        b.overlap - a.overlap ||
+        a.durationPenalty - b.durationPenalty ||
+        b.item.views - a.item.views,
+    );
+};
+
 export async function resolveAdultVideoByTitle(options: {
   title: string;
   /** TMDB runtime (minutes) of the movie/episode, when known. */
   expectedRuntimeMinutes?: number | null;
 }): Promise<AdultTitleMatch> {
+  const baseTitle = stripEpisodeLabelSuffix(options.title);
   const tokens = tokenizeAdultTitle(options.title);
   if (tokens.length === 0) {
     throw new Error('This title has no searchable words.');
@@ -1122,40 +1201,32 @@ export async function resolveAdultVideoByTitle(options: {
     throw new Error('No 18+ source carries this title.');
   }
 
-  const queryTokens = new Set(tokens);
-  const scored = items
-    .map((item) => {
-      const hitTokens = new Set(tokenizeAdultTitle(item.title));
-      let hits = 0;
-      for (const t of queryTokens) if (hitTokens.has(t)) hits += 1;
-      const overlap = hits / queryTokens.size;
-      // Duration sanity: the match may be shorter (a clip of a scene) but a
-      // match many times LONGER than the expected runtime is a compilation
-      // of something else.
-      let durationPenalty = 0;
-      let refused = false;
-      if (expectedSec != null && item.durationSec > 0) {
-        if (item.durationSec > expectedSec * 2.5) refused = true;
-        else {
-          durationPenalty =
-            Math.abs(item.durationSec - expectedSec) / expectedSec;
-        }
-      }
-      return { item, overlap, durationPenalty, refused };
-    })
-    .filter((c) => c.overlap >= ADULT_TITLE_MIN_OVERLAP && !c.refused)
-    .sort(
-      (a, b) =>
-        b.overlap - a.overlap ||
-        a.durationPenalty - b.durationPenalty ||
-        b.item.views - a.item.views,
-    );
-  if (scored.length === 0) {
+  const normalizedTitle = baseTitle
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const scored = scoreAdultTitleCandidates(
+    items,
+    tokens,
+    expectedSec,
+    normalizedTitle,
+  );
+  // No phrase match anywhere and a runtime to check against: generic-English
+  // titles cannot be told apart from tag-stuffed junk by token overlap
+  // alone (spam titles carry every query word), so require the full token
+  // set before playing anything.
+  const requireFullOverlap =
+    expectedSec != null && !scored.some((c) => c.phraseMatch);
+  const accepted = requireFullOverlap
+    ? scored.filter((c) => c.overlap >= 0.999)
+    : scored;
+  if (accepted.length === 0) {
     throw new Error('No 18+ source matches this title closely enough.');
   }
 
   let lastError: unknown = null;
-  for (const candidate of scored.slice(0, 3)) {
+  for (const candidate of accepted.slice(0, 3)) {
     try {
       const streams = await resolveAdultVideoStreams(candidate.item.id, {
         expectedDurationSec: candidate.item.durationSec,

@@ -331,9 +331,11 @@ describe('StreamflixService resilience and negative caching', () => {
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/html-trap.mp4', {}),
     ).resolves.toMatchObject({ status: 'dead' });
+    // 502 gateway blip: an upstream flap is not evidence the stream is
+    // dead (Batch14 — it must not feed the health breaker), so uncertain.
     await expect(
-      StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
-    ).resolves.toMatchObject({ status: 'dead' });
+      StreamflixService.probeStreamUrl('https://cdn.example/flaky.m3u8', {}),
+    ).resolves.toMatchObject({ status: 'uncertain' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
     ).resolves.toMatchObject({ status: 'uncertain' });

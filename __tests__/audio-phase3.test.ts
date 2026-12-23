@@ -202,13 +202,28 @@ describe('dub probing separates unverified from verified', () => {
   };
 
   it('treats a failed probe as unverified', async () => {
+    // 404: definitive evidence the stream is gone — the claim is dropped.
+    global.fetch = jest.fn(async () => ({
+      ok: false,
+      status: 404,
+      body: { cancel: async () => {} },
+    })) as unknown as typeof fetch;
+    const verified = await StreamflixService.probeLanguageDubs([hindiDub]);
+    expect(verified).toEqual([]);
+  });
+
+  it('keeps a claimed dub alive (unverified) when the probe only sees a gateway blip', async () => {
+    // Batch14: a 502 flake is not evidence the dub is gone; the claim
+    // survives as languageProven:false ("(claimed)") instead of being
+    // pruned from the dub drawer.
     global.fetch = jest.fn(async () => ({
       ok: false,
       status: 502,
       body: { cancel: async () => {} },
     })) as unknown as typeof fetch;
     const verified = await StreamflixService.probeLanguageDubs([hindiDub]);
-    expect(verified).toEqual([]);
+    expect(verified.map((s) => s.id)).toEqual(['dub-hi']);
+    expect(verified[0].languageProven).toBe(false);
   });
 
   it('treats an HTML interception page as unverified even with HTTP 200', async () => {

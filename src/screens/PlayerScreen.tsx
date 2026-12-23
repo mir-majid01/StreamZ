@@ -398,6 +398,18 @@ export const PlayerScreen = ({
   // via the WebViewScraper without recreating the player mid-playback.
   const [season, setSeason] = useState<number | undefined>(initialSeason);
   const [episode, setEpisode] = useState<number | undefined>(initialEpisode);
+  /**
+   * Anime absolute-episode rescue (Batch14). `computeAbsoluteEpisode`
+   * returns undefined when TMDB lacks `episode_count` for an earlier
+   * season — long anime frequently do — and the anime-only extractors
+   * then 404 (`episode_not_found`), which the UI reports as a definitive
+   * "No video available" for exactly those episodes. When the metadata
+   * gap is the cause, fill it from the TMDB season-details endpoint
+   * (cached) and recompute the absolute number.
+   */
+  const [absoluteEpisodeRescue, setAbsoluteEpisodeRescue] = useState<
+    number | undefined
+  >(undefined);
   const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState<string | undefined>(initialSubtitle);
 
@@ -659,6 +671,83 @@ export const PlayerScreen = ({
       cancelled = true;
     };
   }, [type, item.id, season, episode]);
+
+  // Fill the absolute-episode metadata gap when the current target needs
+  // one and TMDB's season list cannot compute it. Seasons are fetched in
+  // parallel (cached first), only the missing ones, capped at six; a
+  // rescued number re-runs resolution if the attempt already failed, so
+  // the episode gets a real second chance instead of a permanent
+  // "No video available".
+  useEffect(() => {
+    if (type !== 'tv' || isAnime !== true) return;
+    if (season == null || episode == null || season < 2) return;
+    if (computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) != null) {
+      return;
+    }
+    if (routeAbsoluteEpisode != null || absoluteEpisodeRescue != null) return;
+    let cancelled = false;
+    void (async () => {
+      const counts = seasonEpisodeCounts
+        ? seasonEpisodeCounts.map((x) => ({ ...x }))
+        : [];
+      const missing: number[] = [];
+      for (let s = 1; s < season && missing.length < 6; s += 1) {
+        const known = counts.find((x) => x.season_number === s);
+        if (
+          known &&
+          typeof known.episode_count === 'number' &&
+          Number.isFinite(known.episode_count) &&
+          known.episode_count > 0
+        ) {
+          continue;
+        }
+        missing.push(s);
+      }
+      if (!missing.length) return;
+      const settled = await Promise.allSettled(
+        missing.map((s) => {
+          const cached = TMDBService.getCachedSeasonDetails(item.id, s);
+          return cached
+            ? Promise.resolve(cached)
+            : TMDBService.getSeasonDetails(item.id, s);
+        }),
+      );
+      if (cancelled) return;
+      settled.forEach((res, i) => {
+        if (res.status !== 'fulfilled') return;
+        const count = res.value?.episodes?.length;
+        if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
+          return;
+        }
+        const existing = counts.find((x) => x.season_number === missing[i]);
+        if (existing) existing.episode_count = count;
+        else counts.push({ season_number: missing[i], episode_count: count });
+      });
+      const computed = computeAbsoluteEpisode(counts, season, episode);
+      if (computed == null) return;
+      setAbsoluteEpisodeRescue(computed);
+      if (noSource) {
+        // The failed attempt never had an absolute episode to try. Give
+        // the episode a second resolution pass with the rescued number.
+        setNoSource(false);
+        setResolutionRetryNonce((n) => n + 1);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // absoluteEpisodeRescue/noSource intentionally excluded: the rescue is
+    // one-shot per target; re-running on noSource changes would loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    type,
+    isAnime,
+    season,
+    episode,
+    seasonEpisodeCounts,
+    routeAbsoluteEpisode,
+    item.id,
+  ]);
   const [source, setSource] = useState<ReactVideoSource | null>(null);
   /**
    * Set to `true` when the WebViewScraper gives up. Renders a "No video
@@ -752,7 +841,11 @@ export const PlayerScreen = ({
   // so an exhausted cap from one title can never silence the guard for the
   // next. Declared here, with the other per-target state, so every reset site
   // below can reach it.
-  const TRUNCATED_FAILOVER_LIMIT = 2;
+  // 4, not 2: catalog pages that carry several truncated parts/samples
+  // (the Doomsday report) exhausted a 2-switch budget and then only
+  // toasted, leaving the user on the 15-minute stub. Each switch is
+  // probe-gated, so the cap bounds churn rather than quality.
+  const TRUNCATED_FAILOVER_LIMIT = 4;
   const [truncatedFailoverCount, setTruncatedFailoverCount] = useState(0);
 
   // --- Automatic failover chain bookkeeping (Batch 8) -----------------------
@@ -2122,7 +2215,8 @@ export const PlayerScreen = ({
         computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) ??
         (season === initialSeason && episode === initialEpisode
           ? routeAbsoluteEpisode
-          : undefined);
+          : undefined) ??
+        absoluteEpisodeRescue;
       const selectionRemainingMs = () =>
         remainingSelectionBudgetMs(attemptStartedAt, Date.now());
       // No mutex is held during resolution: finish() is gated by the epoch
@@ -2468,7 +2562,12 @@ export const PlayerScreen = ({
               candidate.name,
             );
             setLastFailure({ label: candidate.name, reason: 'timed_out' });
-            noteSourceHealthRef.current(candidate.extractor, 'hard-failure');
+            // A budget timeout is not evidence the extractor is dead —
+            // recording it as a hard failure fed the breaker, which then
+            // escalated busy-but-working sources into multi-day bans
+            // ("some titles play, some don't"). A `miss` dips the EWMA
+            // without arming the breaker.
+            noteSourceHealthRef.current(candidate.extractor, 'miss');
             markTriedStreamflixRef.current(candidate.id);
             return 'next';
           }
@@ -2949,9 +3048,12 @@ export const PlayerScreen = ({
                 return { status: 'miss' };
               } catch (error) {
                 if (isBudgetFailure(error)) {
+                  // Budget timeout, not a dead host — see the sequential
+                  // path above; `hard-failure` here escalated slow-but-
+                  // working extractors into day-scale breaker bans.
                   noteSourceHealthRef.current(
                     candidate.extractor,
-                    'hard-failure',
+                    'miss',
                     { durationMs: Math.max(0, Date.now() - extractStartedAt) },
                   );
                   return { status: 'retry' };
@@ -3380,7 +3482,8 @@ export const PlayerScreen = ({
             isAnime,
             absoluteEpisode:
               computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) ??
-              routeAbsoluteEpisode,
+              routeAbsoluteEpisode ??
+              absoluteEpisodeRescue,
           };
           const listed = usingFlixquest
             ? []

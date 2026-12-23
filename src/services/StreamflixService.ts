@@ -65,7 +65,15 @@ const HEXA_TOKEN_MAX_USES = 18;
 const HEXA_NEGATIVE_TTL_MS = 45000;
 // Batch 11A: MeowTV tickets are single-use — never cached/reused.
 const MEOWTV_NEGATIVE_TTL_MS = 60000;
-const PROBE_TIMEOUT_MS = 1500;
+/**
+ * Per-probe budget covering master -> child -> segment. 1500ms could not
+ * complete three sequential TLS+TTFB hops on cellular (600-900ms each),
+ * so healthy sources were classified `timeout` and dropped — the "some
+ * titles play, some don't" intermittency. 3000ms keeps the TTFF tax
+ * bounded (probes run concurrently in waves) without discarding the
+ * first wave on marginal networks.
+ */
+const PROBE_TIMEOUT_MS = 3000;
 /**
  * Batch 13C probe throughput: segment/file hops request a 64KB window
  * and read it (capped, soft 400ms read budget) to measure sustained
@@ -588,7 +596,19 @@ const probeStreamUrl = async (
       if (res.status === 403 || res.status === 405 || res.status === 416) {
         return result('uncertain', stage, res.status);
       }
-      return result('dead', stage, res.status);
+      // Rate limits, auth challenges, Range rejections and upstream blips
+      // are NOT evidence the stream is dead: recording them as `dead`
+      // fed the health breaker, which escalated a busy CDN's 429 into a
+      // multi-day ban of a working extractor (the "some titles play,
+      // some don't" intermittency). Only a definite rejection is dead.
+      if (
+        res.status === 404 ||
+        res.status === 410 ||
+        (res.status >= 500 && res.status !== 502 && res.status !== 503)
+      ) {
+        return result('dead', stage, res.status);
+      }
+      return result('uncertain', stage, res.status);
     }
     const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
     observedContentType = contentType || null;
@@ -673,7 +693,14 @@ const probeStreamUrl = async (
       ) {
         return result('uncertain', stage, childRes.status, childUrl);
       }
-      return result('dead', stage, childRes.status, childUrl);
+      if (
+        childRes.status === 404 ||
+        childRes.status === 410 ||
+        (childRes.status >= 500 && childRes.status !== 502 && childRes.status !== 503)
+      ) {
+        return result('dead', stage, childRes.status, childUrl);
+      }
+      return result('uncertain', stage, childRes.status, childUrl);
     }
     if (childRes.status === 204) {
       void childRes.body?.cancel?.().catch(() => {});
@@ -734,7 +761,14 @@ const probeStreamUrl = async (
     if (segRes.status === 403 || segRes.status === 405 || segRes.status === 416) {
       return result('uncertain', 'segment', segRes.status, segUrl);
     }
-    return result('dead', 'segment', segRes.status, segUrl);
+    if (
+      segRes.status === 404 ||
+      segRes.status === 410 ||
+      (segRes.status >= 500 && segRes.status !== 502 && segRes.status !== 503)
+    ) {
+      return result('dead', 'segment', segRes.status, segUrl);
+    }
+    return result('uncertain', 'segment', segRes.status, segUrl);
   } catch (error) {
     // A timeout/abort at any hop (segment included) is "timeout", not proof
     // the stream is dead; other network failures are dead at that hop.
@@ -2257,11 +2291,13 @@ const findTooniboyEpisodeUrl = (
   season: number,
   episode: number,
 ): string => {
-  const suffix = `-${season}x${episode}/`;
+  const suffixes = [`-${season}x${episode}/`, `-season-${season}-episode-${episode}/`];
   const re = /href="(\/episode\/[^"#?]+)"/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(html))) {
-    if (match[1].endsWith(suffix)) return `${TOONIBOY_ORIGIN}${match[1]}`;
+    if (suffixes.some((suffix) => match![1].endsWith(suffix))) {
+      return `${TOONIBOY_ORIGIN}${match[1]}`;
+    }
   }
   return '';
 };
@@ -2275,12 +2311,14 @@ const tooniboyManifestHasHindiDefault = (manifest: string): boolean => {
     /LANGUAGE\s*=\s*"(?:hi|hin)(?:[-_][^"]*)?"/i.test(line) ||
     /NAME\s*=\s*"[^"]*(?:हिन्दी|हिंदी|hindi)/i.test(line);
   const hindi = audioLines.find(isHindi);
-  if (!hindi) return false;
-  if (/DEFAULT\s*=\s*YES/i.test(hindi)) return true;
-  const anotherDefault = audioLines.some(
-    (line) => line !== hindi && /DEFAULT\s*=\s*YES/i.test(line),
-  );
-  return !anotherDefault && /AUTOSELECT\s*=\s*YES/i.test(hindi);
+  // The dub's EXISTENCE is what gates extraction here — many muxes tag
+  // the Hindi rendition without DEFAULT=YES (Japanese stays default),
+  // and the old DEFAULT/AUTOSELECT requirement turned that into a
+  // `manifest_no_hindi` miss that burned Tooniboy's whole multi-hop
+  // chain for anime that does have the dub. The player can still switch
+  // renditions at runtime; `language: 'Hindi'` below stays accurate
+  // because the rendition is declared.
+  return hindi != null;
 };
 
 const parseTooniboySubtitles = (html: string): StreamflixSubtitle[] => {

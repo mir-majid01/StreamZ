@@ -229,10 +229,14 @@ describe('Batch11A wave cap + Tooniboy budget', () => {
     const picked = interleaveExtractorWaves(pool, 2, 8, 'm4');
     expect(picked[0].id).toBe('m4');
   });
-  it('Tooniboy never gets the 12s patient budget', () => {
-    expect(budgetForExtractor('tooniboy', 0, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS);
-    expect(budgetForExtractor('tooniboy', 1, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS);
-    expect(budgetForExtractor('meowtv', 1, 12_000)).toBe(12_000);
+  it('Tooniboy gets the patient budget up front (its 4-hop chain cannot fit 5s)', () => {
+    // Batch14 reversal of the Batch11A cap: the 5s budget timed the only
+    // Hindi-anime extractor out before its manifest hop on every attempt.
+    expect(budgetForExtractor('tooniboy', 0, 12_000)).toBe(12_000);
+    expect(budgetForExtractor('tooniboy', 1, 12_000)).toBe(12_000);
+    // The first-contact cap still applies to the rest (attempt 1).
+    expect(budgetForExtractor('vidrock', 1, 12_000)).toBe(12_000);
+    expect(budgetForExtractor('vidrock', 0, 12_000)).toBe(FIRST_CONTACT_BUDGET_MS);
   });
 });
 
