@@ -134,3 +134,31 @@ Additional issues: HTML entities in cue text showed literally; legacy Latin-1 en
 git push origin jarvis-qa-2   # Push to remote
 # Or review diff: git diff HEAD~1 --stat
 ```
+
+---
+
+# Batch15 — Reliability hardening (commit 7d603d7)
+
+**Tests:** 1966/1966 passing · `tsc --noEmit` clean
+
+| Area | Fix |
+|------|-----|
+| Downloads (single-file) | Bounded head(8KB)+tail(16KB) moov-trailer check rejects truncated MP4-family transfers before move; retry loop re-downloads |
+| Downloads (HLS) | Final sweep: every segment file must exist and be non-empty before playlist rewrite |
+| Home feed | Last-good wave-1 feed persisted to AsyncStorage (14-day TTL, region-keyed), hydrated on cold start → dead network shows cached feed + notice instead of retry screen |
+| Search | `describeSearchError` maps TMDB 401/403/429/5xx and network errors to specific messages; Retry button without retyping |
+| Manga reader | Failed page auto-retries ×2 with backoff + cache-bust (`?rz=N`), "Retrying…" chip, manual Retry forces fresh URI, timer cleanup |
+| Error boundaries | Per-tab `StreamZErrorBoundary` in TabNavigator (Home/Live/Settings) — one tab crash no longer blanks the navigator |
+| Live TV | 60s resolved-stream warm cache in DaddyLiveService (`warmStream`); LivePlayerScreen warms next/prev channel 4s after first frame |
+| Player timers | Audited — all flagged timers already had cleanup; false alarm, no change |
+
+**Verified false alarms (no change needed):**
+- Download resume-after-kill: `hydrate()` + AsyncStorage persist already existed.
+- "Unnamed HLS audio invisible": parser already names fallback tracks `Audio N` and the player path has no language filter.
+- PlayerCore timer leaks: every timer path has unmount/effect cleanup.
+
+**Remaining / deferred (not started):**
+- Offline mode toggle (download-first playback preference) — feature-sized, needs UX design.
+- Source-level hybrid search alongside TMDB.
+- TMDB title-clash disambiguation UI.
+- Sleep-timer clock drift (low impact).
