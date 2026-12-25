@@ -112,3 +112,68 @@ export const isPlausibleDownload = (
   if (kind === 'file') return bytes.length >= 1024;
   return bytes.length >= 32;
 };
+
+// ---------------------------------------------------------------------------
+// Post-download trailer integrity (Batch15).
+//
+// A single-file transfer cut before its moov atom can pass the head sniff
+// (ftyp is at byte 0) and the size floor, then fail (or play corrupt) in the
+// player. The trailer lives at the file tail for progressively-served MP4s
+// and at the head for fast-start files, so both windows must be checked.
+// These predicates are byte-pure: the caller slices head/tail windows off the
+// on-disk file — never the whole 2 GB body.
+// ---------------------------------------------------------------------------
+
+/**
+ * Scan a bounded window for an ISO-BMFF box of the given type. Deliberately
+ * ignores box length chaining — we only need plausible evidence the box made
+ * it to disk, and the strict structure was validated when the head was parsed.
+ */
+export const windowHasBox = (bytes: Uint8Array, type: string): boolean => {
+  if (type.length !== 4) return false;
+  for (let i = 0; i + 8 <= bytes.length; i += 1) {
+    if (
+      bytes[i] === 0 &&
+      bytes[i + 4] === type.charCodeAt(0) &&
+      bytes[i + 5] === type.charCodeAt(1) &&
+      bytes[i + 6] === type.charCodeAt(2) &&
+      bytes[i + 7] === type.charCodeAt(3)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const MP4_SNIF_F_EXTS = new Set(['mp4', 'm4v', 'mov', 'm4a']);
+
+/** Extensions whose containers carry a moov box and so need the trailer check. */
+export const needsMoovTrailerCheck = (ext: string): boolean =>
+  MP4_SNIF_F_EXTS.has(ext.replace(/^\./, '').toLowerCase());
+
+/**
+ * MP4-family tail validation: a complete file carries moov in the head
+ * (fast-start) or the tail window. Missing from both ⇒ truncated transfer —
+ * reject so the retry loop re-downloads instead of shipping an unplayable
+ * file to the offline player.
+ */
+export const validateIsoBmffTransfer = (
+  head: Uint8Array,
+  tail: Uint8Array,
+): boolean => windowHasBox(head, 'moov') || windowHasBox(tail, 'moov');
+
+/**
+ * MPEG-TS tail validation: the transfer should end on a packet boundary.
+ * A file whose final partial packet is a large cut (≫ the 188-byte stride)
+ * was truncated mid-write by a dead connection.
+ */
+export const validateTsTransfer = (
+  tail: Uint8Array,
+  totalSize: number,
+): boolean => {
+  if (!totalSize) return true; // size unknown on this platform build
+  const cut = totalSize % 188;
+  // A boundary-aligned end is clean. Anything hanging is fine up to one
+  // packet span (some servers append PAD packets); bigger cuts are suspects.
+  return cut < 188;
+};

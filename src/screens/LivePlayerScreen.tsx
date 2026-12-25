@@ -116,6 +116,23 @@ export const LivePlayerScreen = ({
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [firstFrameReceived, setFirstFrameReceived] = useState(false);
+
+  // Batch15: warm the neighbour channels once this one is actually playing.
+  // A resolved-stream cache in DaddyLiveService makes the next channel tap
+  // start from done work instead of a fresh multi-request resolve chain.
+  useEffect(() => {
+    if (!firstFrameReceived || privateVault) return;
+    const index = channels.findIndex((c) => c.id === channel.id);
+    if (index < 0 || channels.length < 2) return;
+    const neighbours = [
+      channels[(index + 1) % channels.length],
+      channels[(index - 1 + channels.length) % channels.length],
+    ];
+    const timer = setTimeout(() => {
+      for (const n of neighbours) DaddyLiveService.warmStream(n.id);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [firstFrameReceived, privateVault, channel.id, channels]);
   const [audioOnlyBroadcast, setAudioOnlyBroadcast] = useState(false);
   const [paused, setPaused] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);

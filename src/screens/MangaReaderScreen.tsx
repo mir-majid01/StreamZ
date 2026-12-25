@@ -49,11 +49,29 @@ const VerticalMangaPage = memo(function VerticalMangaPage({
 }) {
   const [aspect, setAspect] = useState(1.42);
   const [failed, setFailed] = useState(false);
+  // Batch15: failed loads were not cached by the image pipeline, but the old
+  // retry only re-mounted the same <Image> with no feedback — a flaky page
+  // looked permanently broken until the user backed out. Auto-retry twice
+  // with backoff and a cache-busting query, then hand control to the user.
+  const [attempt, setAttempt] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const displayUri = useMemo(
+    () => (attempt === 0 ? uri : `${uri}${uri.includes('?') ? '&' : '?'}rz=${attempt}`),
+    [uri, attempt],
+  );
+
+  useEffect(() => {
+    setAttempt(0);
+    setFailed(false);
+    setRetrying(false);
+  }, [uri]);
 
   useEffect(() => {
     let active = true;
     Image.getSize(
-      uri,
+      displayUri,
       (w, h) => {
         if (active && w > 0 && h > 0) {
           setAspect(Math.min(3.5, Math.max(0.5, h / w)));
@@ -64,7 +82,27 @@ const VerticalMangaPage = memo(function VerticalMangaPage({
     return () => {
       active = false;
     };
-  }, [uri]);
+  }, [displayUri]);
+
+  useEffect(
+    () => () => {
+      retryTimerRef.current && clearTimeout(retryTimerRef.current);
+    },
+    [],
+  );
+
+  const scheduleRetry = useCallback(() => {
+    if (attempt >= 2) {
+      setRetrying(false);
+      setFailed(true);
+      return;
+    }
+    setRetrying(true);
+    retryTimerRef.current = setTimeout(() => {
+      setAttempt((a) => a + 1);
+      setRetrying(false);
+    }, 700 * (attempt + 1));
+  }, [attempt]);
 
   const height = Math.round(width * aspect);
 
@@ -84,7 +122,12 @@ const VerticalMangaPage = memo(function VerticalMangaPage({
             Page image failed to load
           </Text>
           <Focusable
-            onPress={() => setFailed(false)}
+            onPress={() => {
+              setFailed(false);
+              // A fresh, never-requested URI forces a new fetch past any
+              // negative cache the platform image stack may hold.
+              setAttempt((a) => a + 101);
+            }}
             className="rounded-full border border-border px-4 py-2"
           >
             <Text style={{ color: TEXT_COLOR.primary, fontFamily: FONT.bodyMedium, fontSize: 12 }}>
@@ -93,12 +136,32 @@ const VerticalMangaPage = memo(function VerticalMangaPage({
           </Focusable>
         </View>
       ) : (
-        <Image
-          source={{ uri }}
-          resizeMode="contain"
-          onError={() => setFailed(true)}
-          style={{ width, height }}
-        />
+        <>
+          <Image
+            source={{ uri: displayUri }}
+            resizeMode="contain"
+            onError={scheduleRetry}
+            style={{ width, height }}
+          />
+          {retrying ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: 'absolute',
+                bottom: 12,
+                alignSelf: 'center',
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 10,
+                backgroundColor: 'rgba(0,0,0,0.6)',
+              }}
+            >
+              <Text style={{ color: TEXT_COLOR.secondary, fontFamily: FONT.bodyMedium, fontSize: 11 }}>
+                Retrying…
+              </Text>
+            </View>
+          ) : null}
+        </>
       )}
     </Pressable>
   );

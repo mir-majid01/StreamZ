@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { buildHomeFeed, type HomeRowSpec } from '@/src/config/homeFeed';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fetchCategoryPage, type CategoryQuery } from '@/src/services/categories';
 import {
   describeWave1Failures,
@@ -52,6 +53,62 @@ interface HomeDataContextValue {
 
 const TOP_TEN_COUNT = 10;
 const HERO_COUNT = 5;
+
+/**
+ * Batch15 stale-while-revalidate: the last fully-successful wave-1 feed is
+ * persisted to disk, and a cold start with a dead network hydrates it instead
+ * of showing the retry screen. Wave-2 rows stay network-only (they arrive
+ * after the snapshot is saved and are not worth a second write per row).
+ */
+const FEED_CACHE_KEY = 'home.feed.snapshot.v1';
+const FEED_CACHE_MAX_ROWS = 10;
+const FEED_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // two weeks
+
+interface FeedSnapshot {
+  region: string;
+  savedAt: number;
+  hero: MediaItem[];
+  rows: HomeRow[];
+}
+
+const persistFeedSnapshot = (
+  region: string,
+  hero: MediaItem[],
+  rows: HomeRow[],
+): void => {
+  const snapshot: FeedSnapshot = {
+    region,
+    savedAt: Date.now(),
+    hero: hero.slice(0, HERO_COUNT),
+    rows: rows.slice(0, FEED_CACHE_MAX_ROWS),
+  };
+  void AsyncStorage.setItem(FEED_CACHE_KEY, JSON.stringify(snapshot)).catch(
+    () => {
+      /* a full disk must never break the live feed */
+    },
+  );
+};
+
+const readFeedSnapshot = async (
+  region: string,
+): Promise<FeedSnapshot | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(FEED_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as FeedSnapshot;
+    if (
+      parsed?.region !== region ||
+      !Array.isArray(parsed.hero) ||
+      !Array.isArray(parsed.rows)
+    ) {
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > FEED_CACHE_MAX_AGE_MS) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+};
 
 const HomeDataContext = createContext<HomeDataContextValue>({
   hero: [],
@@ -185,6 +242,15 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
       filledRef.current = next;
       commitRows(feedSnapshot);
 
+      // Batch15: persist the proven-good feed for the next cold start.
+      if (!blocked) {
+        persistFeedSnapshot(
+          regionSnapshot,
+          wave.movies.slice(0, HERO_COUNT),
+          Array.from(next.values()),
+        );
+      }
+
       setError(blocked ? (sentence ?? 'No titles are available right now.') : null);
       setContentNotice(blocked ? null : sentence);
       setCanRetry(wave1Retryable(wave.failures));
@@ -198,6 +264,31 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
       const generation = ++generationRef.current;
       const regionSnapshot = region;
       const feedSnapshot = feed;
+      // Batch15: on the very first attempt, hydrate the disk snapshot before
+      // the network round-trip. If the network then fails, loadWave1 already
+      // takes the filledRef>0 path and keeps this feed on screen with a
+      // notice instead of the retry screen.
+      const coldStart = !startedRef.current;
+      if (
+        coldStart &&
+        filledRef.current.size === 0 &&
+        hero.length === 0 &&
+        rows.length === 0
+      ) {
+        const snapshot = await readFeedSnapshot(regionSnapshot);
+        if (
+          snapshot &&
+          generation === generationRef.current &&
+          filledRef.current.size === 0
+        ) {
+          filledRef.current = new Map(
+            snapshot.rows.map((row) => [row.id, row]),
+          );
+          setHero(snapshot.hero);
+          commitRows(feedSnapshot);
+          setLoading(false);
+        }
+      }
       startedRef.current = true;
       loadedRegionRef.current = regionSnapshot;
       wave1DoneRef.current = false;
@@ -214,7 +305,7 @@ export const HomeDataProvider = ({ children }: { children: ReactNode }) => {
         }
       }
     },
-    [feed, region, loadWave1, loadWave2],
+    [feed, region, hero.length, rows.length, loadWave1, loadWave2, commitRows],
   );
 
   // Region change (settings pick or stored region landing after an early

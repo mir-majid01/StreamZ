@@ -4,6 +4,14 @@
  * after setRegion() with the old region still in refs, and wave-1 had no
  * generation guard at all.
  */
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  __esModule: true,
+  default: {
+    getItem: jest.fn(async () => null),
+    setItem: jest.fn(async () => {}),
+    removeItem: jest.fn(async () => {}),
+  },
+}));
 import * as React from 'react';
 
 const TestRenderer: any = require('react-test-renderer');

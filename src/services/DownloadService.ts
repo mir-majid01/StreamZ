@@ -45,6 +45,8 @@ import {
   isCompleteMediaSegment,
   isPlausibleDownload,
   looksLikeErrorBody,
+  needsMoovTrailerCheck,
+  validateIsoBmffTransfer,
   type DownloadedKind,
 } from '@/src/utils/downloadIntegrity';
 import { WyzieService } from './WyzieService';
@@ -998,11 +1000,12 @@ class DownloadServiceImpl {
         // Container sniff on a bounded head read: an error page or wrong
         // content must not complete as a movie. (assertPlausibleDownload
         // reads the whole file; head slice keeps this cheap.)
+        let sniffed: string | null = null;
         try {
           const head = new Uint8Array(
             await partFile.slice(0, 8192).arrayBuffer(),
           );
-          const sniffed = sniffContainerExt(head);
+          sniffed = sniffContainerExt(head);
           if (!sniffed) {
             throw new Error('Downloaded file is not a recognised media container');
           }
@@ -1015,6 +1018,35 @@ class DownloadServiceImpl {
           if (e instanceof Error && /container|iOS/.test(e.message)) throw e;
           // Slice unsupported on this platform build: size checks below
           // still apply; do not fail a good download for a probe error.
+        }
+        // Batch15: trailer integrity on bounded head+tail windows — a body cut
+        // before the moov atom passes the head sniff and the size floor, then
+        // fails (or plays corruption) in the offline player. Never read the
+        // whole file here: a 2 GB movie cannot go through JS memory.
+        try {
+          if (sniffed && needsMoovTrailerCheck(sniffed)) {
+            const size = partFile.size ?? 0;
+            const head = new Uint8Array(
+              await partFile.slice(0, Math.min(8192, size)).arrayBuffer(),
+            );
+            const tail = new Uint8Array(
+              await partFile.slice(Math.max(0, size - 16384), size).arrayBuffer(),
+            );
+            if (!validateIsoBmffTransfer(head, tail)) {
+              throw new Error(
+                `Incomplete download (missing video header/trailer)`,
+              );
+            }
+          }
+        } catch (e) {
+          if (
+            e instanceof Error &&
+            /Incomplete download \(missing/.test(e.message)
+          ) {
+            throw e;
+          }
+          // slice unsupported on this platform: the reportedTotal check below
+          // still catches the common truncation case.
         }
         // Server told us how big the file is; anything smaller is a
         // truncated transfer (the old 95% rule waved through a missing
@@ -1330,6 +1362,33 @@ class DownloadServiceImpl {
         error: 'Some segments failed',
       });
       return;
+    }
+
+    // Batch15: final sweep before the playlist is rewritten — every segment
+    // file must exist and be non-empty. A resume edge (job crashed between
+    // markSegmentComplete and the write reaching disk) previously produced a
+    // "completed" playlist with holes; the player then failed far from the
+    // cause. A stat per file is cheap next to the transfer itself.
+    {
+      let emptyHits = 0;
+      let firstMissing = '';
+      for (const entry of segmentTasks) {
+        const f = new File(absLocal(entry.destRel));
+        if (!f.exists || (f.size != null && f.size <= 0)) {
+          emptyHits += 1;
+          if (!firstMissing) firstMissing = entry.destRel;
+        }
+      }
+      if (emptyHits > 0) {
+        this.updateJob(id, {
+          status: 'failed',
+          error:
+            emptyHits === 1
+              ? `Segment file missing/empty: ${firstMissing}`
+              : `${emptyHits} segment files missing or empty (first: ${firstMissing})`,
+        });
+        return;
+      }
     }
 
     // 7) Rewrite playlist(s) to relative local paths and save local.m3u8.

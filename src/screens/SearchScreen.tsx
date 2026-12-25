@@ -16,13 +16,15 @@ import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { Heading } from '@/components/ui/heading';
 import { HStack } from '@/components/ui/hstack';
+import { VStack } from '@/components/ui/vstack';
 import { Icon } from '@/components/ui/icon';
 import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import { Input, InputField, InputSlot, InputIcon } from '@/components/ui/input';
 import { ContentCard } from '@/src/components/ContentCard';
 import { Focusable } from '@/src/components/Focusable';
-import { TMDBService } from '@/src/services/TMDBService';
+import { Button, ButtonText } from '@/components/ui/button';
+import { TMDBService, TMDBError } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { releaseFieldFocusRef, type FieldHandle } from '@/src/utils/fieldFocus';
@@ -46,6 +48,36 @@ const interleave = <T,>(a: T[], b: T[]): T[] => {
   return out;
 };
 
+/**
+ * Batch15: map failures to what the viewer can do about them. "Search
+ * failed." reads as the phone's fault; a dead Wi-Fi or a rate-limited key
+ * each need their own sentence — and only the retryable ones get a button.
+ */
+const describeSearchError = (err: unknown): string => {
+  if (err instanceof TMDBError) {
+    const status = err.status ?? 0;
+    if (status === 401 || status === 403) {
+      return 'Search is unavailable right now (invalid service key).';
+    }
+    if (status === 429) {
+      return 'Search is rate-limited — try again in a minute.';
+    }
+    if (status >= 500) {
+      return 'The search service is having trouble. Try again shortly.';
+    }
+    return 'Search is unavailable right now.';
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (
+    /network|offline|socket|timeout|fetch|connection|reset|abort/i.test(
+      message,
+    )
+  ) {
+    return "You're offline — check your connection and try again.";
+  }
+  return 'Search is unavailable right now. Check your connection.';
+};
+
 export const SearchScreen = () => {
   const navigation = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
@@ -59,6 +91,9 @@ export const SearchScreen = () => {
   const [trendingLoading, setTrendingLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Batch15: bumped by the Retry button; included in the search effect deps
+  // so a failed query can be re-run without the user retyping it.
+  const [retryNonce, setRetryNonce] = useState(0);
   const debouncedQuery = useDebounce(query, 300);
 
   /**
@@ -139,7 +174,11 @@ export const SearchScreen = () => {
       })
       .catch((err) => {
         if (!cancelled)
-          setError(err instanceof Error ? err.message : 'Search failed.');
+          setError(
+            err instanceof Error
+              ? describeSearchError(err)
+              : 'Search is unavailable right now. Check your connection.',
+          );
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -147,7 +186,7 @@ export const SearchScreen = () => {
     return () => {
       cancelled = true;
     };
-  }, [debouncedQuery]);
+  }, [debouncedQuery, retryNonce]);
 
   const hasQuery = debouncedQuery.trim().length > 0;
   const showTrending = !hasQuery;
@@ -287,7 +326,16 @@ export const SearchScreen = () => {
 
       {!loading && hasQuery && error && (
         <Center className="flex-1">
-          <Text className="text-center text-muted-foreground">{error}</Text>
+          <VStack space="md" className="items-center px-8">
+            <Text className="text-center text-muted-foreground">{error}</Text>
+            <Button
+              variant="outline"
+              size="sm"
+              onPress={() => setRetryNonce((n) => n + 1)}
+            >
+              <ButtonText>Try again</ButtonText>
+            </Button>
+          </VStack>
         </Center>
       )}
 
