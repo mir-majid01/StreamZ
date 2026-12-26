@@ -243,8 +243,32 @@ git push origin jarvis-qa-2   # Push to remote
 **New / updated tests:** `__tests__/batch19-audio-hentai-vip-ai.test.ts` (new); updated stale assertions in `adult-catalog.test.ts`, `anime-catalog.test.ts`, `audio-phase3.test.ts`, `audio-switch-confirmation.test.ts`, `batch17-audio-vip-hentai.test.ts`, `batch6-vip.test.ts`.
 
 **Remaining / follow-up:**
-- Inspect user's screen recording (`/storage/emulated/0/DCIM/Screen_Recording_20261226_161335.mp4`) once attached in chat or uploaded to Google Drive (not reachable from remote VM).
 - Worker AI changes under `cloudflare/notifications-worker/**` deploy automatically via `.github/workflows/deploy-notifications-worker.yml` once PR #3 merges to `fix/restoration-phase-2` / `main` (or via manual `workflow_dispatch`).
 - Source-level hybrid search alongside TMDB (still deferred).
 - Plan to **squash-merge** PR #3 (~363 MiB of deleted APK/zip blobs in earlier branch history).
+
+---
+
+# Batch20 — Screen-recording review fixes (`Screen_Recording_20261226_161335.mp4`)
+
+**Tests:** 2011/2011 passing (139 suites) · app `tsc --noEmit` clean · RNV patch round-trip verified (`fuzz=0`)
+
+> Note: `Screen_Recording_20261226_161335.mp4` (95s, *Avengers: Doomsday* on `Lyra (Vidrock)`) was captured on **Batch 18** (`10:45Z`), before Batch 19 (`12:02Z`) landed. Reviewing frame-by-frame taps at 0:14.7 (`Elara (Vidrock)` Hindi dub), 0:15–0:24 (`0:00 / 0:00` reload flashes), and 1:23 (`HDHub4u` source tap) surfaced five additional concrete defects fixed below.
+
+| Issue observed in recording | Root cause | Fix |
+|-----------------------------|------------|-----|
+| Audio `"default"` forced English on multi-audio/non-English streams | `ReactExoplayerView.java` mapped `trackType == C.TRACK_TYPE_AUDIO` `"default"` to `getGroupIndexForDefaultLocale(groups)` (the phone's locale) instead of clearing overrides | Updated `node_modules` + `patches/react-native-video+6.19.2.patch` (real blob SHA header, `fuzz=0` fwd+rev exact match) to clear `C.TRACK_TYPE_AUDIO` overrides and return cleanly |
+| Tapping `HDHub4u` / `Elara` left the retained video on screen with zero feedback for 5+ seconds | Pending handoff kept `Lyra (Vidrock)` mounted (audit A3) with no visible switching indicator | Added `switchingSourceLabel` prop + non-blocking top pill (`ActivityIndicator` + label) in `PlayerCore.tsx`; set `Checking <lang> dub…` / `Switching to <source>…` in `PlayerScreen.tsx` (after `resetTriedStreamflix()`), cleared on commit, abandon, refusal, and reset |
+| First catalog tap (`HDHub4u` / `Movies4u`) lost up to 3.5s fetching `domains.json` | `listSources` never pre-warmed rotating catalog domains | Exported `warmCatalogDomains` from `src/services/catalog/{domains,CatalogSourcesService}.ts` and fired `void warmCatalogDomains(signal)` non-blocking in `StreamflixService.listSources` |
+| Redundant `0:00 / 0:00` reload flash on mount in native-sidecar mode | `lastSidecarKeyRef` initialized to `''` while `key` for no tracks was `'__none__'`, triggering an immediate duplicate `videoRef.current?.setSource()` at mount | Initialized `lastSidecarKeyRef` to `'__none__'` in `PlayerCore.tsx` (matching `initialSource` `textTracks: undefined`) |
+| Audio drawer clipped dub rows (`Hindi (clai…  Elara (Vidrock) · language not`) | `PlayerSettingsDrawer.tsx` squeezed label, full source name, and status onto one row inside the 45%-width phone drawer | Moved `${row.name} · <status>` onto `detail` second line; kept `hint` concise (`Playing` / `Default track`) |
+
+**New tests:** `__tests__/batch20-recording-fixes.test.ts` (5 tests).
+
+**Remaining / follow-up:**
+- Device smoke test on the Batch 20 CI APK (covers Batches 19 + 20 together).
+- Worker AI changes deploy automatically via `.github/workflows/deploy-notifications-worker.yml` once PR #3 merges.
+- Source-level hybrid search alongside TMDB (still deferred).
+- Plan to **squash-merge** PR #3 (~363 MiB of deleted APK/zip blobs in earlier branch history).
+
 
