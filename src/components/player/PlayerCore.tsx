@@ -123,7 +123,9 @@ import {
 } from '@/src/utils/sourceFormat';
 import { clampSubtitleSync } from '@/src/utils/subtitleSync';
 import {
+  isSleepTimerExpired,
   sleepTimerDeadlineMs,
+  sleepTimerNextDelayMs,
   type SleepTimerMinutes,
 } from '@/src/utils/sleepTimer';
 import {
@@ -307,6 +309,8 @@ interface PlayerCoreProps {
   onPlayRecommendation?: (item: MediaItem) => void;
   /** Private VIP mode: exclude playback from Continue Watching, Watch History, resume, and telemetry. */
   privateVault?: boolean;
+  /** Immediate per-session audio language override set when switching dub sources. */
+  preferredAudioLanguageOverride?: string | null;
   /**
    * Fired when a source claimed a specific audio dub language (e.g. Hindi)
    * but the loaded media tracks do not include that language at all.
@@ -439,6 +443,7 @@ export const PlayerCore = ({
   isLocalDownload = false,
   onPlayRecommendation,
   privateVault = false,
+  preferredAudioLanguageOverride = null,
   onAudioLanguageMismatch,
   onLongRebuffer,
   hasProvenBackup = false,
@@ -460,9 +465,10 @@ export const PlayerCore = ({
     getTitleLanguage,
     rememberTitleLanguage,
   } = useAudioSettings();
-  // Per-title memory beats the global preference; both beat a source's
-  // claimed dub language (a claim is not proof of what's in the stream).
+  // Per-session explicit dub pick beats persisted memory, which beats the
+  // global preference; all beat a source's claimed dub language.
   const wantedAudioLanguage =
+    preferredAudioLanguageOverride ??
     getTitleLanguage(item.media_type, item.id) ??
     audioSettings.preferredLanguage;
   const wantedAudioLanguageRef = useRef(wantedAudioLanguage);
@@ -550,15 +556,59 @@ export const PlayerCore = ({
   }, []);
   const [sleepTimerMinutes, setSleepTimerMinutes] =
     useState<SleepTimerMinutes>(0);
+  const sleepTimerDeadlineRef = useRef<number | null>(null);
+  const sleepTimerHandleRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const clearSleepTimerHandle = useCallback(() => {
+    if (sleepTimerHandleRef.current != null) {
+      clearTimeout(sleepTimerHandleRef.current);
+      sleepTimerHandleRef.current = null;
+    }
+  }, []);
+  const enforceSleepTimer = useCallback(
+    (reschedule = false) => {
+      const deadline = sleepTimerDeadlineRef.current;
+      if (deadline == null) return false;
+      const now = Date.now();
+      if (isSleepTimerExpired(deadline, now)) {
+        clearSleepTimerHandle();
+        sleepTimerDeadlineRef.current = null;
+        setSleepTimerMinutes(0);
+        setPaused(true);
+        return true;
+      }
+      // Only reschedule on resume / early timeout wakeup so onProgress ticks
+      // stay a single timestamp comparison with no timer churn.
+      if (reschedule) {
+        clearSleepTimerHandle();
+        const delay = sleepTimerNextDelayMs(deadline, now);
+        if (delay != null) {
+          sleepTimerHandleRef.current = setTimeout(() => {
+            enforceSleepTimer(true);
+          }, delay);
+        }
+      }
+      return false;
+    },
+    [clearSleepTimerHandle],
+  );
   useEffect(() => {
     const deadline = sleepTimerDeadlineMs(sleepTimerMinutes, Date.now());
+    sleepTimerDeadlineRef.current = deadline;
+    clearSleepTimerHandle();
     if (deadline == null) return;
-    const timer = setTimeout(() => {
-      setSleepTimerMinutes(0);
-      setPaused(true);
-    }, deadline - Date.now());
-    return () => clearTimeout(timer);
-  }, [sleepTimerMinutes]);
+    const delay = sleepTimerNextDelayMs(deadline, Date.now());
+    if (delay != null) {
+      sleepTimerHandleRef.current = setTimeout(() => {
+        enforceSleepTimer(true);
+      }, delay);
+    }
+    return () => {
+      clearSleepTimerHandle();
+      sleepTimerDeadlineRef.current = null;
+    };
+  }, [sleepTimerMinutes, clearSleepTimerHandle, enforceSleepTimer]);
   const [holding2x, setHolding2x] = useState(false);
   const [seekFeedback, setSeekFeedback] = useState<SeekFeedbackState | null>(null);
   const seekFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -618,19 +668,6 @@ export const PlayerCore = ({
       }, 90);
     },
     [onSelectServer],
-  );
-
-  const handleSelectStreamflixSource = useCallback(
-    (id: string, languageCode?: string) => {
-      const resumeAt = currentTimeRef.current;
-      setSettingsOpen(false);
-      if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
-      switchTimerRef.current = setTimeout(() => {
-        switchTimerRef.current = null;
-        onSelectStreamflixSource?.(id, resumeAt, { languageCode });
-      }, 90);
-    },
-    [onSelectStreamflixSource],
   );
 
   const [audioTracks, setAudioTracks] = useState<AudioTrack[]>([]);
@@ -1040,6 +1077,46 @@ export const PlayerCore = ({
     [beginAudioSwitch, clearPendingAudioSwitch, item.id, item.media_type, privateVault, rememberTitleLanguage, showAudioSwitchProblem],
   );
 
+  const handleSelectStreamflixSource = useCallback(
+    (id: string, languageCode?: string) => {
+      const targetCode = normalizeAudioLanguageCode(languageCode);
+      // Multi-audio streams list every proven language under the same sourceId.
+      // Switching to another language on the active source must change the
+      // native audio track directly instead of no-oping or relaunching.
+      if (activeStreamflixSourceId && id === activeStreamflixSourceId && targetCode) {
+        const match = enrichAudioTrackOptions(
+          audioTracksRef.current,
+          hlsAudioRenditionsRef.current,
+        ).find(
+          (opt) =>
+            opt.languageCode === targetCode ||
+            normalizeAudioLanguageCode(opt.label) === targetCode,
+        );
+        if (match != null) {
+          handleSelectAudio(match.index);
+        } else {
+          showAudioSwitchProblem(
+            'That audio language is not available on the current stream.',
+          );
+        }
+        return;
+      }
+      const resumeAt = currentTimeRef.current;
+      setSettingsOpen(false);
+      if (switchTimerRef.current) clearTimeout(switchTimerRef.current);
+      switchTimerRef.current = setTimeout(() => {
+        switchTimerRef.current = null;
+        onSelectStreamflixSource?.(id, resumeAt, { languageCode });
+      }, 90);
+    },
+    [
+      activeStreamflixSourceId,
+      handleSelectAudio,
+      onSelectStreamflixSource,
+      showAudioSwitchProblem,
+    ],
+  );
+
   // What the Audio row reports and highlights. `selectedAudioIndex` is only the
   // user's override, so before they touch anything this falls back to the
   // track the player itself marked selected — and to nothing at all if the
@@ -1343,6 +1420,7 @@ export const PlayerCore = ({
         // Discovery still running: "no proven Hindi yet" is not "none".
         dubsLoading,
     }),
+    enabled: !privateVault,
     tmdbId: item.id,
     mediaType: item.media_type === 'tv' ? 'tv' : 'movie',
     season,
@@ -1701,6 +1779,7 @@ export const PlayerCore = ({
   // The toast text is fixed and generic; the (sanitized) detail stays in the
   // settings drawer, never in a toast.
   useEffect(() => {
+    if (privateVault) return;
     const message = nativeSubtitleError ?? wyzieCueError ?? wyzieError;
     if (!message) return;
     if (!claimSubtitleToast(subtitleSyncMediaKey)) return;
@@ -1715,6 +1794,7 @@ export const PlayerCore = ({
       ),
     });
   }, [
+    privateVault,
     nativeSubtitleError,
     wyzieCueError,
     wyzieError,
@@ -2797,6 +2877,7 @@ export const PlayerCore = ({
 
   const onProgress = useCallback(
     (e: OnProgressData) => {
+      if (enforceSleepTimer(false)) return;
       if (e.currentTime > 0) {
         markPlayback('first_progress');
         hasProgressRef.current = true;
@@ -2835,7 +2916,7 @@ export const PlayerCore = ({
       }
       setCurrentTime(e.currentTime);
     },
-    [finishSidecarResume, clearInPlaceRetry],
+    [enforceSleepTimer, finishSidecarResume, clearInPlaceRetry],
   );
 
   const onPipStatusChanged = useCallback(
@@ -2881,14 +2962,18 @@ export const PlayerCore = ({
 
   // Flush exact position immediately when the user switches away or closes
   // the app while watching so reopen-resume lands at the right timestamp.
+  // On resume, re-check the sleep timer wall-clock deadline so Android Doze
+  // or background timer suspension never delays the pause.
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'background' || nextState === 'inactive') {
+      if (nextState === 'active') {
+        enforceSleepTimer(true);
+      } else if (nextState === 'background' || nextState === 'inactive') {
         saveProgress(true);
       }
     });
     return () => sub.remove();
-  }, [saveProgress]);
+  }, [enforceSleepTimer, saveProgress]);
 
   useEffect(() => {
     return () => {

@@ -13,5 +13,16 @@ export const sleepTimerRemainingMs = (
   nowMs: number,
 ): number => (deadlineMs == null ? 0 : Math.max(0, deadlineMs - nowMs));
 
+export const isSleepTimerExpired = (
+  deadlineMs: number | null,
+  nowMs: number,
+): boolean => deadlineMs != null && nowMs >= deadlineMs;
+
+export const sleepTimerNextDelayMs = (
+  deadlineMs: number | null,
+  nowMs: number,
+): number | null =>
+  deadlineMs == null ? null : Math.max(0, deadlineMs - nowMs);
+
 export const formatSleepTimer = (minutes: number): string =>
   minutes <= 0 ? 'Off' : `${minutes} min`;

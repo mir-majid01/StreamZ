@@ -49,8 +49,10 @@ import {
 import {
   ADULT_CATEGORIES,
   ADULT_CATEGORY_GROUPS,
+  ADULT_PROVIDERS,
   ADULT_SORT_OPTIONS,
   fetchAdultVideos,
+  type AdultCategory,
   loadVipCustomFeed,
   resolveAdultVideoStreams,
   type AdultSortOrder,
@@ -174,7 +176,9 @@ export const AdultVaultScreen = ({
   const [tab, setTab] = useState<VaultTab>('videos');
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState(ADULT_CATEGORY_GROUPS[0]);
+  const [selectedProvider, setSelectedProvider] = useState<AdultCategory | null>(null);
   const [sortOrder, setSortOrder] = useState<AdultSortOrder>('latest');
+  const effectiveVideoQuery = query.trim() || selectedProvider?.query || '';
 
   const [videos, setVideos] = useState<AdultVideoItem[]>([]);
   const [page, setPage] = useState(1);
@@ -438,11 +442,11 @@ export const AdultVaultScreen = ({
   // vice versa).
   const retryExplore = useCallback(
     (isRefresh = false) => {
-      void loadVideosPage(1, false, query, selectedCategory.query, sortOrder, isRefresh);
+      void loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder, isRefresh);
       void loadTelegramSection(true);
       void loadTeraboxSection(true);
     },
-    [loadVideosPage, loadTelegramSection, loadTeraboxSection, query, selectedCategory, sortOrder],
+    [loadVideosPage, loadTelegramSection, loadTeraboxSection, effectiveVideoQuery, selectedCategory, sortOrder],
   );
 
   const verifyAndInit = useCallback(async () => {
@@ -501,12 +505,12 @@ export const AdultVaultScreen = ({
     if (verifying || tab !== 'videos') return;
     const timer = setTimeout(
       () => {
-        void loadVideosPage(1, false, query, selectedCategory.query, sortOrder);
+        void loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder);
       },
       query.trim() ? 350 : 0,
     );
     return () => clearTimeout(timer);
-  }, [verifying, tab, query, selectedCategory, sortOrder, loadVideosPage]);
+  }, [verifying, tab, query, effectiveVideoQuery, selectedCategory, sortOrder, loadVideosPage]);
 
   useEffect(() => {
     if (verifying || tab !== 'telegram') return;
@@ -580,7 +584,7 @@ export const AdultVaultScreen = ({
       const maxFreshPage = Math.min(Math.max(1, totalPages), 5);
       const nextPage = maxFreshPage > 1 ? (refreshCycle % maxFreshPage) + 1 : 1;
       setRefreshCycle((count) => count + 1);
-      await loadVideosPage(nextPage, false, query, selectedCategory.query, sortOrder, true);
+      await loadVideosPage(nextPage, false, effectiveVideoQuery, selectedCategory.query, sortOrder, true);
       if (nextPage !== 1) showInlineNotice(`Showing fresh picks from page ${nextPage}.`);
       return;
     }
@@ -619,7 +623,7 @@ export const AdultVaultScreen = ({
     loadingVideos,
     totalPages,
     refreshCycle,
-    query,
+    effectiveVideoQuery,
     selectedCategory,
     sortOrder,
     loadVideosPage,
@@ -913,12 +917,13 @@ export const AdultVaultScreen = ({
 
           <View style={styles.catGroupGrid}>
             {ADULT_CATEGORY_GROUPS.map((cat) => {
-              const active = selectedCategory.id === cat.id && !query.trim();
+              const active = selectedCategory.id === cat.id && !effectiveVideoQuery;
               return (
                 <Pressable
                   key={cat.id}
                   onPress={() => {
                     setQuery('');
+                    setSelectedProvider(null);
                     setSelectedCategory(cat);
                   }}
                   accessibilityRole="button"
@@ -940,19 +945,72 @@ export const AdultVaultScreen = ({
                 onPress={() => setAllCategoriesOpen(true)}
                 accessibilityRole="button"
                 accessibilityLabel={`Category ${selectedCategory.label}, from Browse All`}
-                accessibilityState={{ selected: !query.trim() }}
-                style={[styles.catChip, !query.trim() && styles.catChipActive]}
+                accessibilityState={{ selected: !effectiveVideoQuery }}
+                style={[styles.catChip, !effectiveVideoQuery && styles.catChipActive]}
               >
                 <Text
                   size="xs"
                   bold
-                  style={{ color: !query.trim() ? '#FFFFFF' : '#D1D5DB' }}
+                  style={{ color: !effectiveVideoQuery ? '#FFFFFF' : '#D1D5DB' }}
                 >
                   {selectedCategory.label}
                 </Text>
               </Pressable>
             ) : null}
           </View>
+        </View>
+
+        <View style={styles.sectionBlock}>
+          <Text size="2xs" bold style={styles.sectionLabel}>
+            PROVIDERS
+          </Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.spaciousChipRow}
+          >
+            <Pressable
+              onPress={() => {
+                setQuery('');
+                setSelectedProvider(null);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="All providers"
+              accessibilityState={{ selected: !selectedProvider && !query.trim() }}
+              style={[
+                styles.sortChip,
+                !selectedProvider && !query.trim() && styles.catChipActive,
+              ]}
+            >
+              <Text
+                size="xs"
+                bold
+                style={{ color: !selectedProvider && !query.trim() ? '#FFFFFF' : '#9CA3AF' }}
+              >
+                All
+              </Text>
+            </Pressable>
+            {ADULT_PROVIDERS.map((provider) => {
+              const active = selectedProvider?.id === provider.id && !query.trim();
+              return (
+                <Pressable
+                  key={provider.id}
+                  onPress={() => {
+                    setQuery('');
+                    setSelectedProvider(provider);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Provider ${provider.label}`}
+                  accessibilityState={{ selected: active }}
+                  style={[styles.sortChip, active && styles.catChipActive]}
+                >
+                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                    {provider.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
         </View>
 
         <View style={styles.sectionBlock}>
@@ -982,7 +1040,7 @@ export const AdultVaultScreen = ({
         </View>
       </View>
     ),
-    [sortOrder, selectedCategory, query],
+    [sortOrder, selectedCategory, selectedProvider, query, effectiveVideoQuery],
   );
 
   // One-line summary always visible; expandable full per-source list
@@ -1169,7 +1227,10 @@ export const AdultVaultScreen = ({
         <Search size={16} color="#9CA3AF" />
         <TextInput
           value={query}
-          onChangeText={setQuery}
+          onChangeText={(text) => {
+            setQuery(text);
+            if (text.trim()) setSelectedProvider(null);
+          }}
           placeholder="Search VIP catalog…"
           placeholderTextColor="#6B7280"
           style={styles.searchInput}
@@ -1333,7 +1394,7 @@ export const AdultVaultScreen = ({
                 page < totalPages ? (
                   <Pressable
                     onPress={() =>
-                      void loadVideosPage(page + 1, true, query, selectedCategory.query, sortOrder)
+                      void loadVideosPage(page + 1, true, effectiveVideoQuery, selectedCategory.query, sortOrder)
                     }
                     disabled={loadingMore}
                     style={styles.loadMoreBtn}
@@ -1702,12 +1763,13 @@ export const AdultVaultScreen = ({
             <ScrollView showsVerticalScrollIndicator={false}>
               <View style={styles.catGrid}>
                 {ADULT_CATEGORIES.map((cat) => {
-                  const active = selectedCategory.id === cat.id && !query.trim();
+                  const active = selectedCategory.id === cat.id && !effectiveVideoQuery;
                   return (
                     <Pressable
                       key={cat.id}
                       onPress={() => {
                         setQuery('');
+                        setSelectedProvider(null);
                         setSelectedCategory(cat);
                         setAllCategoriesOpen(false);
                       }}

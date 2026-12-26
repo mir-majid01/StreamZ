@@ -73,6 +73,7 @@ import {
   isFlixQuestServer,
 } from '@/src/services/FlixQuestService';
 import { ensureDownloadPermissions } from '@/src/utils/downloadPermissions';
+import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
 import { getComingSoon } from '@/src/utils/comingSoon';
 import type { EpisodeDownloadState } from '@/src/components/SeasonEpisodePicker';
 import { Box } from '@/components/ui/box';
@@ -180,6 +181,7 @@ export const DetailScreen = ({
   const { getEntry: getWatchHistoryEntry } = useWatchHistory();
   const { servers, activeServer } = useServers();
   const { jobs, enqueue, getJobFor, resume, remove, pause } = useDownloads();
+  const { offlineMode } = usePlaybackSettings();
   const { settings: subtitleSettings } = useSubtitleSettings();
 
   const { enabled: partyEnabled, room: partyRoom } = useWatchParty();
@@ -523,6 +525,12 @@ export const DetailScreen = ({
       // Resolve through the adult catalog by title instead; on refusal stay
       // on this screen with a notice rather than playing something wrong.
       if (privateVault) {
+        if (offlineMode === 'downloads-only') {
+          setAdultNotice(
+            'Downloads only mode is on. Switch Offline playback in Settings or Downloads to stream this title.',
+          );
+          return;
+        }
         if (adultResolving) return;
         setAdultNotice(null);
         setAdultResolving(true);
@@ -614,6 +622,7 @@ export const DetailScreen = ({
       episodes,
       selectedSeason,
       firstEpisode,
+      offlineMode,
     ],
   );
 

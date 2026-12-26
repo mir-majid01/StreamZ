@@ -26,6 +26,11 @@ import { Spinner } from '@/components/ui/spinner';
 import { Focusable } from '@/src/components/Focusable';
 import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { useDownloads } from '@/src/hooks/useDownloads';
+import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
+import {
+  getOfflinePlaybackOption,
+  OFFLINE_PLAYBACK_OPTIONS,
+} from '@/src/utils/offlinePlayback';
 import { formatBytes, type DownloadJob } from '@/src/services/DownloadService';
 import { formatAudioTrackLabel } from '@/src/utils/audioTracks';
 import { TMDBService } from '@/src/services/TMDBService';
@@ -162,6 +167,8 @@ export const DownloadsScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<Nav>();
   const { jobs, pause, resume, remove } = useDownloads();
+  const { offlineMode, setOfflineMode } = usePlaybackSettings();
+  const activeOfflineOption = getOfflinePlaybackOption(offlineMode);
   const [pendingDelete, setPendingDelete] = useState<DownloadJob | null>(null);
 
   const entries = useMemo(() => groupJobs(jobs), [jobs]);
@@ -201,7 +208,7 @@ export const DownloadsScreen = () => {
     <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
       {/* Downloads moved out of the tab bar and is now reached from Settings, so
           on phones it is a pushed screen. The TV rail renders it in place. */}
-      <HStack space="md" className="mb-4 mt-4 items-center px-4">
+      <HStack space="md" className="mb-3 mt-4 items-center px-4">
         {navigation.canGoBack() ? (
           <Focusable
             onPress={() => navigation.goBack()}
@@ -216,6 +223,39 @@ export const DownloadsScreen = () => {
           Downloads
         </Heading>
       </HStack>
+
+      <VStack space="xs" className="mb-4 px-4">
+        <HStack space="xs">
+          {OFFLINE_PLAYBACK_OPTIONS.map((option) => {
+            const active = option.value === offlineMode;
+            return (
+              <Focusable
+                key={option.value}
+                onPress={() => setOfflineMode(option.value)}
+                accessibilityLabel={`Offline playback: ${option.label}${active ? ', selected' : ''}`}
+                className={`flex-1 items-center rounded-full border px-3 py-2 ${
+                  active
+                    ? 'border-primary bg-primary/20'
+                    : 'border-border bg-card'
+                }`}
+                focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+              >
+                <Text
+                  size="xs"
+                  bold={active}
+                  className={active ? 'text-foreground' : 'text-muted-foreground'}
+                  numberOfLines={1}
+                >
+                  {option.shortLabel}
+                </Text>
+              </Focusable>
+            );
+          })}
+        </HStack>
+        <Text size="xs" className="text-muted-foreground">
+          {activeOfflineOption.description}
+        </Text>
+      </VStack>
 
       {entries.length === 0 ? (
         <Center className="flex-1 px-8">

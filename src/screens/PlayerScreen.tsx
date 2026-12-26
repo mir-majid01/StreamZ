@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, Share, StatusBar } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, RefreshCw, VideoOff } from 'lucide-react-native';
+import { ArrowLeft, Download, RefreshCw, VideoOff, WifiOff } from 'lucide-react-native';
 import { useKeepAwake } from 'expo-keep-awake';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ReactVideoSource } from 'react-native-video';
@@ -28,6 +28,8 @@ import {
 import { useServers } from '@/src/hooks/useServers';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
+import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
+import { resolveOfflinePlaybackDecision } from '@/src/utils/offlinePlayback';
 import { isCatalogExtractor } from '@/src/services/catalog/providers';
 import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
@@ -330,10 +332,20 @@ export const PlayerScreen = ({
     getTitleLanguage,
     rememberTitleLanguage,
   } = useAudioSettings();
-  // Wanted audio = per-title memory ?? global preference. Ranking and
-  // selection read this, never the global alone: a title the user switched
-  // to Hindi must keep leading with Hindi on the next episode.
+  // Explicit dub pick made during this playback session; updated synchronously
+  // before `switchToSource()` so the resolver and remounted PlayerCore see the
+  // requested language before AudioSettingsProvider commits async state.
+  const [sessionAudioLanguage, setSessionAudioLanguage] = useState<string | null>(
+    null,
+  );
+  useEffect(() => {
+    setSessionAudioLanguage(null);
+  }, [item.id, item.media_type]);
+  // Wanted audio = session dub pick ?? per-title memory ?? global preference.
+  // Ranking and selection read this, never the global alone: a title the user
+  // switched to Hindi must keep leading with Hindi on the next episode.
   const wantedAudioLanguage =
+    sessionAudioLanguage ??
     getTitleLanguage(item.media_type, item.id) ??
     audioSettings.preferredLanguage;
   const wantedAudioLanguageRef = useRef(wantedAudioLanguage);
@@ -412,6 +424,41 @@ export const PlayerScreen = ({
   >(undefined);
   const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState<string | undefined>(initialSubtitle);
+  const { offlineMode, setOfflineMode } = usePlaybackSettings();
+  const [streamAnywayTargetKey, setStreamAnywayTargetKey] = useState<
+    string | null
+  >(null);
+  const targetKey = `${item.id}-${season ?? 'm'}-${episode ?? 'm'}`;
+  const streamAnywayOnce = streamAnywayTargetKey === targetKey;
+
+  // Resolve a downloaded local copy for whatever we're currently trying to
+  // play. Priority: explicit `localSourceId` from the caller (e.g. the
+  // Downloads screen), otherwise best-effort lookup by the current item +
+  // season/episode. Computed here (before TMDB/resolution effects) so
+  // `downloads-only` blocks every network call up front and `always-stream`
+  // ignores automatic local copies.
+  // Depend on `jobs` so subtitle sidecars written after video completion
+  // re-render into PlayerCore without remounting.
+  const candidateLocalJob = useMemo(() => {
+    if (localSourceId) return getJob(localSourceId);
+    return getJobFor(item, season, episode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- jobs triggers refresh
+  }, [localSourceId, getJob, getJobFor, item, season, episode, jobs]);
+
+  const offlineDecision = resolveOfflinePlaybackDecision({
+    mode: offlineMode,
+    hasExplicitLocalSource: Boolean(localSourceId),
+    hasCompletedLocalJob: candidateLocalJob?.status === 'completed',
+    hasDirectPlayback: Boolean(directPlayback && directVideoUrl),
+    streamAnywayOnce,
+  });
+  const localJob = offlineDecision.useLocalDownload
+    ? candidateLocalJob
+    : undefined;
+  const playingDownloaded =
+    offlineDecision.useLocalDownload && Boolean(localJob?.id);
+  const blockedByOfflineMode = offlineDecision.blockStreaming;
+  const localSubtitles = playingDownloaded ? localJob?.subtitles : undefined;
 
   // Redacted per-attempt log (host only, never URIs/tokens) the user can
   // share from the loader / no-source screen when playback fails.
@@ -628,6 +675,11 @@ export const PlayerScreen = ({
    */
   const [expectedRuntimeSettled, setExpectedRuntimeSettled] = useState(false);
   useEffect(() => {
+    if (blockedByOfflineMode) {
+      setExpectedRuntimeMinutes(null);
+      setExpectedRuntimeSettled(true);
+      return;
+    }
     let cancelled = false;
     setExpectedRuntimeMinutes(null);
     setExpectedRuntimeSettled(false);
@@ -670,7 +722,7 @@ export const PlayerScreen = ({
     return () => {
       cancelled = true;
     };
-  }, [type, item.id, season, episode]);
+  }, [type, item.id, season, episode, blockedByOfflineMode]);
 
   // Fill the absolute-episode metadata gap when the current target needs
   // one and TMDB's season list cannot compute it. Seasons are fetched in
@@ -679,6 +731,7 @@ export const PlayerScreen = ({
   // the episode gets a real second chance instead of a permanent
   // "No video available".
   useEffect(() => {
+    if (blockedByOfflineMode || playingDownloaded) return;
     if (type !== 'tv' || isAnime !== true) return;
     if (season == null || episode == null || season < 2) return;
     if (computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) != null) {
@@ -747,6 +800,8 @@ export const PlayerScreen = ({
     seasonEpisodeCounts,
     routeAbsoluteEpisode,
     item.id,
+    blockedByOfflineMode,
+    playingDownloaded,
   ]);
   const [source, setSource] = useState<ReactVideoSource | null>(null);
   /**
@@ -1016,6 +1071,10 @@ export const PlayerScreen = ({
       resolveImdbReadyRef.current = null;
       resolveReady?.();
     };
+    if (blockedByOfflineMode || playingDownloaded) {
+      markSettled();
+      return;
+    }
     /**
      * The lookup is a best-effort enrichment — Vidrock folds the id into its search, every
      * other provider ignores it — so it must never be the reason a title sits on
@@ -1050,7 +1109,7 @@ export const PlayerScreen = ({
       resolveImdbReadyRef.current = null;
       resolveReady?.();
     };
-  }, [item.id, type]);
+  }, [item.id, type, blockedByOfflineMode, playingDownloaded]);
 
   useImmersivePlayerChrome(navigation);
 
@@ -1129,29 +1188,16 @@ export const PlayerScreen = ({
     [role, send, activeServer, type, item, imdbId, season, episode],
   );
 
-  // Resolve a downloaded local copy for whatever we're currently trying to
-  // play. Priority: explicit `localSourceId` from the caller (e.g. the
-  // Downloads screen), otherwise best-effort lookup by the current item +
-  // season/episode. This lets Home "Continue Watching", Detail Play, and
-  // Downloads all seamlessly reuse a completed download.
-  // Depend on `jobs` so subtitle sidecars written after video completion
-  // re-render into PlayerCore without remounting.
-  const localJob = useMemo(() => {
-    if (localSourceId) return getJob(localSourceId);
-    return getJobFor(item, season, episode);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- jobs triggers refresh
-  }, [localSourceId, getJob, getJobFor, item, season, episode, jobs]);
-
-  const playingDownloaded = localJob?.status === 'completed';
-
-  const localSubtitles = playingDownloaded ? localJob.subtitles : undefined;
-
   // One secret-free telemetry session per playback target. Switching episode on
   // the same mounted screen starts a fresh session rather than blending two.
   useEffect(() => {
     listedHadSourcesRef.current = false;
     startPlaybackSession({
-      mode: directPlayback ? 'direct' : localSourceId ? 'offline' : 'stream',
+      mode: directPlayback && !playingDownloaded
+        ? 'direct'
+        : playingDownloaded
+          ? 'offline'
+          : 'stream',
       mediaType: type,
     });
     markPlayback('screen_mount');
@@ -1165,7 +1211,9 @@ export const PlayerScreen = ({
   // Long buffering: if the first frame still has not arrived well after the
   // screen mounted (across failovers), report the session once.
   useEffect(() => {
-    if (playbackConfirmed || waitingForHost || privateVault) return;
+    if (playbackConfirmed || waitingForHost || privateVault || blockedByOfflineMode) {
+      return;
+    }
     const timer = setTimeout(() => {
       reportPlaybackIssue(
         'long_buffering',
@@ -1182,6 +1230,7 @@ export const PlayerScreen = ({
     playbackConfirmed,
     waitingForHost,
     privateVault,
+    blockedByOfflineMode,
     reportPlaybackIssue,
   ]);
 
@@ -1274,14 +1323,29 @@ export const PlayerScreen = ({
   );
 
   useEffect(() => {
-    if (!directPlayback || !directVideoUrl || resolvedRef.current) return;
+    if (
+      !directPlayback ||
+      !directVideoUrl ||
+      resolvedRef.current ||
+      blockedByOfflineMode ||
+      playingDownloaded
+    ) {
+      return;
+    }
     mountDirectCandidate(0);
     // directRetryNonce re-arms this after an exhausted chain + Try again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [directPlayback, directVideoUrl, directRetryNonce, mountDirectCandidate]);
+  }, [
+    directPlayback,
+    directVideoUrl,
+    directRetryNonce,
+    mountDirectCandidate,
+    blockedByOfflineMode,
+    playingDownloaded,
+  ]);
 
   useEffect(() => {
-    if (directPlayback && directVideoUrl) return;
+    if (directPlayback && directVideoUrl && !playingDownloaded) return;
     if (waitingForHost) return;
     if (!playingDownloaded || !localJob?.id) {
       void stopLocalPlayback();
@@ -1298,6 +1362,7 @@ export const PlayerScreen = ({
       }
       finish(src);
 
+      if (!offlineDecision.showDownloadedToast) return;
       const key = `${item.id}-${season ?? 'm'}-${episode ?? 'm'}`;
       if (toastedKeyRef.current === key) return;
       toastedKeyRef.current = key;
@@ -1318,8 +1383,11 @@ export const PlayerScreen = ({
       cancelled = true;
     };
   }, [
+    directPlayback,
+    directVideoUrl,
     waitingForHost,
     playingDownloaded,
+    offlineDecision.showDownloadedToast,
     localJob?.id,
     prepareLocalPlayback,
     stopLocalPlayback,
@@ -2184,7 +2252,7 @@ export const PlayerScreen = ({
 
   useEffect(() => {
     if (!gateAuthorized) return;
-    if (playingDownloaded) return;
+    if (blockedByOfflineMode || playingDownloaded) return;
     if (noSource || waitingForHost) return;
     // A pending handoff must resolve even though the previous stream is still
     // mounted on purpose (audit finding A3). Everything else — a committed
@@ -3243,6 +3311,7 @@ export const PlayerScreen = ({
     };
   }, [
     gateAuthorized,
+    blockedByOfflineMode,
     playingDownloaded,
     source,
     noSource,
@@ -3282,7 +3351,13 @@ export const PlayerScreen = ({
       resumeFromSeconds: number,
       opts?: { failover?: boolean; languageCode?: string },
     ) => {
-      if (usingRestResolver && id === activeStreamflixSourceId) return;
+      if (usingRestResolver && id === activeStreamflixSourceId && !opts?.languageCode) {
+        return;
+      }
+
+      const requestedLang = opts?.languageCode
+        ? normalizeAudioLanguageCode(opts.languageCode)
+        : undefined;
 
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
         if (!opts?.failover) {
@@ -3325,20 +3400,24 @@ export const PlayerScreen = ({
 
       const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
       const candidate = pool.find((s) => s.id === id);
-      const isExplicitDub =
-        !opts?.failover &&
-        Boolean(candidate?.language?.trim() || opts?.languageCode);
-      if (isExplicitDub && !privateVault) {
-        // Explicit dub pick remembers user INTENT for this title. It is
-        // never displayed as proof the language is in the stream — the
-        // drawer header/rows read evidence, not memory. Auto-played
-        // untagged sources remember nothing (no write on that path).
-        rememberTitleLanguage(
-          item.media_type,
-          item.id,
-          opts?.languageCode ??
-            normalizeAudioLanguageCode(candidate?.language),
-        );
+      // Only treat a pick as an explicit dub request when the caller asked for
+      // a specific language (Audio -> Available language dubs). Picking a
+      // source such as HDHub4u from Source -> Sources must switch through the
+      // normal non-destructive handoff instead of being blocked by its
+      // hardcoded default language claim.
+      const isExplicitDub = !opts?.failover && Boolean(opts?.languageCode);
+      if (isExplicitDub && requestedLang) {
+        // Apply immediately for both source ranking and the remounted PlayerCore
+        // before AudioSettingsProvider commits its async React state update.
+        wantedAudioLanguageRef.current = requestedLang;
+        setSessionAudioLanguage(requestedLang);
+        if (!privateVault) {
+          // Explicit dub pick remembers user INTENT for this title. It is
+          // never displayed as proof the language is in the stream — the
+          // drawer header/rows read evidence, not memory. Auto-played
+          // untagged sources remember nothing (no write on that path).
+          rememberTitleLanguage(item.media_type, item.id, requestedLang);
+        }
       }
       if (isExplicitDub && candidate && !verifiedDubIds.has(id)) {
         // Validate the announced dub before unmounting the current playback:
@@ -3354,18 +3433,24 @@ export const PlayerScreen = ({
               [candidate],
               {
                 imdbId: imdbIdForListingRef.current,
-                timeoutMs: 6500,
+                timeoutMs: isCatalogExtractor(candidate.extractor)
+                  ? 12_000
+                  : 6500,
               },
             );
             if (dubValidationTokenRef.current !== token) return;
             const hit = verified.find((v) => v.id === id);
+            const hasRequestedProven = Boolean(
+              requestedLang && hit?.provenLanguageCodes?.includes(requestedLang),
+            );
             // Refuse only on POSITIVE evidence: the probe answered for this
             // source and found it dead, or its own renditions contradict the
-            // claimed language. A probe that timed out / rate-limited / never
-            // answered for this id is NOT evidence of absence — refusing here
-            // blocked every explicit source switch on slow days (the source
-            // may well be alive and dub-carrying). Switch anyway.
-            if (hit && (hit.languageContradicted || !hit.uri)) {
+            // requested language. A probe that timed out / rate-limited / never
+            // answered for this id is NOT evidence of absence — switch anyway.
+            if (
+              hit &&
+              (!hit.uri || (hit.languageContradicted && !hasRequestedProven))
+            ) {
               notifySelectedDubUnavailableRef.current('Kept the current audio.');
               return;
             }
@@ -4846,7 +4931,7 @@ export const PlayerScreen = ({
   // alongside a retained playing source (seek re-extract / manual
   // switch). Debug and Smart-Play-off keep the single chosen server.
   const webviewBatch =
-    playingDownloaded || waitingForHost || noSource
+    blockedByOfflineMode || playingDownloaded || waitingForHost || noSource
       ? []
       : !smartPlayEnabled || scraperDebugEnabled
         ? usingRestResolver || source
@@ -4863,6 +4948,7 @@ export const PlayerScreen = ({
   useEffect(() => {
     if (
       !gateAuthorized ||
+      blockedByOfflineMode ||
       playingDownloaded ||
       usingRestResolver ||
       waitingForHost ||
@@ -4905,6 +4991,7 @@ export const PlayerScreen = ({
     }
   }, [
     gateAuthorized,
+    blockedByOfflineMode,
     playingDownloaded,
     usingRestResolver,
     waitingForHost,
@@ -5124,6 +5211,7 @@ export const PlayerScreen = ({
           `${activeServer.id}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`
         }
         privateVault={privateVault}
+        preferredAudioLanguageOverride={sessionAudioLanguage}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}
         onPlayRecommendation={handlePlayRecommendation}
@@ -5146,6 +5234,77 @@ export const PlayerScreen = ({
         />
         <Pressable
           onPress={handleLeaveParty}
+          hitSlop={16}
+          style={{
+            position: 'absolute',
+            top: 24,
+            left: Math.max(insets.left, 16),
+            zIndex: 10,
+          }}
+        >
+          <Icon as={ArrowLeft} size="xl" className="text-foreground" />
+        </Pressable>
+      </Box>
+    );
+  }
+
+  if (blockedByOfflineMode) {
+    return (
+      <Box className="flex-1 bg-black">
+        <StatusBar hidden />
+        <Center
+          className="flex-1"
+          style={{
+            paddingVertical: 16,
+            paddingHorizontal: 32,
+          }}
+        >
+          <Icon
+            as={WifiOff}
+            size="xl"
+            className="mb-4 text-muted-foreground"
+          />
+          <Text size="lg" bold className="text-center text-foreground">
+            Downloads only mode is on
+          </Text>
+          <Text size="sm" className="mt-2 text-center text-muted-foreground">
+            This title isn&apos;t downloaded on this device. Streaming is paused
+            while Offline playback is set to Downloads only.
+          </Text>
+          <Focusable
+            onPress={() => navigation.navigate('Downloads')}
+            hasTVPreferredFocus
+            className="mt-6 rounded-full border border-border bg-card/95 px-5 py-3"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <HStack space="xs" className="items-center">
+              <Icon as={Download} size="sm" className="text-foreground" />
+              <Text size="sm" className="text-foreground">
+                Open Downloads
+              </Text>
+            </HStack>
+          </Focusable>
+          <Focusable
+            onPress={() => setStreamAnywayTargetKey(targetKey)}
+            className="mt-3 rounded-full border border-border bg-card/95 px-5 py-3"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <Text size="sm" className="text-foreground">
+              Stream anyway (once)
+            </Text>
+          </Focusable>
+          <Focusable
+            onPress={() => setOfflineMode('prefer-downloads')}
+            className="mt-3 rounded-full px-5 py-2"
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <Text size="xs" className="text-muted-foreground">
+              Switch to Prefer downloads
+            </Text>
+          </Focusable>
+        </Center>
+        <Pressable
+          onPress={() => navigation.goBack()}
           hitSlop={16}
           style={{
             position: 'absolute',

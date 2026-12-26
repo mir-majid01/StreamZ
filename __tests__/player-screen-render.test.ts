@@ -65,8 +65,10 @@ jest.mock('lucide-react-native', () => {
     ReactMock.createElement(name, props);
   return {
     ArrowLeft: icon('MockArrowLeftIcon'),
+    Download: icon('MockDownloadIcon'),
     RefreshCw: icon('MockRefreshCwIcon'),
     VideoOff: icon('MockVideoOffIcon'),
+    WifiOff: icon('MockWifiOffIcon'),
   };
 });
 
@@ -179,6 +181,19 @@ jest.mock('@/src/hooks/useAudioSettings', () => {
 jest.mock('@/src/hooks/usePlayerDebugSettings', () => {
   const value = { scraperDebugEnabled: false, smartPlayEnabled: false };
   return { usePlayerDebugSettings: () => value };
+});
+
+jest.mock('@/src/hooks/usePlaybackSettings', () => {
+  const value = {
+    deviceTotalMemory: null,
+    recommendedForwardBufferSeconds: 30,
+    forwardBufferSeconds: null,
+    effectiveForwardBufferSeconds: 30,
+    setForwardBufferSeconds: jest.fn(),
+    offlineMode: 'prefer-downloads',
+    setOfflineMode: jest.fn(),
+  };
+  return { usePlaybackSettings: () => value };
 });
 
 jest.mock('@/src/firebase/auth/SessionProvider', () => ({

@@ -226,6 +226,33 @@ export const ADULT_CATEGORY_GROUPS: AdultCategory[] = [
   { id: 'g-hentai', label: 'Hentai 18+', query: 'hentai 18+' },
 ];
 
+/**
+ * Studio/brand filter chips for the VIP Explore screen, analogous to the main
+ * feed's provider chips (Netflix, Prime, etc.). Each entry queries the existing
+ * configured public catalog APIs (Eporner + RedTube fallback) — no new scraper
+ * domains are added.
+ */
+export const ADULT_PROVIDERS: AdultCategory[] = [
+  { id: 'p-brazzers', label: 'Brazzers', query: 'brazzers' },
+  { id: 'p-blacked', label: 'Blacked', query: 'blacked' },
+  { id: 'p-adult-time', label: 'Adult Time', query: 'adult time' },
+  { id: 'p-breedme', label: 'BreedMe', query: 'breedme' },
+  { id: 'p-bangbros', label: 'BangBros', query: 'bangbros' },
+  { id: 'p-bellesa', label: 'Bellesa', query: 'bellesa' },
+  { id: 'p-reality-kings', label: 'Reality Kings', query: 'reality kings' },
+  { id: 'p-naughty-america', label: 'Naughty America', query: 'naughty america' },
+  { id: 'p-tushy', label: 'Tushy', query: 'tushy' },
+  { id: 'p-vixen', label: 'Vixen', query: 'vixen' },
+  { id: 'p-mofos', label: 'Mofos', query: 'mofos' },
+  { id: 'p-teamskeet', label: 'TeamSkeet', query: 'teamskeet' },
+  { id: 'p-fake-taxi', label: 'Fake Taxi', query: 'fake taxi' },
+  { id: 'p-pure-taboo', label: 'Pure Taboo', query: 'pure taboo' },
+  { id: 'p-digital-playground', label: 'Digital Playground', query: 'digital playground' },
+  { id: 'p-evil-angel', label: 'Evil Angel', query: 'evil angel' },
+  { id: 'p-deeper', label: 'Deeper', query: 'deeper' },
+  { id: 'p-babes', label: 'Babes', query: 'babes' },
+];
+
 export type AdultSortOrder = 'latest' | 'top-weekly' | 'most-popular' | 'top-rated';
 
 export const ADULT_SORT_OPTIONS: { id: AdultSortOrder; label: string }[] = [
@@ -1177,7 +1204,7 @@ export async function resolveAdultVideoByTitle(options: {
   expectedRuntimeMinutes?: number | null;
 }): Promise<AdultTitleMatch> {
   const baseTitle = stripEpisodeLabelSuffix(options.title);
-  const tokens = tokenizeAdultTitle(options.title);
+  const tokens = tokenizeAdultTitle(baseTitle);
   if (tokens.length === 0) {
     throw new Error('This title has no searchable words.');
   }
@@ -1188,39 +1215,84 @@ export async function resolveAdultVideoByTitle(options: {
       ? options.expectedRuntimeMinutes * 60
       : null;
 
-  // Two pages, most-relevant ordering the API offers. A failure of the
-  // second page must not sink the search.
-  const pages = await Promise.allSettled([
-    fetchEpornerSearchPage(tokens.join(' '), 'top-weekly', 1, 20),
-    fetchEpornerSearchPage(tokens.join(' '), 'top-weekly', 2, 20),
-  ]);
-  const items = pages.flatMap((p) =>
-    p.status === 'fulfilled' ? p.value.items : [],
-  );
-  if (items.length === 0) {
-    throw new Error('No 18+ source carries this title.');
-  }
-
   const normalizedTitle = baseTitle
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const scored = scoreAdultTitleCandidates(
-    items,
-    tokens,
-    expectedSec,
-    normalizedTitle,
+
+  const dedupeItems = (list: AdultVideoItem[]): AdultVideoItem[] => {
+    const seen = new Set<string>();
+    const out: AdultVideoItem[] = [];
+    for (const item of list) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  };
+
+  const evaluateCandidates = (candidates: AdultVideoItem[]) => {
+    const scored = scoreAdultTitleCandidates(
+      candidates,
+      tokens,
+      expectedSec,
+      normalizedTitle,
+    );
+    // No phrase match anywhere and a runtime to check against: generic-English
+    // titles cannot be told apart from tag-stuffed junk by token overlap
+    // alone (spam titles carry every query word), so require the full token
+    // set before playing anything.
+    const requireFullOverlap =
+      expectedSec != null && !scored.some((c) => c.phraseMatch);
+    return requireFullOverlap
+      ? scored.filter((c) => c.overlap >= 0.999)
+      : scored;
+  };
+
+  const fullQuery = tokens.join(' ');
+  // Search all-time popular + newest (not `top-weekly`, which only returns
+  // uploads from the last 7 days and missed almost every catalog title).
+  const pages = await Promise.allSettled([
+    fetchEpornerSearchPage(fullQuery, 'most-popular', 1, 20),
+    fetchEpornerSearchPage(fullQuery, 'most-popular', 2, 20),
+    fetchEpornerSearchPage(fullQuery, 'latest', 1, 20),
+  ]);
+  let items = dedupeItems(
+    pages.flatMap((p) => (p.status === 'fulfilled' ? p.value.items : [])),
   );
-  // No phrase match anywhere and a runtime to check against: generic-English
-  // titles cannot be told apart from tag-stuffed junk by token overlap
-  // alone (spam titles carry every query word), so require the full token
-  // set before playing anything.
-  const requireFullOverlap =
-    expectedSec != null && !scored.some((c) => c.phraseMatch);
-  const accepted = requireFullOverlap
-    ? scored.filter((c) => c.overlap >= 0.999)
-    : scored;
+  let accepted = evaluateCandidates(items);
+
+  // Long anime/hentai titles often carry subtitles that miss strict AND search;
+  // try the first 3 core tokens while still scoring against the FULL token set.
+  if (accepted.length === 0 && tokens.length > 3) {
+    try {
+      const shortRes = await fetchEpornerSearchPage(
+        tokens.slice(0, 3).join(' '),
+        'most-popular',
+        1,
+        20,
+      );
+      items = dedupeItems([...items, ...shortRes.items]);
+      accepted = evaluateCandidates(items);
+    } catch {
+      // Keep going to RedTube fallback.
+    }
+  }
+
+  if (accepted.length === 0) {
+    try {
+      const rtRes = await fetchRedTubeSearchPage(fullQuery, 'most-popular', 1);
+      items = dedupeItems([...items, ...rtRes.items]);
+      accepted = evaluateCandidates(items);
+    } catch {
+      // Handled by empty checks below.
+    }
+  }
+
+  if (items.length === 0) {
+    throw new Error('No 18+ source carries this title.');
+  }
   if (accepted.length === 0) {
     throw new Error('No 18+ source matches this title closely enough.');
   }
