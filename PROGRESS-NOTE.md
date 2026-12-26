@@ -205,3 +205,23 @@ git push origin jarvis-qa-2   # Push to remote
 | VIP providers row | Explore only had category chips, no studio/brand filter bar | `AdultCatalogService.ts` + `AdultVaultScreen.tsx`: added `ADULT_PROVIDERS` (18 studio query filters backed by the existing Eporner + RedTube APIs) as a horizontal `PROVIDERS` chip row wired via `effectiveVideoQuery` across fetch, retry, refresh, and pagination |
 
 **New tests:** `__tests__/batch17-audio-vip-hentai.test.ts` (8 tests).
+
+---
+
+# Batch18 — TMDB title-clash disambiguation UI + repo hygiene
+
+**Tests:** 1992/1992 passing (137 suites) · `tsc --noEmit` clean
+
+| File | Change |
+|------|--------|
+| `.gitignore` | Added `apk/` and `*.apk` so release binaries cannot be re-committed |
+| `src/utils/titleDisambiguation.ts` | Pure helpers: `normalizeClashTitle`, `getItemYear`, `getMediaTypeLabel`, `hasLanguageSpread`, `formatDisambiguationMeta`, `sortClashCandidates`, `findTitleClashes`, `itemClashKey` |
+| `src/components/TitleClashModal.tsx` | TV-focusable modal (`Which “{title}” did you mean?`) listing clashing candidates with poster, year, type, optional language, rating, synopsis snippet, and `Selected` marker |
+| `src/screens/SearchScreen.tsx` | Shows `subtitleMeta` on every search card, adds `N matches` caption on clashing titles, opens `TitleClashModal` inside `openDetail` (preserving `releaseFieldFocusRef` guard), clears modal on query/filter change |
+| `__tests__/batch18-title-disambiguation.test.ts` | 7 tests covering pure helpers, modal rendering/selection/close, and `SearchScreen` wiring |
+
+**Remaining / deferred:**
+- Device smoke test on the latest CI APK (Batches 14–18).
+- Source-level hybrid search alongside TMDB.
+- Note: PR #3 still has ~363 MiB of deleted APK/zip blobs in earlier branch history — plan to **squash-merge** PR #3.
+- Cloudflare `streamz` (unused `No active routes` worker) Git integration was disconnected in dashboard.
