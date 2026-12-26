@@ -23,6 +23,7 @@ import { Text } from '@/components/ui/text';
 import { Input, InputField, InputSlot, InputIcon } from '@/components/ui/input';
 import { ContentCard } from '@/src/components/ContentCard';
 import { Focusable } from '@/src/components/Focusable';
+import { TitleClashModal } from '@/src/components/TitleClashModal';
 import { Button, ButtonText } from '@/components/ui/button';
 import { TMDBService, TMDBError } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
@@ -32,7 +33,14 @@ import {
   getGridColumns,
   getHorizontalPadding,
 } from '@/src/utils/responsive';
-import type { MediaItem } from '@/src/types';
+import {
+  findTitleClashes,
+  formatDisambiguationMeta,
+  hasLanguageSpread,
+  itemClashKey,
+  normalizeClashTitle,
+} from '@/src/utils/titleDisambiguation';
+import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackParamList } from '@/src/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -94,7 +102,31 @@ export const SearchScreen = () => {
   // Batch15: bumped by the Retry button; included in the search effect deps
   // so a failed query can be re-run without the user retyping it.
   const [retryNonce, setRetryNonce] = useState(0);
+  const [clashState, setClashState] = useState<{
+    title: string;
+    selectedKey: string;
+    candidates: MediaItem[];
+  } | null>(null);
   const debouncedQuery = useDebounce(query, 300);
+
+  const hasQuery = debouncedQuery.trim().length > 0;
+  const showTrending = !hasQuery;
+  const rawData = showTrending ? trending : results;
+  const data = useMemo(
+    () =>
+      mediaFilter === 'all'
+        ? rawData
+        : rawData.filter((item) => item.media_type === mediaFilter),
+    [mediaFilter, rawData],
+  );
+  const titleClashes = useMemo(
+    () => (hasQuery ? findTitleClashes(data) : new Map<string, MediaItem[]>()),
+    [hasQuery, data],
+  );
+
+  useEffect(() => {
+    setClashState(null);
+  }, [debouncedQuery, mediaFilter]);
 
   /**
    * The search field is the only text input on the path that opens a movie, and
@@ -113,12 +145,32 @@ export const SearchScreen = () => {
     useCallback(() => leaveWithFieldReleased, [leaveWithFieldReleased]),
   );
 
-  const openDetail = useCallback(
+  const navigateToDetail = useCallback(
     (item: MediaItem) => {
       leaveWithFieldReleased();
+      setClashState(null);
       navigation.navigate('Detail', { item });
     },
     [leaveWithFieldReleased, navigation],
+  );
+
+  const openDetail = useCallback(
+    (item: MediaItem) => {
+      leaveWithFieldReleased();
+      if (hasQuery) {
+        const candidates = titleClashes.get(normalizeClashTitle(item));
+        if (candidates && candidates.length > 1) {
+          setClashState({
+            title: getTitle(item),
+            selectedKey: itemClashKey(item),
+            candidates,
+          });
+          return;
+        }
+      }
+      navigation.navigate('Detail', { item });
+    },
+    [leaveWithFieldReleased, hasQuery, titleClashes, navigation],
   );
 
   const goBackWithFieldReleased = useCallback(() => {
@@ -188,17 +240,6 @@ export const SearchScreen = () => {
     };
   }, [debouncedQuery, retryNonce]);
 
-  const hasQuery = debouncedQuery.trim().length > 0;
-  const showTrending = !hasQuery;
-  const rawData = showTrending ? trending : results;
-  const data = useMemo(
-    () =>
-      mediaFilter === 'all'
-        ? rawData
-        : rawData.filter((item) => item.media_type === mediaFilter),
-    [mediaFilter, rawData],
-  );
-
   const columns = getGridColumns(deviceKind);
   const padding = getHorizontalPadding(deviceKind);
   const gap = 12;
@@ -237,15 +278,27 @@ export const SearchScreen = () => {
   );
 
   const keyExtractor = useCallback(
-    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    (item: MediaItem) => itemClashKey(item),
     [],
   );
 
   const renderSearchCard = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
+    ({ item }: { item: MediaItem }) => {
+      const clashGroup = hasQuery
+        ? titleClashes.get(normalizeClashTitle(item))
+        : undefined;
+      const includeLanguage = clashGroup ? hasLanguageSpread(clashGroup) : false;
+      return (
+        <ContentCard
+          item={item}
+          width={cardWidth}
+          subtitleMeta={formatDisambiguationMeta(item, { includeLanguage })}
+          caption={clashGroup ? `${clashGroup.length} matches` : undefined}
+          onPress={openDetail}
+        />
+      );
+    },
+    [cardWidth, hasQuery, titleClashes, openDetail],
   );
 
   return (
@@ -360,6 +413,15 @@ export const SearchScreen = () => {
           ListEmptyComponent={listEmpty}
         />
       )}
+
+      <TitleClashModal
+        visible={clashState != null}
+        title={clashState?.title ?? ''}
+        selectedKey={clashState?.selectedKey ?? null}
+        candidates={clashState?.candidates ?? []}
+        onSelect={navigateToDetail}
+        onClose={() => setClashState(null)}
+      />
     </Box>
   );
 };
