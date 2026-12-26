@@ -77,6 +77,11 @@ export interface VipCatalogConfig {
   title: string;
   telegramChannels: string[];
   teraboxLinks: string[];
+  /** Why the lists may be empty: doc read ok / doc absent / Firebase off. */
+  docState?: 'ok' | 'doc-missing' | 'firebase-off';
+  /** Raw list lengths before readableList filtering, for diagnostics. */
+  telegramRawCount?: number;
+  teraboxRawCount?: number;
 }
 
 interface CachedVipRecord {
@@ -333,10 +338,28 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
       title: 'VIP Streams',
       telegramChannels: [],
       teraboxLinks: [],
+      docState: 'firebase-off',
+      telegramRawCount: 0,
+      teraboxRawCount: 0,
     };
   }
   const db = getFirestore();
-  const snap = await getDoc(doc(db, 'vipConfig', 'catalog'));
+  // Bound the config read so a hanging Firestore getDoc cannot stall the
+  // Telegram/Terabox extras or the custom-playlist load indefinitely.
+  // Callers treat a throw as "config unavailable" (extras fall back to
+  // local/default sources; the streams tab shows a load error).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const snap = await Promise.race([
+    getDoc(doc(db, 'vipConfig', 'catalog')),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('VIP catalog config timed out')),
+        8_000,
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
   if (!snap.exists()) {
     return {
       enabled: false,
@@ -344,6 +367,9 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
       title: 'VIP Streams',
       telegramChannels: [],
       teraboxLinks: [],
+      docState: 'doc-missing',
+      telegramRawCount: 0,
+      teraboxRawCount: 0,
     };
   }
   const data = asRecord(snap.data());
@@ -354,5 +380,8 @@ export async function fetchVipCatalogConfig(): Promise<VipCatalogConfig> {
     title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'VIP Streams',
     telegramChannels: readableList(data.telegramChannels),
     teraboxLinks: readableList(data.teraboxLinks),
+    docState: 'ok',
+    telegramRawCount: Array.isArray(data.telegramChannels) ? data.telegramChannels.length : 0,
+    teraboxRawCount: Array.isArray(data.teraboxLinks) ? data.teraboxLinks.length : 0,
   };
 }

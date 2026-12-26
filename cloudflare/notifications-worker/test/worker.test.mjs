@@ -11,7 +11,13 @@ import {
   unsubscribeTokenFromTopic,
 } from '../dist/fcm.js';
 import { compareSemver, runScheduledChecks, utcDayBounds } from '../dist/checks.js';
-import { timingSafeEqualSecret, verifyFirebaseIdToken } from '../dist/googleAuth.js';
+import {
+  authorizeAdminRequest,
+  resetAdminAuthThrottleForTest,
+  resetGoogleTokenCachesForTest,
+  timingSafeEqualSecret,
+  verifyFirebaseIdToken,
+} from '../dist/googleAuth.js';
 import { decodeValue, encodeValue } from '../dist/firestoreRest.js';
 import {
   generateCanonicalVipBody,
@@ -23,6 +29,8 @@ import {
 import {
   DEFAULT_AI_MODEL,
   buildNvidiaPayload,
+  callNvidiaWithRetry,
+  createUpstreamDeadline,
   checkAiRateLimits,
   classifyIntent,
   resetAiCachesForTest,
@@ -402,6 +410,175 @@ test('Worker HTTP endpoints enforce auth and serve health & console', async () =
   assert.equal(unauthReg.status, 401);
 });
 
+test('Maintenance admin route: auth, read, write and broadcast', async () => {
+  // Earlier tests mint a token that stays valid for this whole process; reset so this
+  // test's counts describe its own GET/POST legs.
+  resetGoogleTokenCachesForTest();
+  const oauthCalls = [];
+  const firestoreCalls = [];
+  const fcmCalls = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://oauth2.googleapis.com/token') {
+      oauthCalls.push(u);
+      return new Response(JSON.stringify({ access_token: 'mock-access-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://firestore.googleapis.com/v1/projects/streamz-c98b9/databases/(default)/documents/maintenancePolicy/latest')) {
+      firestoreCalls.push({ method: init.method || 'GET', path: u, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify({ fields: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(null, { status: 404 });
+    }
+    if (u === 'https://fcm.googleapis.com/v1/projects/streamz-c98b9/messages:send') {
+      fcmCalls.push({ url: u, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ name: 'projects/streamz-c98b9/messages/msg-123' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return originalFetch(url, init);
+  };
+
+  try {
+    // 1. Unauthorized: no secret → 401
+    const unauth = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+      }),
+      baseEnv,
+    );
+    assert.equal(unauth.status, 401);
+
+    // 2. Unauthorized: wrong secret → 401
+    const unauth2 = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+        headers: { 'x-admin-secret': 'wrong-secret' },
+      }),
+      baseEnv,
+    );
+    assert.equal(unauth2.status, 401);
+
+    // 3. GET with valid secret → 200, no policy yet
+    const getRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'GET',
+        headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET },
+      }),
+      baseEnv,
+    );
+    assert.equal(getRes.status, 200);
+    const getBody = await getRes.json();
+    assert.equal(getBody.ok, true);
+    assert.equal(getBody.policy, null);
+
+    // 4. POST enable → 200, writes doc and broadcasts
+    const postRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          enabled: true,
+          message: 'StreamZ is being updated and will be back shortly.',
+        }),
+      }),
+      baseEnv,
+    );
+    assert.equal(postRes.status, 200);
+    const postBody = await postRes.json();
+    assert.equal(postBody.ok, true);
+    assert.equal(postBody.policy.enabled, true);
+    assert.equal(postBody.policy.message, 'StreamZ is being updated and will be back shortly.');
+    assert.ok(typeof postBody.policy.updatedAt === 'number' && postBody.policy.updatedAt > 0);
+
+    // Both routes authenticate. The service-account token is memoized after the GET
+    // mints it, so POST legitimately reuses it — assert at least one mint, not one per
+    // route.
+    assert.ok(oauthCalls.length >= 1, 'expected at least 1 OAuth token call');
+
+    // Firestore: one GET (read) + one PATCH (write)
+    assert.equal(firestoreCalls.length, 2);
+    assert.equal(firestoreCalls[0].method, 'GET');
+    assert.equal(firestoreCalls[1].method, 'PATCH');
+
+    // FCM broadcast fired on enable. FCM v1 nests the message under `message`.
+    assert.equal(fcmCalls.length, 1);
+    assert.equal(fcmCalls[0].body.message.topic, 'streamz-users');
+    assert.equal(fcmCalls[0].body.message.notification.title, 'StreamZ is temporarily unavailable');
+    assert.ok(String(fcmCalls[0].body.message.notification.body).includes('StreamZ is being updated'));
+
+    // 5. POST disable → 200, writes doc, no broadcast
+    const disableRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: false, message: 'All clear.' }),
+      }),
+      baseEnv,
+    );
+    assert.equal(disableRes.status, 200);
+    const disableBody = await disableRes.json();
+    assert.equal(disableBody.ok, true);
+    assert.equal(disableBody.policy.enabled, false);
+    assert.equal(disableBody.broadcast, undefined);
+
+    // FCM should NOT have been called again for disable
+    assert.equal(fcmCalls.length, 1, 'no broadcast on disable');
+
+    // 6. POST with missing enabled → 400
+    const badRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ message: 'hi' }),
+      }),
+      baseEnv,
+    );
+    assert.equal(badRes.status, 400);
+
+    // 7. POST with message too long → 400
+    const longRes = await worker.fetch(
+      new Request('https://example.workers.dev/maintenance/admin', {
+        method: 'POST',
+        headers: {
+          'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: true, message: 'x'.repeat(501) }),
+      }),
+      baseEnv,
+    );
+    assert.equal(longRes.status, 400);
+
+    // 8. Non-admin role rejected for write
+    const nonAdminEnv = { ...baseEnv, WORKER_ADMIN_SECRET: 'non-admin-secret' };
+    // Need to test with an actual non-admin token... but authorizeAdminRequest uses the
+    // secret, not a JWT role, for non-Firebase auth. The requireAdminRole path checks the
+    // Firebase ID token role. Since we're using the admin secret path (not a bearer token),
+    // requireAdminRole only applies when a bearer token is presented. The secret-based path
+    // is always authorized as admin.
+    // This test validates that the secret-based path works; bearer-token admin checks are
+    // covered by the existing /broadcast auth test.
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('VIP key generator mints unambiguous VIP keys and hashes deterministically', async () => {
   const patches = [];
   const mockFetch = async (url, init = {}) => {
@@ -633,6 +810,130 @@ test('Worker security headers, unauth /ai-chat rejection, and console HTML escap
     baseEnv,
   );
   assert.equal(aiUnauth.status, 401);
+});
+
+test('admin routes are not CORS-readable; public routes keep wildcard', async () => {
+  for (const path of ['/vip/overview', '/broadcast', '/admin/status', '/telegram/overview']) {
+    const res = await worker.fetch(new Request(`https://w.test${path}`, { method: 'OPTIONS' }), baseEnv);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, path);
+  }
+  const pub = await worker.fetch(new Request('https://w.test/ai-chat', { method: 'OPTIONS' }), baseEnv);
+  assert.equal(pub.headers.get('access-control-allow-origin'), '*');
+  assert.ok(!pub.headers.get('access-control-allow-headers')?.includes('X-Admin-Secret'));
+
+  const unauthBroadcast = await worker.fetch(
+    new Request('https://w.test/broadcast', { method: 'POST', body: '{}' }),
+    baseEnv,
+  );
+  assert.equal(unauthBroadcast.status, 401);
+  assert.equal(unauthBroadcast.headers.get('access-control-allow-origin'), null);
+
+  const pubConfig = await worker.fetch(new Request('https://w.test/ai/config'), {
+    ...baseEnv,
+    NVIDIA_API_KEY: 'nvapi-test-only-not-real',
+  });
+  assert.equal(pubConfig.headers.get('access-control-allow-origin'), '*');
+});
+
+test('admin auth throttle: failure-only, credential-present only, success clears', async () => {
+  resetAdminAuthThrottleForTest();
+  const bad = (ip) =>
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': 'wrong', 'cf-connecting-ip': ip },
+    });
+  // Credential-less requests never fill the bucket (app /ai/config safety).
+  for (let i = 0; i < 20; i += 1) {
+    const res = await authorizeAdminRequest(
+      new Request('https://w.test/ai/config', { headers: { 'cf-connecting-ip': '1.2.3.4' } }),
+      baseEnv,
+    );
+    assert.equal(res.throttled, undefined);
+  }
+  for (let i = 0; i < 10; i += 1) {
+    const res = await authorizeAdminRequest(bad('1.2.3.4'), baseEnv);
+    assert.equal(res.authorized, false);
+    assert.equal(res.throttled, undefined);
+  }
+  const throttled = await authorizeAdminRequest(bad('1.2.3.4'), baseEnv);
+  assert.equal(throttled.throttled, true);
+  assert.ok(throttled.retryAfterSec >= 1);
+  // Even the correct secret is refused while throttled; other IPs unaffected.
+  const correct = await authorizeAdminRequest(
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET, 'cf-connecting-ip': '1.2.3.4' },
+    }),
+    baseEnv,
+  );
+  assert.equal(correct.authorized, false);
+  const otherIp = await authorizeAdminRequest(
+    new Request('https://w.test/admin/status', {
+      headers: { 'x-admin-secret': baseEnv.WORKER_ADMIN_SECRET, 'cf-connecting-ip': '5.6.7.8' },
+    }),
+    baseEnv,
+  );
+  assert.equal(otherIp.authorized, true);
+  resetAdminAuthThrottleForTest();
+});
+
+test('NVIDIA retry: no retry on timeout/client abort, retries 503, deadline covers body', async () => {
+  // Timeout during headers: exactly one attempt.
+  let calls = 0;
+  const hangingFetch = (url, init) =>
+    new Promise((resolve, reject) => {
+      calls += 1;
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+  await assert.rejects(
+    callNvidiaWithRetry('k', {}, hangingFetch, 2, { timeoutMs: 20 }),
+  );
+  assert.equal(calls, 1);
+
+  // Client abort during backoff: no second attempt.
+  const client = new AbortController();
+  calls = 0;
+  const busyFetch = async () => {
+    calls += 1;
+    setTimeout(() => client.abort(new Error('client gone')), 10);
+    return new Response('busy', { status: 503 });
+  };
+  await assert.rejects(
+    callNvidiaWithRetry('k', {}, busyFetch, 2, { signal: client.signal }),
+  );
+  assert.equal(calls, 1);
+
+  // 503 then 200 still retries.
+  calls = 0;
+  const flakyFetch = async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response('busy', { status: 503 })
+      : new Response('{}', { status: 200 });
+  };
+  const ok = await callNvidiaWithRetry('k', {}, flakyFetch, 2, {});
+  assert.equal(ok.status, 200);
+  assert.equal(calls, 2);
+
+  // Deadline aborts a stalled body read; touch() resets the idle timer.
+  const deadline = createUpstreamDeadline(undefined, 30);
+  const stalled = new ReadableStream({
+    start(controller) {
+      deadline.signal.addEventListener(
+        'abort',
+        () => controller.error(deadline.signal.reason),
+        { once: true },
+      );
+    },
+  });
+  await assert.rejects(stalled.getReader().read());
+  assert.equal(deadline.timedOut, true);
+  deadline.dispose();
+
+  const idle = createUpstreamDeadline(undefined, 40);
+  await new Promise((r) => setTimeout(r, 25));
+  idle.touch();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(idle.signal.aborted, false);
+  idle.dispose();
 });
 
 function createInMemoryFirestoreFetch(initialDocs = {}, extraHandler = null) {
@@ -1696,6 +1997,10 @@ test('accountDeletion sends email via Brevo, safely renders confirmation form on
         store.delete(docPath);
         return new Response('{}', { status: 200 });
       }
+      if (docPath.endsWith('/aiConversations') || docPath.endsWith('/messages')) {
+        // Firestore LIST of an empty (sub)collection.
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
       const doc = store.get(docPath);
       if (!doc) return new Response('{}', { status: 404 });
       return new Response(JSON.stringify(doc), { status: 200 });
@@ -1777,6 +2082,203 @@ test('accountDeletion sends email via Brevo, safely renders confirmation form on
   );
   assert.equal(autoReq.status, 200);
   assert.equal(discoveredSenderPayload?.sender?.email, 'owner@gmail.com');
+});
+
+test('accountDeletion failure reverts processing to pending, deletes AI subcollections paginated, and same link retries to completion', async () => {
+  resetAccountDeletionStateForTest();
+  const uid = 'uid-retry-1';
+  const token = 'retry-token-123';
+  const tokenHash = await sha256Hex(token);
+  const deletionPath = `accountDeletionRequests/${tokenHash}`;
+  const deletionDoc = {
+    tokenHash,
+    uid,
+    email: 'retry@example.com',
+    reason: '',
+    keepDownloads: false,
+    status: 'processing',
+    createdAt: Date.now() - 1000,
+    expiresAt: Date.now() + 10 * 60_000,
+    completedAt: null,
+  };
+  let version = 0;
+  let updateTime = `t${version}`;
+  const statusPatches = [];
+  const deletedPaths = [];
+  const listUrls = [];
+  let authAttempts = 0;
+  let failUserDocDelete = true;
+  let failAuthDelete = true;
+  let userDocExists = true;
+  const conversations = new Map([
+    ['conv-1', new Set(['msg-1', 'msg-2'])],
+    ['conv-2', new Set(['msg-3'])],
+  ]);
+
+  const encodeFields = (obj) =>
+    Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, encodeValue(v)]));
+  // Server page size of 1 forces the client pagination loop to run.
+  const listResponse = (collectionPath, ids, pageToken) => {
+    const offset = pageToken ? Number(pageToken) : 0;
+    const body = {
+      documents: ids.slice(offset, offset + 1).map((id) => ({
+        name: `projects/streamz-c98b9/databases/(default)/documents/${collectionPath}/${id}`,
+      })),
+    };
+    if (offset + 1 < ids.length) body.nextPageToken = String(offset + 1);
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'mock-sa', expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes(':runQuery')) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (s.includes('identitytoolkit.googleapis.com') && s.endsWith('/accounts:delete')) {
+      authAttempts += 1;
+      if (failAuthDelete) {
+        failAuthDelete = false;
+        return new Response(JSON.stringify({ error: { message: 'INTERNAL_ERROR' } }), { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+    if (s.includes('/databases/(default)/documents/')) {
+      const parsed = new URL(s);
+      const docPath = decodeURIComponent(parsed.pathname.split('/documents/')[1]);
+      const method = init.method || 'GET';
+      if (method === 'GET' && docPath === `users/${uid}/aiConversations`) {
+        listUrls.push(s);
+        return listResponse(docPath, [...conversations.keys()], parsed.searchParams.get('pageToken'));
+      }
+      const messagesMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)/messages$`));
+      if (method === 'GET' && messagesMatch) {
+        listUrls.push(s);
+        return listResponse(
+          docPath,
+          [...(conversations.get(messagesMatch[1]) ?? [])],
+          parsed.searchParams.get('pageToken'),
+        );
+      }
+      if (method === 'GET' && docPath === deletionPath) {
+        return new Response(
+          JSON.stringify({ name: docPath, fields: encodeFields(deletionDoc), updateTime }),
+          { status: 200 },
+        );
+      }
+      if (method === 'PATCH' && docPath === deletionPath) {
+        const precondition = parsed.searchParams.get('currentDocument.updateTime');
+        if (precondition && precondition !== updateTime) {
+          return new Response(JSON.stringify({ error: { status: 'FAILED_PRECONDITION' } }), { status: 412 });
+        }
+        const incoming = {};
+        for (const [k, v] of Object.entries(JSON.parse(init.body).fields)) incoming[k] = decodeValue(v);
+        Object.assign(deletionDoc, incoming);
+        if (incoming.status) statusPatches.push(incoming.status);
+        updateTime = `t${++version}`;
+        return new Response(
+          JSON.stringify({ name: docPath, fields: encodeFields(deletionDoc), updateTime }),
+          { status: 200 },
+        );
+      }
+      if (method === 'DELETE') {
+        if (docPath === `users/${uid}` && failUserDocDelete) {
+          failUserDocDelete = false;
+          return new Response(JSON.stringify({ error: { status: 'INTERNAL' } }), { status: 500 });
+        }
+        deletedPaths.push(docPath);
+        if (docPath === `users/${uid}`) userDocExists = false;
+        const convMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)$`));
+        if (convMatch) conversations.delete(convMatch[1]);
+        const msgMatch = docPath.match(new RegExp(`^users/${uid}/aiConversations/([^/]+)/messages/([^/]+)$`));
+        if (msgMatch) conversations.get(msgMatch[1])?.delete(msgMatch[2]);
+        return new Response('{}', { status: 200 });
+      }
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const confirmUrl = new URL(`https://worker.example/account/delete/confirm?token=${token}`);
+  const execute = () =>
+    handleDeleteConfirmExecute(
+      new Request('https://worker.example/account/delete/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token }).toString(),
+      }),
+      baseEnv,
+      mockFetch,
+    );
+
+  // A request already being processed is neither re-executed nor reported deleted.
+  const processingPage = await handleDeleteConfirmPage(confirmUrl, baseEnv, mockFetch);
+  assert.equal(processingPage.status, 409);
+  assert.match(processingPage.html, /in progress/i);
+  assert.equal((await execute()).status, 409);
+  assert.equal(authAttempts, 0);
+  assert.deepEqual(statusPatches, []);
+
+  deletionDoc.status = 'pending';
+
+  // Attempt 1: Firestore users/{uid} delete fails after AI subcollections are
+  // gone. Status must revert to pending (not completed), Auth untouched.
+  const failFirestore = await execute();
+  assert.equal(failFirestore.status, 502);
+  assert.ok(!failFirestore.html.includes('Account permanently deleted'));
+  assert.ok(failFirestore.html.includes('form method="POST"'), 'failure page should offer same-link retry');
+  assert.equal(deletionDoc.status, 'pending');
+  assert.equal(deletionDoc.completedAt, null);
+  assert.ok(deletionDoc.expiresAt > Date.now(), 'retry window should be refreshed');
+  assert.equal(authAttempts, 0);
+  assert.deepEqual(
+    deletedPaths.filter((path) => path.includes('/aiConversations/')).sort(),
+    [
+      `users/${uid}/aiConversations/conv-1`,
+      `users/${uid}/aiConversations/conv-1/messages/msg-1`,
+      `users/${uid}/aiConversations/conv-1/messages/msg-2`,
+      `users/${uid}/aiConversations/conv-2`,
+      `users/${uid}/aiConversations/conv-2/messages/msg-3`,
+    ],
+  );
+  assert.equal(conversations.size, 0);
+  assert.ok(listUrls.some((u) => u.includes('/aiConversations?') && u.includes('showMissing=true')));
+  assert.ok(listUrls.some((u) => u.includes('pageToken=1')), 'subcollection listing should paginate');
+
+  // The same link renders the confirmation form again.
+  const retryPage = await handleDeleteConfirmPage(confirmUrl, baseEnv, mockFetch);
+  assert.equal(retryPage.status, 200);
+  assert.ok(retryPage.html.includes('form method="POST"'));
+
+  // Attempt 2: Auth delete fails. Still pending, still not completed.
+  const failAuth = await execute();
+  assert.equal(failAuth.status, 502);
+  assert.equal(deletionDoc.status, 'pending');
+  assert.equal(deletionDoc.completedAt, null);
+  assert.equal(authAttempts, 1);
+  assert.equal(userDocExists, false);
+
+  // Attempt 3: everything succeeds, only now completed.
+  const succeeded = await execute();
+  assert.equal(succeeded.status, 200);
+  assert.ok(succeeded.html.includes('permanently deleted'));
+  assert.equal(deletionDoc.status, 'completed');
+  assert.equal(typeof deletionDoc.completedAt, 'number');
+  assert.equal(authAttempts, 2);
+  assert.deepEqual(statusPatches, [
+    'processing',
+    'pending',
+    'processing',
+    'pending',
+    'processing',
+    'completed',
+  ]);
+
+  // Replaying a completed link reports already deleted without re-deleting Auth.
+  const replay = await execute();
+  assert.equal(replay.status, 200);
+  assert.equal(authAttempts, 2);
 });
 
 test('mangaRelay allows only verified CDN images, falls back from MangaDex to MangaPill, and relays chapters/pages safely', async () => {

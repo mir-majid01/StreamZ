@@ -202,13 +202,28 @@ describe('dub probing separates unverified from verified', () => {
   };
 
   it('treats a failed probe as unverified', async () => {
+    // 404: definitive evidence the stream is gone — the claim is dropped.
+    global.fetch = jest.fn(async () => ({
+      ok: false,
+      status: 404,
+      body: { cancel: async () => {} },
+    })) as unknown as typeof fetch;
+    const verified = await StreamflixService.probeLanguageDubs([hindiDub]);
+    expect(verified).toEqual([]);
+  });
+
+  it('keeps a claimed dub alive (unverified) when the probe only sees a gateway blip', async () => {
+    // Batch14: a 502 flake is not evidence the dub is gone; the claim
+    // survives as languageProven:false ("(claimed)") instead of being
+    // pruned from the dub drawer.
     global.fetch = jest.fn(async () => ({
       ok: false,
       status: 502,
       body: { cancel: async () => {} },
     })) as unknown as typeof fetch;
     const verified = await StreamflixService.probeLanguageDubs([hindiDub]);
-    expect(verified).toEqual([]);
+    expect(verified.map((s) => s.id)).toEqual(['dub-hi']);
+    expect(verified[0].languageProven).toBe(false);
   });
 
   it('treats an HTML interception page as unverified even with HTTP 200', async () => {
@@ -273,8 +288,10 @@ describe('dub probing separates unverified from verified', () => {
     const drawer = read('src/components/player/PlayerSettingsDrawer.tsx');
     const screen = read('src/screens/PlayerScreen.tsx');
     const detail = read('src/screens/DetailScreen.tsx');
-    // Dub rows require probe/playback evidence (or are the active stream).
-    expect(drawer).toContain('(s.verified || s.id === activeStreamflixSourceId)');
+    // Dub rows require alive evidence; the active source gets no bypass
+    // (an active claim-only source goes to its own Now-playing line).
+    expect(drawer).toContain('buildDubRows(');
+    expect(drawer).not.toContain('s.id === activeStreamflixSourceId),');
     expect(drawer).toContain('No verified language dubs found for this title.');
     // Background probing prunes every unverified empty-URI language stub,
     // not just Vidzee.
@@ -291,7 +308,7 @@ describe('PlayerCore wiring for confirmed switching and stale guards', () => {
   const screen = read('src/screens/PlayerScreen.tsx');
 
   it('only marks a dub verified from probe/playback evidence, never from having a uri', () => {
-    expect(core).toContain('verified: Boolean(verifiedDubIds?.has(s.id)),');
+    expect(core).toContain('verified: Boolean(verifiedDubIds?.has(s.id) || s.alive),');
     expect(core).not.toContain('verified: Boolean(s.uri)');
     expect(screen).not.toContain('for (const u of unpacked) {\n            if (u.uri) next.add(u.id);');
   });
@@ -349,12 +366,12 @@ describe('PlayerScreen wiring for explicit dubs, failover and position', () => {
 
   it('keeps the position across the switch and only clears explicit intent on failover', () => {
     expect(core).toContain('const resumeAt = currentTimeRef.current;');
-    expect(core).toContain('onSelectStreamflixSource?.(id, resumeAt);');
+    expect(core).toContain('onSelectStreamflixSource?.(id, resumeAt, { languageCode });');
     expect(screen).toContain('setEffectiveResumeFrom(resumeFromSeconds);');
     expect(screen).toContain('explicitDubAttemptRef.current = null;');
     expect(screen).toContain('explicitDubAttemptRef.current = id;');
     expect(screen).toContain('if (!opts?.failover) {');
-    expect(screen).toContain('{ failover: true }');
+    expect(screen).toContain('failover: true');
     expect(screen).toContain('handleSelectStreamflixSource(next.id, resumeFromSeconds, {');
   });
 

@@ -33,12 +33,50 @@ export type TruncationReason =
   /** Shorter than expected, but within the conservative tolerance. */
   | 'short-cut'
   /** Dramatically shorter than expected — treated as a partial upload. */
-  | 'truncated';
+  | 'truncated'
+  /** Dramatically LONGER than expected — likely the wrong title/episode
+   *  (Batch12 sweep: a 65-minute stream mounted for a 24-minute One Piece
+   *  episode). A longer cut is legitimate; 1.8x+ is a different work. */
+  | 'wrong-content';
 
 /** A stream shorter than this fraction of the expected runtime is suspicious. */
 export const TRUNCATION_MIN_RATIO = 0.5;
 /** ...and only when it is at least this many minutes short. */
 export const TRUNCATION_MIN_SHORT_MINUTES = 20;
+/** A stream at least this multiple of the expected runtime is suspicious. */
+export const WRONG_CONTENT_MAX_RATIO = 1.8;
+/** ...and only when it is at least this many minutes longer, so a long
+ *  special episode against a series-average runtime is not flagged. */
+export const WRONG_CONTENT_MIN_EXCESS_MINUTES = 25;
+
+export type DurationSanity = 'ok' | 'too-short' | 'too-long' | 'unknown';
+
+/**
+ * Pure duration sanity for probe/ranking callers that learn a candidate's
+ * playlist duration before mounting: same thresholds as the guard, so a
+ * pre-mount demotion and the post-mount failover can never disagree.
+ * 'unknown' when either side is missing/invalid — never guess.
+ */
+export const assessDurationSanity = (
+  actualSeconds: number | null | undefined,
+  expectedRuntimeMinutes: number | null | undefined,
+): DurationSanity => {
+  if (
+    actualSeconds == null || !Number.isFinite(actualSeconds) || actualSeconds <= 0 ||
+    expectedRuntimeMinutes == null || !Number.isFinite(expectedRuntimeMinutes) ||
+    expectedRuntimeMinutes <= 0
+  ) return 'unknown';
+  const expectedSeconds = expectedRuntimeMinutes * 60;
+  if (
+    actualSeconds < expectedSeconds * TRUNCATION_MIN_RATIO &&
+    expectedSeconds - actualSeconds >= TRUNCATION_MIN_SHORT_MINUTES * 60
+  ) return 'too-short';
+  if (
+    actualSeconds >= expectedSeconds * WRONG_CONTENT_MAX_RATIO &&
+    actualSeconds - expectedSeconds >= WRONG_CONTENT_MIN_EXCESS_MINUTES * 60
+  ) return 'too-long';
+  return 'ok';
+};
 
 export interface TruncationEvaluationInput {
   /**
@@ -57,6 +95,15 @@ export interface TruncationEvaluationInput {
    * is never mistaken for "runtime unavailable".
    */
   expectedRuntimeSettled: boolean;
+  /**
+   * Sum of `#EXTINF` durations from the media playlist, when the caller
+   * probed it. `undefined` = not provided (legacy callers); `null` =
+   * probed but unknown. When provided, a native-duration truncation
+   * verdict requires the playlist sum to corroborate the shortness: the
+   * native duration is provisional early (partial manifest load) and a
+   * playlist that sums to ~expected must not be rejected on it.
+   */
+  playlistDurationSeconds?: number | null;
 }
 
 export type TruncationEvaluation =
@@ -65,7 +112,10 @@ export type TruncationEvaluation =
   /** A definitive non-truncation outcome. */
   | { status: 'skipped'; reason: TruncationReason }
   /** A comparison against the expected runtime was made. */
-  | { status: 'checked'; reason: 'valid-duration' | 'short-cut' | 'truncated' };
+  | {
+      status: 'checked';
+      reason: 'valid-duration' | 'short-cut' | 'truncated' | 'wrong-content';
+    };
 
 /**
  * Decide whether the loaded stream is truncated.
@@ -87,6 +137,7 @@ export const evaluateTruncation = (
     durationSeconds,
     expectedRuntimeMinutes,
     expectedRuntimeSettled,
+    playlistDurationSeconds,
   } = input;
 
   // The manifest has not been classified yet — wait for it.
@@ -124,12 +175,87 @@ export const evaluateTruncation = (
 
   // Under half the expected runtime AND at least 20 minutes short.
   if (!isHalfOrMore && !isWithinTolerance) {
+    if (playlistDurationSeconds !== undefined) {
+      const playlistKnown =
+        playlistDurationSeconds != null &&
+        Number.isFinite(playlistDurationSeconds) &&
+        playlistDurationSeconds > 0;
+      // No corroboration available yet — wait rather than reject on a
+      // provisional native duration alone.
+      if (!playlistKnown) return { status: 'pending' };
+      const playlistAlsoShort =
+        playlistDurationSeconds <
+          expectedSeconds * TRUNCATION_MIN_RATIO &&
+        expectedSeconds - playlistDurationSeconds >=
+          TRUNCATION_MIN_SHORT_MINUTES * 60;
+      // Playlist sums to ~expected while native reports short: the native
+      // duration is provisional; wait for it to settle instead of switching.
+      if (!playlistAlsoShort) return { status: 'pending' };
+    }
     return { status: 'checked', reason: 'truncated' };
+  }
+  // Dramatically longer than expected: wrong title/episode mounted. Same
+  // playlist corroboration as truncation — a playlist summing to ~expected
+  // while the native duration claims far longer is a disagreement to wait
+  // out, not a failover trigger.
+  if (assessDurationSanity(durationSeconds, expectedRuntimeMinutes) === 'too-long') {
+    if (playlistDurationSeconds !== undefined) {
+      const playlistKnown =
+        playlistDurationSeconds != null &&
+        Number.isFinite(playlistDurationSeconds) &&
+        playlistDurationSeconds > 0;
+      if (!playlistKnown) return { status: 'pending' };
+      if (
+        assessDurationSanity(playlistDurationSeconds, expectedRuntimeMinutes) !==
+        'too-long'
+      ) {
+        return { status: 'pending' };
+      }
+    }
+    return { status: 'checked', reason: 'wrong-content' };
   }
   if (durationSeconds >= expectedSeconds) {
     return { status: 'checked', reason: 'valid-duration' };
   }
   return { status: 'checked', reason: 'short-cut' };
+};
+
+/**
+ * Last-resort truncation verdict for the cases the manifest pipeline
+ * cannot classify (child playlist fetch failed → UNKNOWN, or the
+ * expected-runtime lookup never resolved evidence). If playback ran to
+ * its natural end at a position far short of the expected runtime, the
+ * stream really did end early — no playlist metadata can argue with
+ * that. Same thresholds as the duration comparison: under half the
+ * expected runtime AND at least 20 minutes short.
+ */
+export const evaluateEndedEarly = (
+  input: {
+    /** Position (seconds) playback had reached when the stream ended. */
+    endedAtSeconds: number | null | undefined;
+    /** Expected runtime from TMDB (minutes), or null/undefined. */
+    expectedRuntimeMinutes: number | null | undefined;
+  },
+): TruncationEvaluation => {
+  const { endedAtSeconds, expectedRuntimeMinutes } = input;
+  if (
+    endedAtSeconds == null ||
+    !Number.isFinite(endedAtSeconds) ||
+    endedAtSeconds <= 0 ||
+    expectedRuntimeMinutes == null ||
+    !Number.isFinite(expectedRuntimeMinutes) ||
+    expectedRuntimeMinutes <= 0
+  ) {
+    return { status: 'pending' };
+  }
+  const expectedSeconds = expectedRuntimeMinutes * 60;
+  if (
+    endedAtSeconds < expectedSeconds * TRUNCATION_MIN_RATIO &&
+    expectedSeconds - endedAtSeconds >= TRUNCATION_MIN_SHORT_MINUTES * 60
+  ) {
+    return { status: 'checked', reason: 'truncated' };
+  }
+  return { status: 'skipped', reason: 'valid-duration' };
 };
 
 export interface PlaybackIdentityInput {

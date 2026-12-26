@@ -116,8 +116,26 @@ export const LivePlayerScreen = ({
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [firstFrameReceived, setFirstFrameReceived] = useState(false);
+
+  // Batch15: warm the neighbour channels once this one is actually playing.
+  // A resolved-stream cache in DaddyLiveService makes the next channel tap
+  // start from done work instead of a fresh multi-request resolve chain.
+  useEffect(() => {
+    if (!firstFrameReceived || privateVault) return;
+    const index = channels.findIndex((c) => c.id === channel.id);
+    if (index < 0 || channels.length < 2) return;
+    const neighbours = [
+      channels[(index + 1) % channels.length],
+      channels[(index - 1 + channels.length) % channels.length],
+    ];
+    const timer = setTimeout(() => {
+      for (const n of neighbours) DaddyLiveService.warmStream(n.id);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [firstFrameReceived, privateVault, channel.id, channels]);
   const [audioOnlyBroadcast, setAudioOnlyBroadcast] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [volume, setVolume] = useState(1);
   const { aspect } = useVideoAspect();
   useLiveWatchSession(
@@ -547,12 +565,30 @@ export const LivePlayerScreen = ({
     handlePlaybackError,
   ]);
 
+  // Post-first-frame stall watchdog: a live feed that buffers forever with
+  // no error event must enter the same bounded retry path as startup.
+  useEffect(() => {
+    if (!isBuffering || !firstFrameReceived || paused || error || loading) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handlePlaybackError({
+        error: {
+          errorString: 'ExoPlaybackException: Live stream stalled',
+          errorCode: '22001',
+        },
+      });
+    }, LIVE_STARTUP_WATCHDOG_MS);
+    return () => clearTimeout(timer);
+  }, [isBuffering, firstFrameReceived, paused, error, loading, handlePlaybackError]);
+
   /**
    * A buffer event before the first frame is the tune still filling, not a rebuffer. Only
    * stalls after a frame has been shown are counted — that is the number a viewer would
    * recognise as "it froze".
    */
   const handleBuffer = useCallback(({ isBuffering }: { isBuffering: boolean }) => {
+    setIsBuffering(isBuffering);
     if (isBuffering) {
       if (bufferingSinceRef.current !== null) return;
       bufferingSinceRef.current = Date.now();
@@ -658,7 +694,7 @@ export const LivePlayerScreen = ({
 
       {!loading &&
       source &&
-      !firstFrameReceived &&
+      (!firstFrameReceived || (isBuffering && !paused)) &&
       !audioOnlyBroadcast &&
       !error &&
       !retryNotice ? (

@@ -25,15 +25,15 @@ afterEach(() => {
 });
 
 describe('search without a configured key', () => {
-  it('names the variable and says a rebuild is required', async () => {
+  it('shows a generic unavailable message (no env names leak)', async () => {
     // A key baked into the bundle cannot appear at runtime, so the message has to
     // send the reader to the build, not to the network.
     let message = '';
     await WyzieService.searchSubtitles({ tmdbId: 550 }).catch((err: Error) => {
       message = err.message;
     });
-    expect(message).toContain('EXPO_PUBLIC_WYZIE_API_KEY');
-    expect(message).toContain('rebuild');
+    expect(message).toContain("Subtitles aren't available");
+    expect(message).not.toContain('EXPO_PUBLIC');
   });
 
   it('refuses without attempting any request', async () => {
@@ -62,12 +62,12 @@ describe('fetchSubtitleText', () => {
     );
   });
 
-  it('names the host that could not be reached', async () => {
+  it('generic reachability message, no host/IP leak', async () => {
     withFetch(async () => {
       throw new TypeError('Network request failed');
     });
     await expect(WyzieService.fetchSubtitleText(TRACK_URL)).rejects.toThrow(
-      /Could not reach cache\.vdrk\.site/,
+      /Couldn't reach the subtitle service/,
     );
   });
 

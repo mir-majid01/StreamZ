@@ -1,5 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
+import {
+  downloadFileRanged,
+  probeRangeSupport,
+  RANGED_MIN_FILE_BYTES,
+} from '@/src/utils/rangedDownload';
 
 const VIP_DOWNLOADS_STORAGE_KEY = 'streamz.vipDownloads.v1';
 
@@ -101,18 +106,28 @@ export async function downloadVipVideo(params: {
   await persist([pending, ...current.filter((item) => item.id !== params.id)]);
 
   try {
-    const downloaded = await File.downloadFileAsync(params.mp4Url, destFile, {
-      headers: params.headers,
-      idempotent: true,
-    });
-    const info = downloaded.info();
-    const sizeBytes = typeof info.size === 'number' ? info.size : 0;
+    // Large VIP MP4s download over parallel range requests when the host
+    // honours them — the same multi-connection speedup the main downloads
+    // get. Small files and range-hostile hosts keep the single-stream path.
+    const probe = await probeRangeSupport(params.mp4Url, params.headers ?? {});
+    if (probe.supported && probe.totalSize >= RANGED_MIN_FILE_BYTES) {
+      await downloadFileRanged(params.mp4Url, destFile, {
+        headers: params.headers,
+        totalSize: probe.totalSize,
+      });
+    } else {
+      await File.downloadFileAsync(params.mp4Url, destFile, {
+        headers: params.headers,
+        idempotent: true,
+      });
+    }
+    const sizeBytes = destFile.exists ? (destFile.size ?? 0) : 0;
     if (sizeBytes < 16_384) {
       throw new Error('Downloaded file was empty or blocked.');
     }
     const completed: VipDownloadEntry = {
       ...pending,
-      localUri: downloaded.uri,
+      localUri: destFile.uri,
       sizeBytes,
       status: 'completed',
     };

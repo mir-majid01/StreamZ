@@ -31,6 +31,7 @@ import {
   validateVipAccess,
 } from '@/src/firebase/vip/api';
 import {
+  buildAdultPlaybackCandidates,
   fetchAdultVideos,
   resolveAdultVideoStreams,
   type AdultStreamQuality,
@@ -57,6 +58,7 @@ import {
   formatVipViews,
   syntheticVipMediaItem,
 } from '@/src/utils/vipMedia';
+import { vipDebugHost, vipDebugLog } from '@/src/utils/vipDebug';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 const isRequestCanceledError = (err: unknown): boolean => {
@@ -146,17 +148,18 @@ export const VipDetailScreen = ({
   const meta = useMemo(() => {
     if (params.source === 'catalog') {
       const v = params.video;
+      const sourceLabel = v.source === 'redtube' ? 'RedTube' : 'Eporner';
       return {
         id: v.id,
         title: v.title,
         thumbUrl: v.thumbUrl,
-        durationLabel: v.durationLabel,
+        durationLabel: v.durationLabel || undefined,
         views: v.views,
-        rating: v.rating,
+        rating: v.rating || undefined,
         tags: v.tags,
-        category: 'VIP Catalog',
-        description: v.tags.length > 0 ? `Featuring ${v.tags.join(', ')}.` : '',
-        sourceLabel: 'VIP Catalog',
+        category: v.tags[0] ?? 'VIP Catalog',
+        description: v.description?.trim() ?? '',
+        sourceLabel,
         sizeBytes: undefined as number | undefined,
         pageUrl: v.embedUrl,
       };
@@ -237,7 +240,12 @@ export const VipDetailScreen = ({
   useEffect(() => {
     if (verifying || !catalogVideo) return;
     let active = true;
-    void fetchAdultVideos({ page: 1, order: 'top-weekly' })
+    const relatedQuery = catalogVideo.tags[0]?.trim() || undefined;
+    void fetchAdultVideos({
+      query: relatedQuery,
+      page: 1,
+      order: 'most-popular',
+    })
       .then((res) => {
         if (!active) return;
         setRelated(res.items.filter((item) => item.id !== catalogVideo.id).slice(0, 8));
@@ -315,15 +323,34 @@ export const VipDetailScreen = ({
     try {
       let playbackUrl: string;
       let headers: Record<string, string> | undefined;
+      let directFallbacks: Array<{ url: string; label: string }> = [];
+      vipDebugLog('play:resolve-start', { source: params.source });
       if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id);
+        const resolved = await resolveAdultVideoStreams(params.video.id, {
+          expectedDurationSec: params.video.durationSec,
+        });
         playbackUrl = resolved.bestPlaybackUrl;
         headers = resolved.headers;
+        // Same-video failover chain (HLS -> MP4 renditions): the player
+        // must not dead-end on the first URL that errors/stalls.
+        directFallbacks = resolved.playbackCandidates
+          .filter((c) => c.url !== playbackUrl)
+          .map((c) => ({ url: c.url, label: c.label }));
       } else {
         const resolved = await resolveVipExtraItem(params.item);
         playbackUrl = resolved.bestPlaybackUrl;
         headers = resolved.headers;
+        directFallbacks = buildAdultPlaybackCandidates(
+          resolved.hlsUrl,
+          resolved.mp4Qualities,
+        )
+          .filter((c) => c.url !== playbackUrl)
+          .map((c) => ({ url: c.url, label: c.label }));
       }
+      vipDebugLog('play:resolve-ok', {
+        host: vipDebugHost(playbackUrl),
+        fallbacks: directFallbacks.length,
+      });
       if (
         !mountedRef.current ||
         !isFocusedRef.current ||
@@ -337,9 +364,13 @@ export const VipDetailScreen = ({
         videoUrl: playbackUrl,
         customHeaders: headers,
         directPlayback: true,
+        directFallbacks,
         privateVault: true,
       });
     } catch (err) {
+      vipDebugLog('play:resolve-failed', {
+        reason: err instanceof Error ? err.message : 'unknown',
+      });
       if (isRequestCanceledError(err)) return;
       showNotice(`Playback unavailable: ${friendlyError(err, 'Unable to resolve stream.')}`);
     } finally {
@@ -426,7 +457,9 @@ export const VipDetailScreen = ({
       let qualities: AdultStreamQuality[] = [];
       let headers: Record<string, string> = {};
       if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id);
+        const resolved = await resolveAdultVideoStreams(params.video.id, {
+          expectedDurationSec: params.video.durationSec,
+        });
         qualities = resolved.mp4Qualities;
         headers = resolved.headers;
       } else {
@@ -619,7 +652,14 @@ export const VipDetailScreen = ({
               ) : (
                 <Play size={16} color="#FFFFFF" fill="#FFFFFF" />
               )}
-              <Text size="sm" bold numberOfLines={1} className="text-white">
+              <Text
+                size="sm"
+                bold
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{ flexShrink: 1 }}
+                className="text-white"
+              >
                 Watch in Landscape
               </Text>
             </Pressable>
@@ -637,7 +677,14 @@ export const VipDetailScreen = ({
                 ) : (
                   <Download size={15} color="#FFFFFF" />
                 )}
-                <Text size="xs" bold className="text-white">
+                <Text
+                  size="xs"
+                  bold
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={{ flexShrink: 1 }}
+                  className="text-white"
+                >
                   {isSaved ? 'Saved' : isDownloading ? 'Saving' : 'Download'}
                 </Text>
               </Pressable>
@@ -733,19 +780,27 @@ export const VipDetailScreen = ({
                       style={styles.relatedCard}
                     >
                       <View style={styles.relatedThumb}>
-                        <Image
-                          source={{ uri: item.thumbUrl }}
-                          style={StyleSheet.absoluteFill}
-                          resizeMode="cover"
-                        />
+                        {item.thumbUrl ? (
+                          <Image
+                            source={{ uri: item.thumbUrl }}
+                            style={StyleSheet.absoluteFill}
+                            resizeMode="cover"
+                          />
+                        ) : (
+                          <View style={[StyleSheet.absoluteFill, styles.centered, { backgroundColor: '#18181F' }]}>
+                            <Play size={16} color="#6B7280" />
+                          </View>
+                        )}
                         <View style={styles.relatedPlay}>
                           <Play size={12} color="#FFFFFF" fill="#FFFFFF" />
                         </View>
-                        <View style={styles.relatedDuration}>
-                          <Text size="2xs" bold className="text-white">
-                            {item.durationLabel}
-                          </Text>
-                        </View>
+                        {item.durationLabel ? (
+                          <View style={styles.relatedDuration}>
+                            <Text size="2xs" bold className="text-white">
+                              {item.durationLabel}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
                       <Text
                         size="2xs"
@@ -908,11 +963,13 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     height: 46,
+    paddingHorizontal: 14,
     borderRadius: 12,
     backgroundColor: '#E50914',
   },

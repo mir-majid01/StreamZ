@@ -88,20 +88,24 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
   const [kind, setKind] = useState<GenreKind>('movie');
   const [movieGenres, setMovieGenres] = useState<Genre[]>([]);
   const [tvGenres, setTvGenres] = useState<Genre[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([TMDBService.getMovieGenres(), TMDBService.getTVGenres()])
+    // allSettled: one list failing must not discard the other, and a
+    // total failure surfaces a retry instead of silently vanishing.
+    Promise.allSettled([TMDBService.getMovieGenres(), TMDBService.getTVGenres()])
       .then(([movies, tv]) => {
         if (cancelled) return;
-        setMovieGenres(movies.genres ?? []);
-        setTvGenres(tv.genres ?? []);
-      })
-      .catch(() => {});
+        if (movies.status === 'fulfilled') setMovieGenres(movies.value.genres ?? []);
+        if (tv.status === 'fulfilled') setTvGenres(tv.value.genres ?? []);
+        setLoadFailed(movies.status === 'rejected' || tv.status === 'rejected');
+      });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const genres = useMemo(
     () => [ANIME_TILE, ...(kind === 'movie' ? movieGenres : tvGenres)],
@@ -172,7 +176,7 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
     [kind, region, onSelect],
   );
 
-  if (!movieGenres.length && !tvGenres.length) return null;
+  if (!movieGenres.length && !tvGenres.length && !loadFailed) return null;
 
   return (
     <Box className="mb-6">
@@ -227,6 +231,19 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
         </HStack>
       </HStack>
 
+      {loadFailed ? (
+        <Focusable
+          onPress={() => setReloadTick((t) => t + 1)}
+          hitSlop={12}
+          className="mb-3 self-start rounded-full border border-border bg-card px-3 py-1"
+          focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          style={{ marginLeft: padding }}
+        >
+          <Text size="sm" className="text-foreground">
+            Genres didn't load fully. Tap to retry.
+          </Text>
+        </Focusable>
+      ) : null}
       <FlatList
         horizontal
         data={columns}

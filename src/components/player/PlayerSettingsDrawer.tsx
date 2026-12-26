@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Gauge,
   Layers,
+  Moon,
   Ratio,
   Server,
   Settings2,
@@ -27,8 +28,11 @@ import {
   type VideoAspect,
 } from '@/src/hooks/useVideoAspect';
 import {
+  describeAudioTrackOption,
   formatAudioTrackLabel,
   getAudioLanguageLabel,
+  isGenericAudioLabel,
+  preferredAudioNotice,
   type AudioTrackOption,
 } from '@/src/utils/audioTracks';
 import type { Variant } from '@/src/utils/hlsVariants';
@@ -37,7 +41,17 @@ import {
   formatSubtitleSync,
 } from '@/src/utils/subtitleSync';
 import type { StreamQualitySourceOption } from '@/src/utils/streamQuality';
+import {
+  buildDubRows,
+  provenCodesOf,
+  type DubRenditionOption,
+} from '@/src/utils/dubEvidence';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
+import {
+  formatSleepTimer,
+  SLEEP_TIMER_OPTIONS_MINUTES,
+  type SleepTimerMinutes,
+} from '@/src/utils/sleepTimer';
 
 /** Session-only — resets to `1` (Normal) every time a new video is opened,
  * matching the `PlayerCore` state it backs. See the flick-player-controls
@@ -100,7 +114,8 @@ type SettingsCategory =
   | 'aspect'
   | 'speed'
   | 'audio'
-  | 'subtitles';
+  | 'subtitles'
+  | 'sleep';
 
 const CATEGORY_LABELS: Record<SettingsCategory, string> = {
   server: 'Server',
@@ -110,6 +125,7 @@ const CATEGORY_LABELS: Record<SettingsCategory, string> = {
   speed: 'Playback speed',
   audio: 'Audio',
   subtitles: 'Subtitles',
+  sleep: 'Sleep timer',
 };
 
 export interface StreamflixSourceOption {
@@ -117,8 +133,18 @@ export interface StreamflixSourceOption {
   name: string;
   /** The provider's own label for this server's audio language, if it claims one. */
   language?: string;
-  /** True when probe/extraction confirmed this stream resolves & responds. */
+  /**
+   * True when probe/extraction confirmed this stream resolves & responds
+   * (alive). Alive is not language proof — see `languageProven`.
+   */
   verified?: boolean;
+  alive?: boolean;
+  /** The claimed language was confirmed in the stream's own track list. */
+  languageProven?: boolean;
+  provenLanguageCodes?: readonly string[];
+  /** Per-rendition language options the stream itself declared. */
+  dubOptions?: readonly DubRenditionOption[];
+  languageContradicted?: boolean;
 }
 
 interface PlayerSettingsDrawerProps {
@@ -132,7 +158,8 @@ interface PlayerSettingsDrawerProps {
   onSelectServer?: (id: string) => void;
   streamflixSources?: StreamflixSourceOption[];
   activeStreamflixSourceId?: string | null;
-  onSelectStreamflixSource?: (id: string) => void;
+  /** `languageCode` is the explicit dub intent when a dub row was picked. */
+  onSelectStreamflixSource?: (id: string, languageCode?: string) => void;
   dubsLoading?: boolean;
   audioTracks?: AudioTrackOption[];
   /** Shown in place of the track rows when there are none, saying which kind of
@@ -145,6 +172,8 @@ interface PlayerSettingsDrawerProps {
   onSelectAudio?: (index: number | null) => void;
   /** User's preferred audio language code for context in the Audio drawer. */
   preferredAudioLanguage?: string;
+  /** Currently active audio track language code so multi-audio dub rows only mark the playing language. */
+  activeAudioLanguageCode?: string | null;
   variants: Variant[];
   /** `null` means "Auto" (master ABR). */
   selectedVariantUri: string | null;
@@ -158,6 +187,9 @@ interface PlayerSettingsDrawerProps {
   onSelectAspect: (next: VideoAspect) => void;
   playbackRate: PlaybackSpeed;
   onSelectSpeed: (next: PlaybackSpeed) => void;
+  /** Omit to hide (e.g. watch party, where pausing syncs to everyone). */
+  sleepTimerMinutes?: SleepTimerMinutes;
+  onSelectSleepTimer?: (next: SleepTimerMinutes) => void;
   subtitleTracks: SubtitleTrackOption[];
   selectedSubtitleId: string | null;
   subtitlesLoading?: boolean;
@@ -207,6 +239,7 @@ export const PlayerSettingsDrawer = ({
   selectedAudioIndex,
   onSelectAudio,
   preferredAudioLanguage,
+  activeAudioLanguageCode = null,
   variants,
   selectedVariantUri,
   onSelectQuality,
@@ -217,6 +250,8 @@ export const PlayerSettingsDrawer = ({
   onSelectAspect,
   playbackRate,
   onSelectSpeed,
+  sleepTimerMinutes = 0,
+  onSelectSleepTimer,
   subtitleTracks,
   selectedSubtitleId,
   subtitlesLoading,
@@ -272,34 +307,58 @@ export const PlayerSettingsDrawer = ({
   );
   const activeSourceName =
     activeSource?.name ?? streamflixSources[0]?.name ?? 'Auto';
-  // A provider's language claim is only a hint until probing or playback
-  // verifies it. Never offer an unverified dub row to tap: tapping one used to
-  // show "Hindi" and then fail with "Selected audio dub unavailable".
-  const declaredDubSources = streamflixSources.filter(
-    (s) =>
-      Boolean(s.language?.trim()) &&
-      (s.verified || s.id === activeStreamflixSourceId),
+  // A provider's language claim is only a hint until the stream itself
+  // declares that language. Alive (probe ok) earns a tappable row; only
+  // proven earns the bare label. The active source gets no bypass: an
+  // active claim-only source is shown in its own Now-playing line, never
+  // in Available dubs, where listing it asserted the claim.
+  const { available: dubRows, nowPlayingClaim } = buildDubRows(
+    streamflixSources,
+    activeStreamflixSourceId,
+    activeAudioLanguageCode,
   );
-  const dubOptions = declaredDubSources.length
-    ? activeSource && !activeSource.language?.trim()
-      ? [activeSource, ...declaredDubSources]
-      : declaredDubSources
-    : [];
-  const sortedDubOptions = [...dubOptions].sort((a, b) => {
-    if (a.id === activeStreamflixSourceId) return -1;
-    if (b.id === activeStreamflixSourceId) return 1;
-    if (Boolean(a.verified) !== Boolean(b.verified)) {
-      return a.verified ? -1 : 1;
-    }
-    return 0;
-  });
   const activeAudioTrack =
     selectedAudioIndex != null
       ? audioTracks.find((t) => t.index === selectedAudioIndex)
       : undefined;
-  const rawAudioLabel =
-    activeAudioTrack?.label ?? activeSource?.language ?? 'Default';
-  const audioValue = formatAudioTrackLabel(rawAudioLabel);
+  // Track labels go through the evidence gate, not straight from the
+  // track tag: a single muxed track tagged "en" on a source with no
+  // proven language is "English (claimed)", never bare "English"
+  // (QA115: ScreenScape Hindi audio under an English row; a WebView
+  // server has no active source here, so the tag was the whole claim).
+  const activeProvenCodes = activeSource ? provenCodesOf(activeSource) : [];
+  const describeTrack = (track: AudioTrackOption) =>
+    describeAudioTrackOption(track, {
+      trackCount: audioTracks.length,
+      provenLanguageCodes: activeProvenCodes,
+    });
+  const activeTrackDisplay = activeAudioTrack
+    ? describeTrack(activeAudioTrack)
+    : undefined;
+  // Header honesty: the gated track label, else a single proven source
+  // language / its default rendition, else "language not stated". Never
+  // the bare provider claim — that is how a muxed Hindi track read as
+  // "English". An untagged single track says "language not confirmed"
+  // rather than hiding behind "Default".
+  const activeDefaultDub = activeSource?.dubOptions?.find((o) => o.isDefault);
+  const audioValue =
+    activeAudioTrack &&
+    (activeTrackDisplay?.languageCode ||
+      !isGenericAudioLabel(activeAudioTrack.label))
+      ? activeTrackDisplay!.label
+      : activeAudioTrack && audioTracks.length === 1
+        ? 'language not confirmed'
+        : activeDefaultDub
+          ? activeDefaultDub.label
+          : activeProvenCodes.length === 1
+            ? getAudioLanguageLabel(activeProvenCodes[0])
+            : activeSource
+              ? 'language not stated'
+              : 'Default';
+  const preferredNotice = preferredAudioNotice(
+    preferredAudioLanguage,
+    activeTrackDisplay,
+  );
 
   return (
     <Box style={StyleSheet.absoluteFill} className="z-50">
@@ -376,7 +435,7 @@ export const PlayerSettingsDrawer = ({
               </SettingsSection>
 
               <SettingsSection title="Audio">
-                {onSelectAudio || dubOptions.length > 0 || dubsLoading ? (
+                {onSelectAudio || dubRows.length > 0 || nowPlayingClaim || dubsLoading ? (
                   <SettingsMenuRow
                     icon={AudioLines}
                     label="Audio track"
@@ -402,6 +461,14 @@ export const PlayerSettingsDrawer = ({
                   value={formatPlaybackSpeed(playbackRate)}
                   onPress={() => setActiveCategory('speed')}
                 />
+                {onSelectSleepTimer ? (
+                  <SettingsMenuRow
+                    icon={Moon}
+                    label="Sleep timer"
+                    value={formatSleepTimer(sleepTimerMinutes)}
+                    onPress={() => setActiveCategory('sleep')}
+                  />
+                ) : null}
               </SettingsSection>
             </VStack>
           )}
@@ -430,7 +497,14 @@ export const PlayerSettingsDrawer = ({
                 <OptionRow
                   key={s.id}
                   label={s.name}
-                  hint={s.language}
+                  hint={
+                    s.language?.trim()
+                      ? provenCodesOf(s).length &&
+                        s.languageProven
+                        ? formatAudioTrackLabel(s.language)
+                        : `${formatAudioTrackLabel(s.language)} (claimed)`
+                      : undefined
+                  }
                   active={s.id === activeStreamflixSourceId}
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
@@ -457,17 +531,27 @@ export const PlayerSettingsDrawer = ({
                   label="Default"
                   hint="Player's choice"
                   active={selectedAudioIndex == null}
-                  hasTVPreferredFocus
+                  hasTVPreferredFocus={audioTracks.length <= 1}
                   onPress={() => {
                     onSelectAudio?.(null);
                     setActiveCategory(null);
                   }}
                 />
-                {audioTracks.map((track, idx) => (
+                {audioTracks.map((track, idx) => {
+                  const display = describeTrack(track);
+                  return (
                   <OptionRow
                     key={track.index}
-                    label={formatAudioTrackLabel(track.label)}
-                    detail={track.quality}
+                    label={display.label}
+                    detail={
+                      [
+                        track.isDefault ? 'Default' : null,
+                        display.note,
+                        track.quality,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || undefined
+                    }
                     active={track.index === selectedAudioIndex}
                     hasTVPreferredFocus={idx === 0 && audioTracks.length > 1}
                     onPress={() => {
@@ -475,7 +559,8 @@ export const PlayerSettingsDrawer = ({
                       setActiveCategory(null);
                     }}
                   />
-                ))}
+                  );
+                })}
                 {audioTracksNotice ? (
                   <Text size="xs" className="px-2 py-1 text-muted-foreground">
                     {audioTracksNotice}
@@ -483,17 +568,35 @@ export const PlayerSettingsDrawer = ({
                 ) : null}
               </VStack>
 
-              {preferredAudioLanguage ? (
+              {preferredNotice ? (
                 <Text size="xs" className="px-2 text-muted-foreground">
-                  Preferred audio: {getAudioLanguageLabel(preferredAudioLanguage)}
+                  {preferredNotice}
                 </Text>
               ) : null}
 
               {onSelectStreamflixSource &&
-              (sortedDubOptions.length > 0 ||
+              (dubRows.length > 0 ||
+                nowPlayingClaim ||
                 dubsLoading ||
                 streamflixSources.length > 1) ? (
                 <VStack space="xs" className="border-t border-border/50 pt-3">
+                  {nowPlayingClaim ? (
+                    <VStack space="xs" className="pb-2">
+                      <Text
+                        size="2xs"
+                        bold
+                        className="px-2 uppercase tracking-wide text-muted-foreground"
+                      >
+                        Now playing
+                      </Text>
+                      <Text size="sm" className="px-2 text-foreground">
+                        {`${nowPlayingClaim.label} (claimed)`}
+                      </Text>
+                      <Text size="xs" className="px-2 text-muted-foreground">
+                        {`${nowPlayingClaim.name} · language not confirmed`}
+                      </Text>
+                    </VStack>
+                  ) : null}
                   <Text
                     size="2xs"
                     bold
@@ -501,26 +604,31 @@ export const PlayerSettingsDrawer = ({
                   >
                     Available language dubs
                   </Text>
-                  {sortedDubOptions.map((s) => (
+                  {dubRows.map((row) => (
                     <OptionRow
-                      key={s.id}
-                      label={
-                        s.language
-                          ? formatAudioTrackLabel(s.language)
-                          : s.name
-                      }
+                      key={row.key}
+                      label={row.claimed ? `${row.label} (claimed)` : row.label}
                       hint={
-                        s.id === activeStreamflixSourceId
-                          ? `${s.name} · Playing`
-                          : s.verified
-                            ? `${s.name} · Ready`
-                            : s.name
+                        row.active
+                          ? 'Playing'
+                          : row.isDefault
+                            ? 'Default track'
+                            : undefined
                       }
-                      active={s.id === activeStreamflixSourceId}
+                      detail={
+                        row.active
+                          ? row.claimed
+                            ? `${row.name} · language not confirmed`
+                            : row.name
+                          : row.claimed
+                            ? `${row.name} · language not confirmed`
+                            : `${row.name} · Ready`
+                      }
+                      active={row.active}
                       onPress={() => {
                         setActiveCategory(null);
                         onClose();
-                        onSelectStreamflixSource(s.id);
+                        onSelectStreamflixSource(row.sourceId, row.languageCode);
                       }}
                     />
                   ))}
@@ -529,7 +637,7 @@ export const PlayerSettingsDrawer = ({
                       Checking available language dubs…
                     </Text>
                   ) : null}
-                  {!dubsLoading && sortedDubOptions.length === 0 ? (
+                  {!dubsLoading && dubRows.length === 0 ? (
                     <Text size="xs" className="px-2 py-1 text-muted-foreground">
                       No verified language dubs found for this title. You can switch servers under Source.
                     </Text>
@@ -655,6 +763,23 @@ export const PlayerSettingsDrawer = ({
                   hasTVPreferredFocus={idx === 0}
                   onPress={() => {
                     onSelectSpeed(speed);
+                    setActiveCategory(null);
+                  }}
+                />
+              ))}
+            </VStack>
+          )}
+
+          {activeCategory === 'sleep' && (
+            <VStack space="xs">
+              {SLEEP_TIMER_OPTIONS_MINUTES.map((minutes, idx) => (
+                <OptionRow
+                  key={minutes}
+                  label={formatSleepTimer(minutes)}
+                  active={sleepTimerMinutes === minutes}
+                  hasTVPreferredFocus={idx === 0}
+                  onPress={() => {
+                    onSelectSleepTimer?.(minutes);
                     setActiveCategory(null);
                   }}
                 />

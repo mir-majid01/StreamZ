@@ -284,8 +284,10 @@ describe('StreamflixService resilience and negative caching', () => {
 
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('StreamflixService.isExtractorUnavailable(current.extractor)');
-    expect(player).toContain("} else if (status === 'timeout' && !fallbackTimeoutDirect) {");
-    expect(player).toContain('const directFallback = fallbackUncertainDirect ?? fallbackTimeoutDirect;');
+    // Batch 6: uncertain/timeout/dead fallback retained by rank via
+    // selectProbeFallback, not by probe completion order.
+    expect(player).toContain('probeStatusById.set(candidate.id, probe.status);');
+    expect(player).toContain('const directFallback = selectProbeFallback(');
     expect(player).toContain('StreamflixService.resetTransientCaches();');
 
     const serversHook = readFileSync(resolve(ROOT, 'src/hooks/useServers.tsx'), 'utf8');
@@ -319,25 +321,27 @@ describe('StreamflixService resilience and negative caching', () => {
 
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/ok.mp4', {}),
-    ).resolves.toBe('ok');
+    ).resolves.toMatchObject({ status: 'ok' });
     expect(fetchMock).toHaveBeenCalledWith(
       'https://cdn.example/ok.mp4',
       expect.objectContaining({
-        headers: expect.objectContaining({ Range: 'bytes=0-1023' }),
+        headers: expect.objectContaining({ Range: 'bytes=0-65535' }), // Batch 13C throughput window
       }),
     );
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/html-trap.mp4', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
+    // 502 gateway blip: an upstream flap is not evidence the stream is
+    // dead (Batch14 — it must not feed the health breaker), so uncertain.
     await expect(
-      StreamflixService.probeStreamUrl('https://cdn.example/bad.m3u8', {}),
-    ).resolves.toBe('dead');
+      StreamflixService.probeStreamUrl('https://cdn.example/flaky.m3u8', {}),
+    ).resolves.toMatchObject({ status: 'uncertain' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/tiny.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('treats 403 from the known weak Vidrock proxies as dead, not uncertain', async () => {
@@ -352,18 +356,18 @@ describe('StreamflixService resilience and negative caching', () => {
         'https://planetaryodyssey.xyz/tv/abc/bigtits.m3u8',
         {},
       ),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl(
         'https://cdn.ngcloud.app/tv/abc/master.m3u8',
         {},
       ),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     // A regular CDN's 403 is still only unproven: the player may succeed
     // with different transport/fingerprint than Node's fetch.
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/protected.m3u8', {}),
-    ).resolves.toBe('uncertain');
+    ).resolves.toMatchObject({ status: 'uncertain' });
   });
 
   it('validates HLS playlist bodies and rejects dead or stalled child segments', async () => {
@@ -405,13 +409,13 @@ describe('StreamflixService resilience and negative caching', () => {
 
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/good.m3u8', {}),
-    ).resolves.toBe('ok');
+    ).resolves.toMatchObject({ status: 'ok' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/not-hls.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
     await expect(
       StreamflixService.probeStreamUrl('https://cdn.example/dead-child.m3u8', {}),
-    ).resolves.toBe('dead');
+    ).resolves.toMatchObject({ status: 'dead' });
   });
 
   it('does not block listSources on stalled Hexa/VidLink once Vidrock has a direct stream', async () => {
@@ -451,6 +455,18 @@ describe('StreamflixService resilience and negative caching', () => {
     }
   });
 
+  it('adds the Batch 14 census replacement WebView servers as built-ins', () => {
+    const serversHook = readFileSync(resolve(ROOT, 'src/hooks/useServers.tsx'), 'utf8');
+    for (const id of ['vidsrc-sh', 'vidsrc-pm', '2embed']) {
+      const block = serversHook.slice(serversHook.indexOf(`id: '${id}'`));
+      const entry = block.slice(0, block.indexOf('},'));
+      expect(entry).toContain("builtIn: true");
+      expect(entry).toContain('embed/movie/{tmdbId}');
+      expect(entry).toContain('embed/tv/{tmdbId}/{season}/{episode}');
+    }
+    expect(serversHook).toContain("['vidsrc-sh', 7]");
+  });
+
   it('keeps automatic failover session-scoped without overwriting the saved server', () => {
     const player = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(player).toContain('if (opts?.persist) setActive(id);');
@@ -459,10 +475,13 @@ describe('StreamflixService resilience and negative caching', () => {
     );
     // Automatic failover moves the session only — never `setActive`.
     expect(player).toContain("reason: 'automatic_failover',");
-    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY = 6');
+    // Batch 12A (QA116): concurrency is the shared webviewRace
+    // policy (3 live, queued promotion), not a local constant.
+    expect(player).toContain('WEBVIEW_RACE_CONCURRENCY,');
+    expect(player).not.toContain('WEBVIEW_RACE_CONCURRENCY = 6');
   });
 
-  it('resolves Hexa and VidLink direct sources even when Vidrock fails', async () => {
+  it('delists census-dead API extractors even when their endpoints answer, but legacy stubs still resolve (Batch 14)', async () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('vidrock.net')) {
@@ -512,9 +531,18 @@ describe('StreamflixService resilience and negative caching', () => {
       mediaType: 'movie',
       title: 'Fight Club',
     });
-    expect(sources.some((s) => s.extractor === 'hexa' && s.uri.includes('cdn.hexa.example'))).toBe(true);
-    expect(sources.some((s) => s.extractor === 'vidlink' && s.uri.includes('cdn.vidlink.example'))).toBe(true);
-    expect(sources.some((s) => s.extractor === 'meowtv')).toBe(true);
+    // Batch 14 census: these API listers are dead or blocked in the wild
+    // (MeowTV DNS-gone, Videasy/Vidzee 404, Hexa 403 Blocked, VidLink API
+    // Cloudflare-403), so they are delisted from listing even though every
+    // mock here answers successfully. The WebView VidLink server is a
+    // separate, still-alive surface.
+    expect(sources.some((s) => s.extractor === 'hexa')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'vidlink')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'meowtv')).toBe(false);
+    expect(sources.some((s) => s.extractor === 'videasy')).toBe(false);
+    // Canary revival path: extractor code and priors are retained, so
+    // re-listing is removing an id from DELISTED_EXTRACTORS. The resolve
+    // plumbing for legacy stubs is covered by the Videasy tests below.
   });
 
   it('negative-caches failing Videasy API calls and probes single direct REST candidates', async () => {
@@ -569,8 +597,11 @@ describe('first-contact deadline', () => {
     const source = readFileSync(resolve(ROOT, 'src/screens/PlayerScreen.tsx'), 'utf8');
     expect(source).toContain('listed = await listOnce(budgetForAttempt(0, LIST_SOURCES_BUDGET_MS));');
     expect(source).toContain('listed = await listOnce(budgetForAttempt(1, LIST_SOURCES_BUDGET_MS));');
-    expect(source).toContain('budgetForAttempt(0, RESOLVE_CANDIDATE_BUDGET_MS)');
-    expect(source).toContain('budgetForAttempt(1, RESOLVE_CANDIDATE_BUDGET_MS)');
+    // First candidate attempt is extractor-aware; Batch 11A dropped
+    // Tooniboy's 12s patient budget (deterministic URL + no_embed cache).
+    expect(source).toContain('budgetForExtractor(');
+    expect(source).toContain('candidate.extractor');
+    expect(source).toContain('budgetForExtractor(candidate.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS)'); // Batch11A patient turn is extractor-aware (Tooniboy capped)
     // The listing is replayed only when our own deadline is what failed, so an
     // error a host actually answered with still fails over at the server level.
     const listing = source.slice(
@@ -609,5 +640,45 @@ describe('the IMDb lookup cannot hold the player', () => {
     // The shorthand `imdbId,` in the request would mean the state is still a dependency.
     expect(source).not.toMatch(/^\s+imdbId: imdbId,\s*$/m);
     expect(source).toContain('imdbIdForListingRef.current = res.imdb_id ?? null;');
+  });
+});
+
+describe('selection deadline (P0: choosing-best hang)', () => {
+  const {
+    SELECTION_DEADLINE_MS,
+    remainingSelectionBudgetMs,
+    selectionDeadlineExceeded,
+    CANDIDATE_CONCURRENCY,
+    FIRST_CONTACT_BUDGET_MS,
+  } = require('@/src/utils/sourceResolution');
+
+  it('bounds 30 hanging candidates well under the old ~70s worst case', () => {
+    // Wave architecture: batches of 8 at first-contact budget for 30
+    // candidates, plus listing and patient retry, bounded by the deadline.
+    const batches = Math.ceil(30 / CANDIDATE_CONCURRENCY);
+    const oldWorstMs = batches * FIRST_CONTACT_BUDGET_MS + 12_000 + 17_000;
+    expect(SELECTION_DEADLINE_MS).toBeLessThan(oldWorstMs);
+    // Research target: 12-15s to first proven source.
+    expect(SELECTION_DEADLINE_MS).toBeLessThanOrEqual(15_000);
+    expect(CANDIDATE_CONCURRENCY).toBeGreaterThanOrEqual(6);
+  });
+
+  it('remaining budget shrinks to zero and then reports exceeded', () => {
+    const start = 1_000_000;
+    expect(remainingSelectionBudgetMs(start, start)).toBe(SELECTION_DEADLINE_MS);
+    expect(selectionDeadlineExceeded(start, start + SELECTION_DEADLINE_MS - 1)).toBe(false);
+    expect(selectionDeadlineExceeded(start, start + SELECTION_DEADLINE_MS)).toBe(true);
+    expect(remainingSelectionBudgetMs(start, start + 999_999)).toBe(0);
+  });
+
+  it('PlayerScreen enforces the deadline in the candidate loop', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(
+      path.join(__dirname, '..', 'src/screens/PlayerScreen.tsx'),
+      'utf8',
+    );
+    expect(src).toContain('selectionDeadlineExceeded(attemptStartedAt, Date.now())');
+    expect(src).toContain('selectionRemainingMs()');
   });
 });

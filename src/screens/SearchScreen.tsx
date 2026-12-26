@@ -16,13 +16,16 @@ import { Box } from '@/components/ui/box';
 import { Center } from '@/components/ui/center';
 import { Heading } from '@/components/ui/heading';
 import { HStack } from '@/components/ui/hstack';
+import { VStack } from '@/components/ui/vstack';
 import { Icon } from '@/components/ui/icon';
 import { Spinner } from '@/components/ui/spinner';
 import { Text } from '@/components/ui/text';
 import { Input, InputField, InputSlot, InputIcon } from '@/components/ui/input';
 import { ContentCard } from '@/src/components/ContentCard';
 import { Focusable } from '@/src/components/Focusable';
-import { TMDBService } from '@/src/services/TMDBService';
+import { TitleClashModal } from '@/src/components/TitleClashModal';
+import { Button, ButtonText } from '@/components/ui/button';
+import { TMDBService, TMDBError } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { releaseFieldFocusRef, type FieldHandle } from '@/src/utils/fieldFocus';
@@ -30,7 +33,14 @@ import {
   getGridColumns,
   getHorizontalPadding,
 } from '@/src/utils/responsive';
-import type { MediaItem } from '@/src/types';
+import {
+  findTitleClashes,
+  formatDisambiguationMeta,
+  hasLanguageSpread,
+  itemClashKey,
+  normalizeClashTitle,
+} from '@/src/utils/titleDisambiguation';
+import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackParamList } from '@/src/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -46,6 +56,36 @@ const interleave = <T,>(a: T[], b: T[]): T[] => {
   return out;
 };
 
+/**
+ * Batch15: map failures to what the viewer can do about them. "Search
+ * failed." reads as the phone's fault; a dead Wi-Fi or a rate-limited key
+ * each need their own sentence — and only the retryable ones get a button.
+ */
+const describeSearchError = (err: unknown): string => {
+  if (err instanceof TMDBError) {
+    const status = err.status ?? 0;
+    if (status === 401 || status === 403) {
+      return 'Search is unavailable right now (invalid service key).';
+    }
+    if (status === 429) {
+      return 'Search is rate-limited — try again in a minute.';
+    }
+    if (status >= 500) {
+      return 'The search service is having trouble. Try again shortly.';
+    }
+    return 'Search is unavailable right now.';
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (
+    /network|offline|socket|timeout|fetch|connection|reset|abort/i.test(
+      message,
+    )
+  ) {
+    return "You're offline — check your connection and try again.";
+  }
+  return 'Search is unavailable right now. Check your connection.';
+};
+
 export const SearchScreen = () => {
   const navigation = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
@@ -59,7 +99,34 @@ export const SearchScreen = () => {
   const [trendingLoading, setTrendingLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Batch15: bumped by the Retry button; included in the search effect deps
+  // so a failed query can be re-run without the user retyping it.
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [clashState, setClashState] = useState<{
+    title: string;
+    selectedKey: string;
+    candidates: MediaItem[];
+  } | null>(null);
   const debouncedQuery = useDebounce(query, 300);
+
+  const hasQuery = debouncedQuery.trim().length > 0;
+  const showTrending = !hasQuery;
+  const rawData = showTrending ? trending : results;
+  const data = useMemo(
+    () =>
+      mediaFilter === 'all'
+        ? rawData
+        : rawData.filter((item) => item.media_type === mediaFilter),
+    [mediaFilter, rawData],
+  );
+  const titleClashes = useMemo(
+    () => (hasQuery ? findTitleClashes(data) : new Map<string, MediaItem[]>()),
+    [hasQuery, data],
+  );
+
+  useEffect(() => {
+    setClashState(null);
+  }, [debouncedQuery, mediaFilter]);
 
   /**
    * The search field is the only text input on the path that opens a movie, and
@@ -78,12 +145,32 @@ export const SearchScreen = () => {
     useCallback(() => leaveWithFieldReleased, [leaveWithFieldReleased]),
   );
 
-  const openDetail = useCallback(
+  const navigateToDetail = useCallback(
     (item: MediaItem) => {
       leaveWithFieldReleased();
+      setClashState(null);
       navigation.navigate('Detail', { item });
     },
     [leaveWithFieldReleased, navigation],
+  );
+
+  const openDetail = useCallback(
+    (item: MediaItem) => {
+      leaveWithFieldReleased();
+      if (hasQuery) {
+        const candidates = titleClashes.get(normalizeClashTitle(item));
+        if (candidates && candidates.length > 1) {
+          setClashState({
+            title: getTitle(item),
+            selectedKey: itemClashKey(item),
+            candidates,
+          });
+          return;
+        }
+      }
+      navigation.navigate('Detail', { item });
+    },
+    [leaveWithFieldReleased, hasQuery, titleClashes, navigation],
   );
 
   const goBackWithFieldReleased = useCallback(() => {
@@ -124,6 +211,10 @@ export const SearchScreen = () => {
     if (!term) {
       setResults([]);
       setError(null);
+      // Clearing the query cancels the in-flight search (its cleanup flips
+      // `cancelled`, so its `finally` never clears this) — without this the
+      // spinner would stick over the trending grid forever.
+      setLoading(false);
       return;
     }
     let cancelled = false;
@@ -135,7 +226,11 @@ export const SearchScreen = () => {
       })
       .catch((err) => {
         if (!cancelled)
-          setError(err instanceof Error ? err.message : 'Search failed.');
+          setError(
+            err instanceof Error
+              ? describeSearchError(err)
+              : 'Search is unavailable right now. Check your connection.',
+          );
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -143,18 +238,7 @@ export const SearchScreen = () => {
     return () => {
       cancelled = true;
     };
-  }, [debouncedQuery]);
-
-  const hasQuery = debouncedQuery.trim().length > 0;
-  const showTrending = !hasQuery;
-  const rawData = showTrending ? trending : results;
-  const data = useMemo(
-    () =>
-      mediaFilter === 'all'
-        ? rawData
-        : rawData.filter((item) => item.media_type === mediaFilter),
-    [mediaFilter, rawData],
-  );
+  }, [debouncedQuery, retryNonce]);
 
   const columns = getGridColumns(deviceKind);
   const padding = getHorizontalPadding(deviceKind);
@@ -194,15 +278,27 @@ export const SearchScreen = () => {
   );
 
   const keyExtractor = useCallback(
-    (item: MediaItem) => `${item.media_type ?? ''}-${item.id}`,
+    (item: MediaItem) => itemClashKey(item),
     [],
   );
 
   const renderSearchCard = useCallback(
-    ({ item }: { item: MediaItem }) => (
-      <ContentCard item={item} width={cardWidth} onPress={openDetail} />
-    ),
-    [cardWidth, openDetail],
+    ({ item }: { item: MediaItem }) => {
+      const clashGroup = hasQuery
+        ? titleClashes.get(normalizeClashTitle(item))
+        : undefined;
+      const includeLanguage = clashGroup ? hasLanguageSpread(clashGroup) : false;
+      return (
+        <ContentCard
+          item={item}
+          width={cardWidth}
+          subtitleMeta={formatDisambiguationMeta(item, { includeLanguage })}
+          caption={clashGroup ? `${clashGroup.length} matches` : undefined}
+          onPress={openDetail}
+        />
+      );
+    },
+    [cardWidth, hasQuery, titleClashes, openDetail],
   );
 
   return (
@@ -283,7 +379,16 @@ export const SearchScreen = () => {
 
       {!loading && hasQuery && error && (
         <Center className="flex-1">
-          <Text className="text-center text-muted-foreground">{error}</Text>
+          <VStack space="md" className="items-center px-8">
+            <Text className="text-center text-muted-foreground">{error}</Text>
+            <Button
+              variant="outline"
+              size="sm"
+              onPress={() => setRetryNonce((n) => n + 1)}
+            >
+              <ButtonText>Try again</ButtonText>
+            </Button>
+          </VStack>
         </Center>
       )}
 
@@ -308,6 +413,15 @@ export const SearchScreen = () => {
           ListEmptyComponent={listEmpty}
         />
       )}
+
+      <TitleClashModal
+        visible={clashState != null}
+        title={clashState?.title ?? ''}
+        selectedKey={clashState?.selectedKey ?? null}
+        candidates={clashState?.candidates ?? []}
+        onSelect={navigateToDetail}
+        onClose={() => setClashState(null)}
+      />
     </Box>
   );
 };

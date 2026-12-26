@@ -2485,10 +2485,10 @@ index 5e36ef2..961b1d9 100644
      }
  }
 diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-index e16ac96..9466c11 100644
+index e16ac96..2676143 100644
 --- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-@@ -90,6 +90,9 @@ import androidx.media3.exoplayer.source.MediaSource;
+@@ -90,6 +90,9 @@
  import androidx.media3.exoplayer.source.MergingMediaSource;
  import androidx.media3.exoplayer.source.ProgressiveMediaSource;
  import androidx.media3.exoplayer.source.TrackGroupArray;
@@ -2498,7 +2498,7 @@ index e16ac96..9466c11 100644
  import androidx.media3.exoplayer.source.ads.AdsMediaSource;
  import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection;
  import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
-@@ -1144,12 +1147,48 @@ public class ReactExoplayerView extends FrameLayout implements
+@@ -1144,12 +1147,48 @@
                  ? overridenMediaItemBuilder.build()
                  : mediaItemBuilder.build();
  
@@ -2548,3 +2548,82 @@ index e16ac96..9466c11 100644
  
          if (cropStartMs >= 0 && cropEndMs >= 0) {
              return new ClippingMediaSource(mediaSource, cropStartMs * 1000, cropEndMs * 1000);
+@@ -1534,7 +1573,7 @@
+ 
+     private static boolean isTrackSelected(TrackSelection selection, TrackGroup group,
+                                            int trackIndex){
+-        return selection != null && selection.getTrackGroup() == group
++        return selection != null && selection.getTrackGroup().equals(group)
+                 && selection.indexOf( trackIndex ) != C.INDEX_UNSET;
+     }
+ 
+@@ -1551,7 +1590,7 @@
+         }
+         TrackGroupArray groups = info.getTrackGroups(index);
+         TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
+-        TrackSelection selection = selectionArray.get(C.TRACK_TYPE_AUDIO);
++        TrackSelection selection = selectionArray.get(index);
+ 
+ 
+         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
+@@ -1560,7 +1599,7 @@
+             
+             // Check if this specific group is the currently selected one
+             boolean isSelected = false;
+-            if (selection != null && selection.getTrackGroup() == group) {
++            if (selection != null && selection.getTrackGroup().equals(group)) {
+                 isSelected = true;
+             }
+             
+@@ -1703,7 +1742,7 @@
+         }
+         
+         TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
+-        TrackSelection selection = selectionArray.get(C.TRACK_TYPE_TEXT);
++        TrackSelection selection = selectionArray.get(index);
+         TrackGroupArray groups = info.getTrackGroups(index);
+ 
+         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
+@@ -2314,7 +2353,14 @@
+                 groupIndex = getGroupIndexForDefaultLocale(groups);
+             }
+         } else if (trackType == C.TRACK_TYPE_AUDIO) { // Audio default
+-            groupIndex = getGroupIndexForDefaultLocale(groups);
++            // Clear prior audio overrides so ExoPlayer returns to the stream's own default track
++            // instead of forcing playback onto the phone system locale (e.g. English on Hindi/anime).
++            DefaultTrackSelector.Parameters.Builder selectionParameters = trackSelector.getParameters()
++                    .buildUpon()
++                    .setRendererDisabled(rendererIndex, false)
++                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO);
++            trackSelector.setParameters(selectionParameters.build());
++            return;
+         }
+ 
+         if (groupIndex == C.INDEX_UNSET && trackType == C.TRACK_TYPE_VIDEO && groups.length != 0) { // Video auto
+@@ -2349,6 +2395,11 @@
+         }
+ 
+         if (groupIndex == C.INDEX_UNSET) {
++            if (trackType == C.TRACK_TYPE_AUDIO) {
++                // Never mute the entire audio renderer on a stale/out-of-range track index.
++                DebugLog.w(TAG, "Ignoring unresolved audio track selection: type=" + type + ", value=" + value);
++                return;
++            }
+             disableTrack(rendererIndex);
+             return;
+         }
+@@ -2363,11 +2414,9 @@
+                     .setExceedVideoConstraintsIfNecessary(true)
+                     .setRendererDisabled(rendererIndex, false);
+ 
+-            // Clear existing overrides for this track type to avoid conflicts  
+-            // But be careful with audio tracks - don't clear unless explicitly selecting a different track
+-            if (trackType != C.TRACK_TYPE_AUDIO || !type.equals("default")) {
+-                selectionParameters.clearOverridesOfType(selectionOverride.getType());
+-            }
++            // Always clear prior overrides for this track type so switching back to
++            // "default" replaces an earlier picked audio track instead of stacking overrides.
++            selectionParameters.clearOverridesOfType(selectionOverride.getType());
+ 
+             if (trackType == C.TRACK_TYPE_VIDEO && isUsingVideoABR()) {
+                 selectionParameters.setMaxVideoBitrate(maxBitRate == 0 ? Integer.MAX_VALUE : maxBitRate);

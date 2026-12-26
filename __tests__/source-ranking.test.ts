@@ -51,8 +51,11 @@ const videasy = (id: string, over: Partial<RankableSource> = {}): RankableSource
 
 const vidzee = (id: string, language?: string): RankableSource =>
   make({
+    // vidzee is delisted (census-dead JSON API), so it is no longer in the
+    // extractable set — tests that need a stub needing one extraction hop
+    // use tooniboy, which is still extractable.
     id,
-    extractor: 'vidzee',
+    extractor: 'tooniboy',
     language,
     uri: '',
     extractUrl: `https://player.vidzee.example/api/server?id=1&sr=9#${id}`,
@@ -167,7 +170,8 @@ describe('rankSources', () => {
     );
     // The breakdown should say "verified" for the promoted source.
     const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
-    expect(hindiEntry.score.audio.languageLabel).toBe('claimed Hindi');
+    expect(hindiEntry.score.audio.languageLabel).toBe('Hindi');
+    expect(hindiEntry.score.audio.languageProven).toBe(true);
     expect(hindiEntry.score.audio.reason).toContain('preferred #1');
   });
 
@@ -185,7 +189,8 @@ describe('rankSources', () => {
     // The unverified Hindi claim is still declared (shown in UI) but unverified.
     const hindiEntry = ranked.find((e) => e.source.id === 'vidzee-hindi')!;
     expect(hindiEntry.score.audio.declared).toBe(true);
-    expect(hindiEntry.score.audio.languageLabel).toContain('unverified');
+    expect(hindiEntry.score.audio.languageLabel).toBe('Hindi (claimed)');
+    expect(hindiEntry.score.audio.languageProven).toBe(false);
   });
 
   it('ranks a listing that can offer English *and* Hindi above one that offers only English', () => {
@@ -311,18 +316,23 @@ describe('rankSources', () => {
   });
 
   it('keeps a source with an empty uri, because that is one hop away rather than broken', () => {
-    const listed = [vidrock('vidrock-a', 'English'), videasy('videasy-neon'), vidzee('vidzee-nflix')];
+    // videasy is delisted and no longer extractable — a legacy stub must
+    // rank as unreachable, not "one hop away". tooniboy stays extractable.
+    const listed = [vidrock('vidrock-a', 'English'), videasy('videasy-neon'), vidzee('tooniboy-nflix')];
     const ranked = rankSources(listed);
 
     expect(ranked).toHaveLength(3);
-    expect(idsOf(ranked)).toContain('videasy-neon');
+    expect(idsOf(ranked)).toContain('tooniboy-nflix');
 
-    const extracted = ranked.find((e) => e.source.id === 'videasy-neon')!;
+    const extracted = ranked.find((e) => e.source.id === 'tooniboy-nflix')!;
     expect(extracted.score.readiness.state).toBe('extractable');
     expect(extracted.score.readiness.points).toBeGreaterThan(0);
     // Its container is only knowable after extraction, and the scorer says so
     // instead of trusting the extractor's list-time `kind` guess.
     expect(extracted.score.format.container).toBe('unknown');
+
+    const delisted = ranked.find((e) => e.source.id === 'videasy-neon')!;
+    expect(delisted.score.readiness.state).toBe('unreachable');
   });
 
   it('keeps, but ranks last, a candidate with no URL and no extraction path', () => {
@@ -432,12 +442,15 @@ describe('onDemandSourceType', () => {
     expect(
       onDemandSourceType('https://mpd.example.mpd:443/edge/index.m3u8'),
     ).toBe('m3u8');
-    expect(onDemandSourceType('https://h.example/render?path=/a/b.mp4')).toBe(
-      'm3u8',
-    );
+    // Batch 7: an extensionless VOD pathname is unknown-as-progressive,
+    // not the live path's HLS default — a `.mp4` in the query is not
+    // evidence either way.
+    expect(
+      onDemandSourceType('https://h.example/render?path=/a/b.mp4'),
+    ).toBeUndefined();
   });
 
-  // Deliberately no fourth case with its own extension table: this hint is the
-  // live path's rule (`src/services/liveTv/sourceType.ts`) reached through one
-  // seam, and a second copy of the expectations here is how the two drift.
+  // The full probe > extension > kind matrix lives in
+  // `batch7-seek-format.test.ts`; this seam re-exports `sourceFormat`'s
+  // VOD rule, which deliberately differs from the live HLS default.
 });

@@ -1,6 +1,6 @@
 {
   "name": "flick",
-  "version": "2.1.5",
+  "version": "2.3.30",
   "engines": {
     "node": "22.13.x"
   },

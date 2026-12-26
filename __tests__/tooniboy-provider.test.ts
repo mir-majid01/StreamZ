@@ -107,6 +107,9 @@ const happyRoutes = (master: string) => ({
 });
 
 describe('Tooniboy Hindi dub provider', () => {
+  // Batch 12B: definitive misses are negative-cached per title+episode;
+  // isolate tests that reuse the same title.
+  beforeEach(() => StreamflixService.resetTransientCaches());
   afterEach(() => {
     jest.restoreAllMocks();
   });

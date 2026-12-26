@@ -11,7 +11,10 @@
  *
  * - retry only *before* the first response byte, so a partial NDJSON stream is
  *   never re-requested and tokens are never duplicated;
- * - retry only the transient statuses;
+ * - retry only the transient gateway statuses (502/503/504);
+ * - never retry a 429: on the shared path that is the Worker's own rate
+ *   limiter, so retrying spends the same limited quota and delays surfacing
+ *   the limiter's error (the personal-key path still retries its own 429s);
  * - never retry a request the caller cancelled.
  */
 
@@ -144,15 +147,34 @@ const runWithScript = async (
 };
 
 describe('shared AI endpoint connection retry', () => {
-  it('retries a 429 and delivers the answer exactly once', async () => {
-    const { calls, deltas, result } = await runWithScript([
-      () => statusResponse(429),
-      okResponse,
-    ]);
-    expect(calls).toBe(2);
-    expect(result?.reply).toBe('Hello there.');
-    // One answer, not one per attempt.
-    expect(deltas).toEqual(['Hello there.']);
+  it('does not retry a 429 — the Worker rate limiter error is surfaced as-is', async () => {
+    let calls = 0;
+    const mockFetch = jest.fn(async () => {
+      calls += 1;
+      // A second request would succeed; it must never be issued.
+      if (calls > 1) return okResponse();
+      return new Response(
+        JSON.stringify({ error: 'Too many requests. Try again later.', code: 'RATE_LIMITED' }),
+        { status: 429, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const origFetch = global.fetch;
+    global.fetch = mockFetch as unknown as typeof fetch;
+    try {
+      await expect(
+        streamMovieAi(
+          [{ role: 'user', content: 'Hello' }],
+          { ...DEFAULT_AI_PREFS, enableResearch: false },
+        ),
+      ).rejects.toMatchObject({
+        code: 'RATE_LIMITED',
+        status: 429,
+        message: 'Too many requests. Try again later.',
+      });
+    } finally {
+      global.fetch = origFetch;
+    }
+    expect(calls).toBe(1);
   });
 
   it('retries a 503 and a 502 in turn', async () => {

@@ -66,7 +66,7 @@ describe('getAndroidBufferConfigValues', () => {
     // changed as a side effect of the memory fix.
     const values = getAndroidBufferConfigValues(60, 4 * GB);
     expect(values.bufferForPlaybackMs).toBe(1200);
-    expect(values.bufferForPlaybackAfterRebufferMs).toBe(2500);
+    expect(values.bufferForPlaybackAfterRebufferMs).toBe(4000);
   });
 
   it('sizes the on-disk cache down for small devices', () => {
@@ -78,7 +78,9 @@ describe('getAndroidBufferConfigValues', () => {
 
   it('uses conservative defaults when RAM is unknown', () => {
     const values = getAndroidBufferConfigValues(MAX_FORWARD_BUFFER_SECONDS, null);
-    expect(values.minBufferMs).toBe(120_000);
+    // Hysteresis preserved under the cap: min stays at half of max so the
+    // loader bursts then coasts instead of loading near-continuously.
+    expect(values.minBufferMs).toBe(60_000);
     expect(values.maxBufferMs).toBe(120_000);
   });
 

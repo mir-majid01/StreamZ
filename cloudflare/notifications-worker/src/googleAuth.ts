@@ -1,4 +1,32 @@
 import type { Env } from './types.js';
+import {
+  clearRateLimit,
+  peekRateLimit,
+  recordRateLimit,
+} from './rateLimit.js';
+
+// Failure-only admin-auth throttle: credential guessing/probing dampener.
+// Only requests that actually present a credential count, so the app's
+// unauthenticated GET /ai/config can never poison a shared-IP bucket and
+// lock the console out. Per-isolate (see rateLimit.ts).
+const ADMIN_AUTH_FAILURE_LIMIT = 10;
+const adminAuthFailureBuckets = new Map<string, number[]>();
+
+export function resetAdminAuthThrottleForTest(): void {
+  adminAuthFailureBuckets.clear();
+}
+
+/**
+ * Clears the memoized service-account token caches. Tests that count OAuth mints call
+ * this first: module-level state persists across tests in one process, so an earlier
+ * test's still-valid token would otherwise mean a later route makes zero mints.
+ */
+export function resetGoogleTokenCachesForTest(): void {
+  cachedServiceToken = null;
+  cachedPlayIntegrityToken = null;
+  cachedIdentityToken = null;
+}
+
 
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIREBASE_JWKS_URL =
@@ -297,15 +325,49 @@ export async function authorizeAdminRequest(
   env: Env,
   fetchFn: typeof fetch = fetch,
   options: { requireAdminRole?: boolean } = {},
-): Promise<{ authorized: boolean; actor: string | null; role: string | null }> {
+): Promise<{
+  authorized: boolean;
+  actor: string | null;
+  role: string | null;
+  throttled?: boolean;
+  retryAfterSec?: number;
+}> {
   const headerSecret = request.headers.get('x-admin-secret');
   const bearer = extractBearerToken(request);
+  const credentialPresented = Boolean(headerSecret || bearer);
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+
+  if (credentialPresented) {
+    const peek = peekRateLimit(
+      adminAuthFailureBuckets,
+      ip,
+      ADMIN_AUTH_FAILURE_LIMIT,
+    );
+    if (!peek.allowed) {
+      return {
+        authorized: false,
+        actor: null,
+        role: null,
+        throttled: true,
+        retryAfterSec: peek.retryAfterSec,
+      };
+    }
+  }
+
+  const fail = () => {
+    if (credentialPresented) recordRateLimit(adminAuthFailureBuckets, ip);
+    return { authorized: false, actor: null, role: null };
+  };
+  const succeed = (actor: string, role: string | null) => {
+    clearRateLimit(adminAuthFailureBuckets, ip);
+    return { authorized: true, actor, role };
+  };
 
   if (
     (await timingSafeEqualSecret(headerSecret, env.WORKER_ADMIN_SECRET)) ||
     (await timingSafeEqualSecret(bearer, env.WORKER_ADMIN_SECRET))
   ) {
-    return { authorized: true, actor: 'worker-secret', role: 'admin' };
+    return succeed('worker-secret', 'admin');
   }
 
   if (bearer) {
@@ -315,10 +377,10 @@ export async function authorizeAdminRequest(
         ? verified.role === 'admin'
         : verified.role === 'admin' || verified.role === 'manager';
       if (allowed) {
-        return { authorized: true, actor: verified.email ?? verified.uid, role: verified.role };
+        return succeed(verified.email ?? verified.uid, verified.role);
       }
     }
   }
 
-  return { authorized: false, actor: null, role: null };
+  return fail();
 }

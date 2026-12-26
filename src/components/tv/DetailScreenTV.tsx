@@ -103,6 +103,9 @@ interface DetailScreenTVProps {
   onPressSimilar: (item: MediaItem) => void;
   watchProviders?: readonly ContentProviderLink[];
   onOpenProvider?: (providerId: string) => void;
+  privateVault?: boolean;
+  adultResolving?: boolean;
+  adultNotice?: string | null;
 }
 
 /**
@@ -155,6 +158,9 @@ export const DetailScreenTV = ({
   onPressSimilar,
   watchProviders = [],
   onOpenProvider,
+  privateVault = false,
+  adultResolving = false,
+  adultNotice = null,
 }: DetailScreenTVProps) => {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -299,6 +305,7 @@ export const DetailScreenTV = ({
               <Button
                 size="lg"
                 className="w-64 bg-foreground"
+                isDisabled={adultResolving}
                 hasTVPreferredFocus
                 onPress={() =>
                   onPlay(
@@ -313,11 +320,13 @@ export const DetailScreenTV = ({
                 }
               >
                 <ButtonIcon as={Play} className="text-background" />
-                <ButtonText className="text-background">Play</ButtonText>
+                <ButtonText className="text-background">
+                  {adultResolving ? 'Finding source…' : 'Play'}
+                </ButtonText>
               </Button>
             )}
 
-            {movie && !coming.comingSoon && (
+            {!privateVault && movie && !coming.comingSoon && (
               <Box style={{ width: 260 }}>
                 <MovieDownloadButton
                   status={movieJob?.status}
@@ -332,16 +341,28 @@ export const DetailScreenTV = ({
               </Box>
             )}
 
-            <ActionIcon
-              icon={isInList(item) ? Check : Plus}
-              label="My List"
-              onPress={() => onToggleList(item)}
-            />
-            <ActionIcon icon={Share2} label="Share" onPress={onShare} />
-            {onStartParty && (
-              <ActionIcon icon={Users} label="Watch party" onPress={onStartParty} />
+            {!privateVault && (
+              <>
+                <ActionIcon
+                  icon={isInList(item) ? Check : Plus}
+                  label="My List"
+                  onPress={() => onToggleList(item)}
+                />
+                <ActionIcon icon={Share2} label="Share" onPress={onShare} />
+                {onStartParty && (
+                  <ActionIcon icon={Users} label="Watch party" onPress={onStartParty} />
+                )}
+              </>
             )}
           </HStack>
+
+          {adultNotice ? (
+            <Box className="rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2.5" style={{ maxWidth: 720 }}>
+              <Text size="sm" className="text-destructive">
+                {adultNotice}
+              </Text>
+            </Box>
+          ) : null}
 
           <VStack space="sm" style={{ maxWidth: 720 }}>
             <Text className="text-foreground">{item.overview}</Text>

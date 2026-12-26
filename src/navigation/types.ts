@@ -27,6 +27,7 @@ export type RootStackParamList = {
    */
   Subscription: { reason?: 'expired' } | undefined;
   Blocked: undefined;
+  Maintenance: undefined;
   Main: undefined;
   Search: undefined;
   AiAssistant: undefined;
@@ -73,6 +74,10 @@ export type RootStackParamList = {
     videoUrl?: string;
     customHeaders?: Record<string, string>;
     directPlayback?: boolean;
+    /** Ordered failover URLs for direct playback (e.g. VIP HLS -> MP4
+     * renditions of the same video), tried when the primary errors or
+     * stalls past the startup watchdog. Same headers as `customHeaders`. */
+    directFallbacks?: Array<{ url: string; label: string }>;
     subtitle?: string;
     season?: number;
     episode?: number;
@@ -85,6 +90,14 @@ export type RootStackParamList = {
     /** When true, this item came from the anime or VIP hentai catalog and
      * audio-language mismatch should not trigger automatic source switching. */
     isAnime?: boolean;
+    /** Continuous episode number across seasons (anime numbering fallback). */
+    absoluteEpisode?: number;
+    /** Per-season episode counts so Player can recompute absolute on switch. */
+    seasonEpisodeCounts?: Array<{ season_number: number; episode_count?: number }>;
+    /** Source the user hand-picked from the detail-screen source list; it
+     * leads the resolution (explicit pick beats ranking) and auto-failover
+     * still applies when it fails. */
+    initialSourceId?: string;
   };
 };
 

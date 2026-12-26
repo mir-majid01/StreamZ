@@ -400,14 +400,24 @@ describe('truncated-stream guard', () => {
     });
 
     it('does not consume the one-shot decision on a pending evaluation', () => {
-      // The guard must return before recording a decision.
+      // The guard must return before recording a decision. The ended-early
+      // branch (guarded by `endedEarlyRef.current`) may decide first — it
+      // never runs on a pending duration evaluation, it is its own
+      // evidence path — so the *last* decision write must still come
+      // after the pending return of the duration comparison.
       expect(core).toContain("if (evaluation.status === 'pending') return;");
-      const decideIndex = core.indexOf(
-        'decidedTruncationIdentityRef.current = playbackIdentityKey;',
-      );
       const pendingIndex = core.indexOf("if (evaluation.status === 'pending') return;");
       expect(pendingIndex).toBeGreaterThan(-1);
-      expect(decideIndex).toBeGreaterThan(pendingIndex);
+      // Every decision write inside the ended-early branch must be guarded.
+      const endedEarlyBranch = core.slice(
+        core.indexOf('if (endedEarlyRef.current) {'),
+        core.indexOf('// Still waiting for evidence'),
+      );
+      expect(endedEarlyBranch).toContain('endedEarly.status');
+      const lastDecideIndex = core.lastIndexOf(
+        'decidedTruncationIdentityRef.current = playbackIdentityKey;',
+      );
+      expect(lastDecideIndex).toBeGreaterThan(pendingIndex);
     });
 
     it('scopes the classification to the manifest it probed', () => {
@@ -418,14 +428,15 @@ describe('truncated-stream guard', () => {
 
     it('classifies from the child media playlists', () => {
       expect(core).toContain('classifyFromChildren: true');
-      expect(core).toContain('fetchHlsPlaylistType(');
+      expect(core).toContain('fetchHlsPlaylistClassification(');
     });
 
     it('fires the failover only for a truncated outcome', () => {
-      // `onTruncatedStream` must be reachable solely from the 'truncated'
-      // branch, so a short cut / live / unknown stream cannot fail over.
+      // `onTruncatedStream` must be reachable solely from the
+      // 'truncated'/'wrong-content' branch (Batch13), so a short cut /
+      // live / unknown stream cannot fail over.
       const truncatedGuard = core.indexOf(
-        "if (evaluation.reason === 'truncated') {",
+        "evaluation.reason === 'truncated' ||",
       );
       expect(truncatedGuard).toBeGreaterThan(-1);
       const fire = core.indexOf('onTruncatedStreamRef.current?.(', truncatedGuard);
@@ -434,7 +445,7 @@ describe('truncated-stream guard', () => {
 
     it('resets the classification when the manifest identity changes', () => {
       const resetIndex = core.indexOf(
-        "setHlsClassification({ mediaKey: mediaIdentityKey, type: 'UNKNOWN', resolved: false });",
+        "type: 'UNKNOWN',\n      resolved: false,\n      totalDurationSeconds: null,",
       );
       expect(resetIndex).toBeGreaterThan(-1);
     });

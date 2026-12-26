@@ -47,7 +47,7 @@ jest.mock('@/src/config/env', () => WYZIE_ENV);
 import { WyzieError, WyzieService } from '@/src/services/WyzieService';
 
 describe('Wyzie configuration errors', () => {
-  it('names the missing base URL instead of throwing a bare TypeError', async () => {
+  it('generic message for missing base URL, no env leak', async () => {
     let thrown: unknown;
     try {
       await WyzieService.searchSubtitles({ tmdbId: 550 });
@@ -57,13 +57,14 @@ describe('Wyzie configuration errors', () => {
 
     expect(thrown).toBeInstanceOf(WyzieError);
     const message = String((thrown as Error)?.message ?? '');
-    expect(message).toContain('EXPO_PUBLIC_WYZIE_BASE_URL');
+    expect(message).toContain("Subtitles aren't available");
+    expect(message).not.toContain('EXPO_PUBLIC');
     // The point of the guard: it must not be the cryptic parsing error.
     expect(message).not.toMatch(/Invalid URL/);
     expect(thrown).not.toBeInstanceOf(TypeError);
   });
 
-  it('still names the API key when the key is what is missing', async () => {
+  it('generic message when the key is missing', async () => {
     // Re-import with a key-less config to prove the key guard still fires and
     // is not masked by the new base-URL guard.
     jest.resetModules();
@@ -91,7 +92,7 @@ describe('Wyzie configuration errors', () => {
       thrown = err;
     }
     expect(String((thrown as Error)?.message ?? '')).toContain(
-      'EXPO_PUBLIC_WYZIE_API_KEY',
+      "Subtitles aren't available",
     );
   });
 });

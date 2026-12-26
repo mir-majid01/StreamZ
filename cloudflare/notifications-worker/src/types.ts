@@ -62,6 +62,27 @@ export interface BroadcastRequest {
   dryRun?: boolean;
 }
 
+/**
+ * The maintenance notice as the Worker sees it when writing `maintenancePolicy/latest`.
+ * `enabled` flips the block for every device; `message` is what every blocked device shows.
+ * `startsAt`/`endsAt` bound the window; `updatedAt` is stamped by the Worker on every write.
+ */
+// A `type` alias rather than an `interface`: type aliases carry an implicit index
+// signature, so the object is assignable to `Record<string, unknown>` where the Firestore
+// REST writer consumes it. Interfaces are not, which broke the build.
+export type MaintenancePolicyDoc = {
+  enabled: boolean;
+  message: string;
+  startsAt?: number | null;
+  endsAt?: number | null;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface MaintenancePolicyAdminState {
+  policy: MaintenancePolicyDoc | null;
+}
+
 export interface CheckRunResult {
   checkedAt: number;
   dryRun: boolean;

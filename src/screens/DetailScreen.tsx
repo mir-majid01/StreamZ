@@ -38,16 +38,25 @@ import {
 import { CastSheet } from '@/src/components/CastSheet';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useDownloads } from '@/src/hooks/useDownloads';
+import { isCatalogExtractor } from '@/src/services/catalog/providers';
+import { resolveAdultVideoByTitle } from '@/src/services/AdultCatalogService';
+import { fetchAnimeTitleAliases } from '@/src/services/AnimeAliasService';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
 import { buildPreferredAudioOrder } from '@/src/utils/audioTracks';
-import { rankSources } from '@/src/utils/sourceRanking';
+import { languageLabelFor, rankSources } from '@/src/utils/sourceRanking';
 import {
   raceCandidateBatch,
   withinBudget,
   type BatchCandidateOutcome,
 } from '@/src/utils/sourceResolution';
+import {
+  DETAIL_DWELL_PREFETCH_MS,
+  prefetchListing,
+} from '@/src/utils/listingPrefetch';
+import { resolvedSourceCacheKey } from '@/src/utils/resolvedSourceCache';
+import { debugResolution } from '@/src/utils/debugLog';
 import {
   fetchHlsMasterInfo,
   type HlsAudioRendition,
@@ -65,6 +74,7 @@ import {
   isFlixQuestServer,
 } from '@/src/services/FlixQuestService';
 import { ensureDownloadPermissions } from '@/src/utils/downloadPermissions';
+import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
 import { getComingSoon } from '@/src/utils/comingSoon';
 import type { EpisodeDownloadState } from '@/src/components/SeasonEpisodePicker';
 import { Box } from '@/components/ui/box';
@@ -106,6 +116,7 @@ import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
 import { TitleProvidersSection } from '@/src/components/providers/ProviderBadge';
 import type { StreamingProviderId } from '@/src/config/streamingProviders';
 import { useMyList } from '@/src/hooks/useMyList';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { TMDBService } from '@/src/services/TMDBService';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
@@ -126,6 +137,10 @@ import { partyContentFromItem } from '@/src/party/content';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import { BRAND } from '@/src/config/brand';
+import {
+  computeAbsoluteEpisode,
+  resolveAnimeIdentity,
+} from '@/src/utils/animeIdentity';
 
 const AnimatedBox = Animated.createAnimatedComponent(Box);
 const RESOLVING_DOWNLOAD_STATE: EpisodeDownloadState = { status: 'resolving' };
@@ -138,11 +153,10 @@ export const DetailScreen = ({
 }: RootStackScreenProps<'Detail'>) => {
   const { item } = route.params;
   const privateVault = route.params.privateVault === true;
-  // Preserve the tri-state: true = anime/VIP catalog entry, false = explicitly
-  // non-anime entry, undefined = unknown (Tooniboy Hindi is allowed, mismatch
-  // handling stays non-anime). Coercing undefined to false disabled the
-  // verified Hindi provider for anime opened from Search/Home.
-  const isAnime = route.params.isAnime;
+  // Route hint only; definitive identity is derived from metadata below
+  // (anime opened from Search/Home carried no hint and auto-switched on
+  // language mismatch). Tri-state preserved when metadata is missing.
+  const routeIsAnime = route.params.isAnime;
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const deviceKind = useDeviceKind();
@@ -163,9 +177,12 @@ export const DetailScreen = ({
     logoPath,
     watchProviders,
   } = useDetailData(item, region);
+  const isAnime = resolveAnimeIdentity(item, routeIsAnime, details);
   const { isInList, toggle } = useMyList();
+  const { getEntry: getWatchHistoryEntry } = useWatchHistory();
   const { servers, activeServer } = useServers();
   const { jobs, enqueue, getJobFor, resume, remove, pause } = useDownloads();
+  const { offlineMode } = usePlaybackSettings();
   const { settings: subtitleSettings } = useSubtitleSettings();
 
   const { enabled: partyEnabled, room: partyRoom } = useWatchParty();
@@ -215,7 +232,11 @@ export const DetailScreen = ({
   const [downloadStreamflixSourceId, setDownloadStreamflixSourceId] = useState<
     string | null
   >(null);
-  const { settings: audioSettings } = useAudioSettings();
+  const { settings: audioSettings, getTitleLanguage } = useAudioSettings();
+  // Wanted audio = per-title memory ?? global, same as the player.
+  const wantedAudioLanguage =
+    getTitleLanguage(item.media_type, item.id) ??
+    audioSettings.preferredLanguage;
   const [downloadVariants, setDownloadVariants] = useState<Variant[]>([]);
   const [downloadAudioRenditions, setDownloadAudioRenditions] = useState<
     HlsAudioRendition[]
@@ -238,6 +259,20 @@ export const DetailScreen = ({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [resolvingDownload, setResolvingDownload] = useState(false);
   const [imdbId, setImdbId] = useState<string | null>(null);
+  // Hentai TMDB catalog (privateVault): playback resolves through the adult
+  // catalog by title — the general stream chain has no hentai sources and
+  // returns wrong content for these titles. State drives the Play spinner
+  // and the refusal notice when nothing matches closely enough.
+  const [adultResolving, setAdultResolving] = useState(false);
+  const [adultNotice, setAdultNotice] = useState<string | null>(null);
+  // Source picker (non-vault titles): the listing fetched by the dwell
+  // prefetch also drives this section — every source that carries the
+  // title, with its quality and audio-language claim, one tap to play.
+  const [sourcesList, setSourcesList] = useState<StreamflixSource[] | null>(
+    null,
+  );
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [sourcesError, setSourcesError] = useState(false);
   const imdbIdForDownloadRef = useRef<string | null>(null);
   imdbIdForDownloadRef.current = imdbId;
   const manualDownloadSourcePickRef = useRef(false);
@@ -337,12 +372,244 @@ export const DetailScreen = ({
 
   const firstEpisode = episodes[0];
 
+  // Detail-dwell listing (Batch 12 + source picker): after ~1.2s on this
+  // screen, run the candidate LISTING for the hero Play target once — it
+  // feeds BOTH the shared cache PlayerScreen replays (so Play goes straight
+  // to wave-1 racing) and the on-screen Sources section the user can pick
+  // from. Listing only — no speculative extraction or probing (provider
+  // load, signed-URL rot). The cache write stays gated on imdbId: a listing
+  // fetched without it can be thinner and must not be replayed as the
+  // player's listing. On a WebView-server session there is no REST prefetch
+  // target, so the section fetches the Streamflix listing directly into
+  // local state only (never the shared cache — no imdbId gate guarantee
+  // there). Navigating away aborts.
+  const prefetchSeason = movie ? undefined : selectedSeason ?? undefined;
+  const prefetchEpisode = movie ? undefined : firstEpisode?.episode_number;
+  useEffect(() => {
+    if (
+      privateVault ||
+      coming ||
+      (!movie && (prefetchSeason == null || prefetchEpisode == null))
+    ) {
+      return;
+    }
+    setSourcesList(null);
+    setSourcesError(false);
+    setSourcesLoading(true);
+    const controller = new AbortController();
+    const settleSection = (listed: StreamflixSource[] | null) => {
+      setSourcesLoading(false);
+      if (listed && listed.length > 0) {
+        setSourcesList(listed);
+        setSourcesError(false);
+      } else {
+        setSourcesList(null);
+        setSourcesError(true);
+      }
+    };
+    const timer = setTimeout(() => {
+      const startedAt = Date.now();
+      if (isRestResolverServer(activeServer)) {
+        const key = resolvedSourceCacheKey({
+          serverId: activeServer.id,
+          itemId: item.id,
+          type: movie ? 'movie' : 'tv',
+          season: prefetchSeason,
+          episode: prefetchEpisode,
+          isAnime,
+        });
+        void prefetchListing(
+          key,
+          (signal) =>
+            isFlixQuestServer(activeServer)
+              ? FlixQuestService.listSources(
+                  {
+                    providerId:
+                      activeServer.scraperProviderId ||
+                      activeServer.id.replace(FLIXQUEST_SERVER_PREFIX, ''),
+                    tmdbId: item.id,
+                    mediaType: movie ? 'movie' : 'tv',
+                    season: prefetchSeason,
+                    episode: prefetchEpisode,
+                    full: true,
+                  },
+                  signal,
+                )
+              : StreamflixService.listSources(
+                  {
+                    tmdbId: item.id,
+                    mediaType: movie ? 'movie' : 'tv',
+                    season: prefetchSeason,
+                    episode: prefetchEpisode,
+                    title: getTitle(item),
+                    year: year ? String(year) : undefined,
+                    imdbId: imdbId ?? undefined,
+                    isAnime,
+                    absoluteEpisode: computeAbsoluteEpisode(
+                      seasons,
+                      prefetchSeason,
+                      prefetchEpisode,
+                    ),
+                  },
+                  signal,
+                ),
+          controller.signal,
+        ).then((listed) => {
+          if (listed) {
+            debugResolution('detail-prefetch', {
+              count: listed.length,
+              durationMs: Date.now() - startedAt,
+            });
+          }
+          if (!controller.signal.aborted) settleSection(listed);
+        });
+      } else {
+        // WebView-server session: list the Streamflix chain for the picker
+        // only. Tapping a row routes the session to that server (the player
+        // already handles a preferred source on a REST server).
+        StreamflixService.listSources(
+          {
+            tmdbId: item.id,
+            mediaType: movie ? 'movie' : 'tv',
+            season: prefetchSeason,
+            episode: prefetchEpisode,
+            title: getTitle(item),
+            year: year ? String(year) : undefined,
+            imdbId: imdbId ?? undefined,
+            isAnime,
+            absoluteEpisode: computeAbsoluteEpisode(
+              seasons,
+              prefetchSeason,
+              prefetchEpisode,
+            ),
+          },
+          controller.signal,
+        )
+          .then((listed) => {
+            if (!controller.signal.aborted) settleSection(listed);
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) settleSection(null);
+          });
+      }
+    }, DETAIL_DWELL_PREFETCH_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+    // seasons/year identity churn must not restart the dwell clock;
+    // the values captured are those at dwell start.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    privateVault,
+    coming,
+    imdbId,
+    activeServer,
+    movie,
+    prefetchSeason,
+    prefetchEpisode,
+    item.id,
+    isAnime,
+  ]);
+
   const play = useCallback(
     (opts?: {
       season?: number;
       episode?: number;
       label?: string;
+      /** Hand-picked source id from the Sources list; it leads resolution. */
+      sourceId?: string;
     }) => {
+      // Hentai TMDB catalog: never run the general stream chain for these
+      // titles — it has no hentai sources, so every server returns whatever
+      // it can find and the user watches a different show under this poster.
+      // Resolve through the adult catalog by title instead; on refusal stay
+      // on this screen with a notice rather than playing something wrong.
+      if (privateVault) {
+        if (offlineMode === 'downloads-only') {
+          setAdultNotice(
+            'Downloads only mode is on. Switch Offline playback in Settings or Downloads to stream this title.',
+          );
+          return;
+        }
+        if (adultResolving) return;
+        setAdultNotice(null);
+        setAdultResolving(true);
+        void (async () => {
+          try {
+            const targetSeason = opts?.season ?? selectedSeason ?? null;
+            const targetEpisode = opts?.episode ?? firstEpisode?.episode_number ?? null;
+            const tmdbRuntime = movie
+              ? ((details as MovieDetails | null)?.runtime ?? null)
+              : (episodes.find(
+                  (e) =>
+                    e.season_number === targetSeason &&
+                    e.episode_number === targetEpisode,
+                )?.runtime ?? null);
+            const workTitle = getTitle(item);
+            const originalTitle =
+              'original_title' in item
+                ? item.original_title
+                : 'original_name' in item
+                  ? item.original_name
+                  : undefined;
+            const [tmdbAltsRes, aniListRes] = await Promise.allSettled([
+              TMDBService.getAlternativeTitles(movie ? 'movie' : 'tv', item.id),
+              fetchAnimeTitleAliases({ title: workTitle, year }),
+            ]);
+            const altTitles = [
+              ...(tmdbAltsRes.status === 'fulfilled' ? tmdbAltsRes.value : []),
+              ...(aniListRes.status === 'fulfilled' ? aniListRes.value.aliases : []),
+            ];
+            const runtimeMinutes =
+              tmdbRuntime ??
+              (aniListRes.status === 'fulfilled' ? aniListRes.value.durationMinutes : null);
+            const match = await resolveAdultVideoByTitle({
+              title: opts?.label ?? workTitle,
+              originalTitle,
+              altTitles,
+              year,
+              season: targetSeason,
+              episode: targetEpisode,
+              expectedRuntimeMinutes: runtimeMinutes,
+            });
+            navigation.navigate('Player', {
+              item,
+              title: opts?.label ?? getTitle(item),
+              videoUrl: match.streams.bestPlaybackUrl,
+              customHeaders: match.streams.headers,
+              directPlayback: true,
+              directFallbacks: match.streams.playbackCandidates
+                .filter((c) => c.url !== match.streams.bestPlaybackUrl)
+                .map((c) => ({ url: c.url, label: c.label })),
+              privateVault: true,
+              isAnime: true,
+            });
+          } catch (e) {
+            setAdultNotice(
+              e instanceof Error
+                ? e.message
+                : 'No 18+ source could be resolved for this title.',
+            );
+          } finally {
+            setAdultResolving(false);
+          }
+        })();
+        return;
+      }
+      // Resume like Home/History do, but only when the history entry is for
+      // the exact target being played: a position from S2E3 must not be
+      // applied to S1E1 (the hero Play target) or to another episode the
+      // user tapped. Completed or zero-position entries start fresh.
+      const entry = getWatchHistoryEntry(item);
+      const resumeFrom =
+        entry &&
+        !entry.completed &&
+        entry.position > 0 &&
+        entry.season === opts?.season &&
+        entry.episode === opts?.episode
+          ? entry.position
+          : undefined;
       navigation.navigate('Player', {
         item,
         title: opts?.label ?? getTitle(item),
@@ -352,11 +619,36 @@ export const DetailScreen = ({
           opts?.season != null && opts?.episode != null
             ? `S${opts.season} E${opts.episode}`
             : undefined,
+        resumeFrom,
         privateVault,
         isAnime,
+        absoluteEpisode: computeAbsoluteEpisode(
+          seasons,
+          opts?.season,
+          opts?.episode,
+        ),
+        seasonEpisodeCounts: seasons.map((x) => ({
+          season_number: x.season_number,
+          episode_count: x.episode_count,
+        })),
+        initialSourceId: opts?.sourceId,
       });
     },
-    [item, navigation, privateVault, isAnime],
+    [
+      item,
+      navigation,
+      privateVault,
+      isAnime,
+      getWatchHistoryEntry,
+      seasons,
+      adultResolving,
+      movie,
+      details,
+      episodes,
+      selectedSeason,
+      firstEpisode,
+      offlineMode,
+    ],
   );
 
   const onShare = async () => {
@@ -547,6 +839,11 @@ export const DetailScreen = ({
                       year: year ? String(year) : undefined,
                       imdbId: imdbIdForDownloadRef.current,
                       isAnime,
+                      absoluteEpisode: computeAbsoluteEpisode(
+                        seasons,
+                        target.season,
+                        target.episode,
+                      ),
                     },
                     sig,
                   ),
@@ -558,8 +855,9 @@ export const DetailScreen = ({
             ? listed
             : rankSources(listed, {
                 platform: Platform.OS,
+                isAnime: isAnime === true,
                 preferredAudioLanguages: buildPreferredAudioOrder(
-                  audioSettings.preferredLanguage,
+                  wantedAudioLanguage,
                 ),
               }).map((r) => r.source);
           setDownloadStreamflixSources(ordered);
@@ -570,14 +868,15 @@ export const DetailScreen = ({
             return;
           }
 
-          // Background language/dub probing (never delays first candidate).
-          if (!isFlix) {
-            void StreamflixService.probeLanguageDubs(ordered, {
-              signal: controller.signal,
-              imdbId: imdbIdForDownloadRef.current,
-              timeoutMs: 6000,
-            })
-              .then((verified) => {
+          // Background language/dub probing (never delays first
+          // candidate). FlixQuest included: its HLS masters may declare
+          // Hindi+English renditions the picker should surface.
+          void StreamflixService.probeLanguageDubs(ordered, {
+            signal: controller.signal,
+            imdbId: imdbIdForDownloadRef.current,
+            timeoutMs: 6000,
+          })
+            .then((verified) => {
                 if (cancelled || controller.signal.aborted) return;
                 if (verified.length) {
                   setVerifiedDownloadSourceIds((prev) => {
@@ -598,14 +897,18 @@ export const DetailScreen = ({
                   return Array.from(byId.values()).filter(
                     (s) =>
                       s.id === resolvedDownloadSourceIdRef.current ||
+                      // Tooniboy and the catalog providers are
+                      // multi-hop extractors; a dub-probe timeout is not proof
+                      // they are dead, so never prune their stubs.
+                      s.extractor === 'tooniboy' ||
+                      isCatalogExtractor(s.extractor) ||
                       !s.language?.trim() ||
                       Boolean(s.uri) ||
                       verifiedIds.has(s.id),
                   );
                 });
               })
-              .catch(() => {});
-          }
+            .catch(() => {});
 
           // Auto-race candidates until one genuinely resolves AND responds.
           type VerifiedWinner = {
@@ -646,6 +949,9 @@ export const DetailScreen = ({
                       resolved.uri,
                       headers,
                       6500,
+                      // Populate/reuse the manifest cache PlayerCore reads,
+                      // so playback does not re-fetch this master.
+                      { reuseCached: true },
                     );
                     if (!info.ok) return { status: 'miss' };
                     return {
@@ -660,7 +966,7 @@ export const DetailScreen = ({
                       },
                     };
                   }
-                  const status = await StreamflixService.probeStreamUrl(
+                  const { status } = await StreamflixService.probeStreamUrl(
                     resolved.uri,
                     headers,
                     batchSignal,
@@ -739,7 +1045,9 @@ export const DetailScreen = ({
           /\.m3u8/i.test(stream.videoUrl) ||
           /[?&]type=m3u8\b/i.test(stream.videoUrl);
         const info = looksHls
-          ? await fetchHlsMasterInfo(stream.videoUrl, headers, 6500)
+          ? await fetchHlsMasterInfo(stream.videoUrl, headers, 6500, {
+              reuseCached: true,
+            })
           : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
         if (looksHls && !info.ok) {
           throw new Error('Stream URL is not playable');
@@ -772,7 +1080,9 @@ export const DetailScreen = ({
     item,
     movie,
     year,
-    audioSettings.preferredLanguage,
+    wantedAudioLanguage,
+    isAnime,
+    seasons,
   ]);
 
   useEffect(() => {
@@ -821,7 +1131,9 @@ export const DetailScreen = ({
           /\.m3u8/i.test(resolved.uri) ||
           /[?&]type=m3u8\b/i.test(resolved.uri);
         const info = looksHls
-          ? await fetchHlsMasterInfo(resolved.uri, headers, 6500)
+          ? await fetchHlsMasterInfo(resolved.uri, headers, 6500, {
+              reuseCached: true,
+            })
           : { ok: true, isMaster: false, variants: [], audioRenditions: [] };
         if (cancelled) return;
         if (looksHls && !info.ok) {
@@ -1037,8 +1349,13 @@ export const DetailScreen = ({
   );
 
   const openSimilar = useCallback(
-    (picked: MediaItem) => navigation.push('Detail', { item: picked, privateVault, isAnime }),
-    [navigation, privateVault, isAnime],
+    (picked: MediaItem) =>
+      navigation.push('Detail', {
+        item: picked,
+        privateVault,
+        isAnime: resolveAnimeIdentity(picked),
+      }),
+    [navigation, privateVault],
   );
   const playEpisode = useCallback(
     (ep: Episode) =>
@@ -1244,9 +1561,16 @@ export const DetailScreen = ({
         similarLoadingMore={similarLoadingMore}
         onLoadMoreSimilar={loadMoreSimilar}
         onPressSimilar={(picked) =>
-          navigation.push('Detail', { item: picked, privateVault, isAnime })
+          navigation.push('Detail', {
+            item: picked,
+            privateVault,
+            isAnime: resolveAnimeIdentity(picked),
+          })
         }
         watchProviders={privateVault ? [] : watchProviders}
+        privateVault={privateVault}
+        adultResolving={adultResolving}
+        adultNotice={adultNotice}
         onOpenProvider={(pid) =>
           navigation.navigate('ProviderDetail', {
             providerId: pid as StreamingProviderId,
@@ -1266,7 +1590,7 @@ export const DetailScreen = ({
         audioRenditions={downloadAudioRenditions}
         selectedAudioRenditionKey={selectedDownloadAudioKey}
         onSelectAudioRendition={setSelectedDownloadAudioKey}
-        preferredAudioLanguage={audioSettings.preferredLanguage}
+        preferredAudioLanguage={wantedAudioLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
@@ -1415,6 +1739,7 @@ export const DetailScreen = ({
             <Button
               size="lg"
               className="w-full bg-foreground"
+              disabled={adultResolving}
               onPress={() =>
                 play(
                   !movie && selectedSeason != null && firstEpisode
@@ -1427,10 +1752,40 @@ export const DetailScreen = ({
                 )
               }
             >
-              <ButtonIcon as={Play} className="text-background" />
-              <ButtonText className="text-background">Play</ButtonText>
+              {adultResolving ? (
+                <Spinner className="text-background" size="small" />
+              ) : (
+                <ButtonIcon as={Play} className="text-background" />
+              )}
+              <ButtonText className="text-background">
+                {adultResolving ? 'Finding source…' : 'Play'}
+              </ButtonText>
             </Button>
           )}
+          {privateVault && adultNotice ? (
+            <Text size="xs" className="px-1 text-destructive">
+              {adultNotice}
+            </Text>
+          ) : null}
+
+          {!privateVault && !coming.comingSoon ? (
+            <SourcePickerSection
+              sources={sourcesList}
+              loading={sourcesLoading}
+              errored={sourcesError}
+              onPick={(sourceId) =>
+                play(
+                  movie
+                    ? { sourceId }
+                    : {
+                        sourceId,
+                        season: selectedSeason ?? undefined,
+                        episode: firstEpisode?.episode_number,
+                      },
+                )
+              }
+            />
+          ) : null}
 
           {!privateVault && movie && !coming.comingSoon && (
             <MovieDownloadButton
@@ -1707,7 +2062,7 @@ export const DetailScreen = ({
         audioRenditions={downloadAudioRenditions}
         selectedAudioRenditionKey={selectedDownloadAudioKey}
         onSelectAudioRendition={setSelectedDownloadAudioKey}
-        preferredAudioLanguage={audioSettings.preferredLanguage}
+        preferredAudioLanguage={wantedAudioLanguage}
         variants={downloadVariants}
         resolving={resolvingDownload}
         resolveError={downloadError}
@@ -1768,6 +2123,105 @@ const Badge = ({ label }: { label: string }) => (
     </Text>
   </Box>
 );
+
+/** Human name for a source extractor id. */
+const extractorLabel = (extractor: string): string => {
+  const pretty = extractor
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return isCatalogExtractor(extractor) ? `${pretty} · catalog` : pretty;
+};
+
+/**
+ * Detail-screen source picker: every source whose chain carries this title,
+ * with its quality and audio-language claim, one tap to play it. Listing
+ * data comes from the same dwell prefetch the Play button reuses, so the
+ * section is usually populated before the user scrolls down. Audio labels
+ * are provider claims — the player still gates the actual track evidence.
+ */
+export const SourcePickerSection = ({
+  sources,
+  loading,
+  errored,
+  onPick,
+}: {
+  sources: StreamflixSource[] | null;
+  loading: boolean;
+  errored: boolean;
+  onPick: (sourceId: string) => void;
+}) => {
+  const ranked = useMemo(
+    () => (sources ? rankSources(sources).map((entry) => entry.source) : []),
+    [sources],
+  );
+  return (
+    <Box className="mt-3 rounded-lg border border-muted-foreground/30 p-3">
+      <HStack className="items-center justify-between">
+        <Text size="sm" bold className="text-foreground">
+          Sources
+        </Text>
+        {sources && sources.length > 0 ? (
+          <Text size="2xs" className="text-muted-foreground">
+            {sources.length} available · pick one to play
+          </Text>
+        ) : null}
+      </HStack>
+      {loading ? (
+        <HStack className="items-center pt-2" space="sm">
+          <Spinner size="small" />
+          <Text size="xs" className="text-muted-foreground">
+            Finding sources…
+          </Text>
+        </HStack>
+      ) : null}
+      {!loading && errored ? (
+        <Text size="xs" className="pt-2 text-muted-foreground">
+          No sources listed right now. Play still searches live — servers that
+          answer only at play time are tried there.
+        </Text>
+      ) : null}
+      {!loading && ranked.length > 0 ? (
+        <VStack className="pt-1" space="xs">
+          {ranked.slice(0, 8).map((source) => (
+            <Focusable
+              key={source.id}
+              onPress={() => onPick(source.id)}
+              className="flex-row items-center justify-between rounded-md px-2 py-2"
+              focusedClassName={`bg-primary/20 ${TV_FOCUS_BORDER_CLASSNAME}`}
+            >
+              <HStack className="flex-1 items-center" space="sm">
+                <Text
+                  size="xs"
+                  className="flex-1 text-foreground"
+                  numberOfLines={1}
+                >
+                  {extractorLabel(source.extractor)}
+                </Text>
+              </HStack>
+              <HStack className="items-center" space="xs">
+                {source.quality ? (
+                  <Badge label={source.quality} />
+                ) : null}
+                <Badge
+                  label={
+                    source.language?.trim()
+                      ? `${languageLabelFor(source.language) ?? source.language} (claimed)`
+                      : 'audio unstated'
+                  }
+                />
+              </HStack>
+            </Focusable>
+          ))}
+          {ranked.length > 8 ? (
+            <Text size="2xs" className="px-2 pt-1 text-muted-foreground">
+              +{ranked.length - 8} more in the player’s source list
+            </Text>
+          ) : null}
+        </VStack>
+      ) : null}
+    </Box>
+  );
+};
 
 /**
  * Stateful "Download" button for movies. Morphs between:

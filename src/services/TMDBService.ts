@@ -566,6 +566,33 @@ class TMDBServiceImpl {
     return this.request<TVShowDetails>(`/tv/${id}`);
   }
 
+  async getAlternativeTitles(
+    mediaType: 'movie' | 'tv',
+    id: number,
+  ): Promise<string[]> {
+    try {
+      const data = await this.request<{
+        titles?: Array<{ title?: string }>;
+        results?: Array<{ title?: string }>;
+      }>(`/${mediaType}/${id}/alternative_titles`);
+      const list = mediaType === 'movie' ? (data.titles ?? []) : (data.results ?? []);
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const row of list) {
+        const clean = typeof row.title === 'string' ? row.title.trim() : '';
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+        if (out.length >= 10) break;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   getMovieVideos(id: number) {
     return this.request<VideoResponse>(`/movie/${id}/videos`);
   }

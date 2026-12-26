@@ -1,5 +1,9 @@
 import { FLIXQUEST_CONFIG } from '@/src/config/env';
 import type { StreamflixSource, StreamflixSubtitle } from '@/src/services/StreamflixService';
+import {
+  containerFromExtension,
+  isHlsPathname,
+} from '@/src/utils/sourceFormat';
 
 const TAG = '[FlixQuest]';
 // eslint-disable-next-line no-console
@@ -24,6 +28,8 @@ export interface FlixQuestStreamRequest {
   season?: number;
   episode?: number;
   full?: boolean;
+  /** Provider content tag, carried onto sources for anime ranking. */
+  content?: string;
 }
 
 const apiRoot = (): string => {
@@ -34,6 +40,34 @@ const apiRoot = (): string => {
 
 export const flixQuestServerId = (providerId: string): string =>
   `${FLIXQUEST_SERVER_PREFIX}${providerId}`;
+
+export const isAnimeContent = (content?: string | null): boolean =>
+  Boolean(content && /anime/i.test(content));
+
+/**
+ * Failover order for anime titles: anime-tagged FlixQuest providers first
+ * (they carry the episode numbering/dubs anime needs), then the Streamflix
+ * REST resolver (its listing includes anime extractors), then other
+ * FlixQuest providers, and generic WebView embed servers last — they are
+ * the slowest to fail (16s scrape timeout) and the least anime-aware.
+ * Stable within each tier; non-anime order is untouched.
+ */
+export const orderServersForAnime = <
+  T extends { id?: string; scraperContent?: string; resolver?: string },
+>(
+  servers: readonly T[],
+  isAnime: boolean | undefined,
+): T[] => {
+  if (!isAnime) return [...servers];
+  const rank = (x: T): number => {
+    if (x.resolver === 'flixquest') {
+      return isAnimeContent(x.scraperContent) ? 0 : 2;
+    }
+    if (x.resolver === 'streamflix' || x.id === 'streamflix') return 1;
+    return 3;
+  };
+  return [...servers].sort((a, b) => rank(a) - rank(b));
+};
 
 export const isFlixQuestServer = (server: {
   resolver?: string;
@@ -146,7 +180,7 @@ const listProviders = async (): Promise<FlixQuestProvider[]> => {
 
 const kindOf = (link: Record<string, unknown>, url: string): 'hls' | 'file' => {
   if (link.isM3U8 === true || link.isDASH === true) return 'hls';
-  if (/\.m3u8(\?|#|$)/i.test(url) || /\.mpd(\?|#|$)/i.test(url)) return 'hls';
+  if (isHlsPathname(url) || containerFromExtension(url) === 'dash') return 'hls';
   return 'file';
 };
 
@@ -179,6 +213,7 @@ const mapLink = (
   link: Record<string, unknown>,
   index: number,
   providerId: string,
+  content?: string,
 ): StreamflixSource | null => {
   const url = typeof link.url === 'string' ? link.url.trim() : '';
   if (!url) return null;
@@ -222,13 +257,32 @@ const mapLink = (
     headers,
     subtitles,
     extractor: 'flixquest',
+    ...(content ? { content } : {}),
   };
+};
+
+// Batch 12B: a successful-but-empty links answer is definitive for this
+// provider+title+episode (the provider does not carry it) — negative-cache
+// it 10min so server failover/retry does not re-burn the listing budget
+// (60s stream timeout, capped by the player) on dead anime. Errors are
+// never cached: they may be transient, and fetchJson loses the HTTP status.
+const FLIXQUEST_EMPTY_NEGATIVE_TTL_MS = 600_000;
+const flixQuestEmptyUntil = new Map<string, number>();
+const flixQuestEmptyKey = (req: FlixQuestStreamRequest): string =>
+  `${req.providerId}|${req.tmdbId}|${req.mediaType}|${req.season ?? ''}x${req.episode ?? ''}`;
+export const resetFlixQuestNegativeCache = (): void => {
+  flixQuestEmptyUntil.clear();
 };
 
 const listSources = async (
   req: FlixQuestStreamRequest,
   signal?: AbortSignal,
 ): Promise<StreamflixSource[]> => {
+  const emptyKey = flixQuestEmptyKey(req);
+  if ((flixQuestEmptyUntil.get(emptyKey) ?? 0) > Date.now()) {
+    log('negative cache (empty)', req.providerId, req.tmdbId);
+    return [];
+  }
   const query: Record<string, string> = {
     tmdbId: String(req.tmdbId),
     provider: req.providerId,
@@ -242,14 +296,29 @@ const listSources = async (
   log('stream', req.mediaType, req.tmdbId, req.providerId);
   const body = await fetchJson(path, query, STREAM_TIMEOUT_MS, signal);
   const rawLinks = body.links;
-  if (!Array.isArray(rawLinks)) return [];
-  return rawLinks
+  if (!Array.isArray(rawLinks) || rawLinks.length === 0) {
+    flixQuestEmptyUntil.set(
+      emptyKey,
+      Date.now() + FLIXQUEST_EMPTY_NEGATIVE_TTL_MS,
+    );
+    return [];
+  }
+  const sources = rawLinks
     .map((link, index) =>
       link && typeof link === 'object'
-        ? mapLink(link as Record<string, unknown>, index, req.providerId)
+        ? mapLink(link as Record<string, unknown>, index, req.providerId, req.content)
         : null,
     )
     .filter((s): s is StreamflixSource => s != null);
+  if (!sources.length) {
+    flixQuestEmptyUntil.set(
+      emptyKey,
+      Date.now() + FLIXQUEST_EMPTY_NEGATIVE_TTL_MS,
+    );
+  } else {
+    flixQuestEmptyUntil.delete(emptyKey);
+  }
+  return sources;
 };
 
 const resolve = async (

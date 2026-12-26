@@ -23,6 +23,7 @@ import { TMDBService } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { getGridColumns, getHorizontalPadding } from '@/src/utils/responsive';
+import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackScreenProps } from '@/src/navigation/types';
@@ -41,7 +42,11 @@ export const ViewMoreScreen = ({
   const [items, setItems] = useState<MediaItem[]>([]);
   const [filterQuery, setFilterQuery] = useState('');
   const debouncedFilter = useDebounce(filterQuery, 300);
-  const [remoteMatches, setRemoteMatches] = useState<MediaItem[] | null>(null);
+  const [remoteMatches, setRemoteMatches] = useState<{
+    q: string;
+    items: MediaItem[];
+  } | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -50,6 +55,8 @@ export const ViewMoreScreen = ({
   const [vipModalOpen, setVipModalOpen] = useState(false);
   const [vipModalNotice, setVipModalNotice] = useState<string | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
+  const generationRef = useRef(0);
+  const queryKey = JSON.stringify(query);
 
   // The 18+ anime catalog is an isolated VIP surface. Every entry point
   // validates the VIP session again instead of trusting the caller, and the
@@ -83,22 +90,43 @@ export const ViewMoreScreen = ({
 
   const keyOf = (i: MediaItem) => `${i.media_type ?? ''}-${i.id}`;
 
+  // A reused screen with a new category must not append to (or dedupe
+  // against) the previous category's items.
+  useEffect(() => {
+    generationRef.current += 1;
+    seenRef.current = new Set();
+    setItems([]);
+    setPage(1);
+    setReachedEnd(false);
+    setLoadError(false);
+    setRemoteMatches(null);
+  }, [queryKey]);
+
+  // Returns false on failure so pagination does not skip the page and
+  // the footer can offer a retry; an empty page is a real end-of-list.
   const loadPage = useCallback(
-    async (nextPage: number) => {
+    async (nextPage: number): Promise<boolean> => {
+      const generation = generationRef.current;
       try {
         const results = await fetchCategoryPage(query, nextPage);
+        if (generation !== generationRef.current) return true;
+        setLoadError(false);
         if (!results.length) {
           setReachedEnd(true);
-          return;
+          return true;
         }
         const fresh = results.filter((i) => !seenRef.current.has(keyOf(i)));
         fresh.forEach((i) => seenRef.current.add(keyOf(i)));
         setItems((prev) => [...prev, ...fresh]);
+        return true;
       } catch {
-        setReachedEnd(true);
+        if (generation === generationRef.current) setLoadError(true);
+        return false;
       }
     },
-    [query],
+    // queryKey captures query identity; query object itself may be recreated.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryKey],
   );
 
   useEffect(() => {
@@ -121,7 +149,7 @@ export const ViewMoreScreen = ({
     let cancelled = false;
     TMDBService.searchMulti(q, 1)
       .then((res) => {
-        if (!cancelled) setRemoteMatches(res.results);
+        if (!cancelled) setRemoteMatches({ q, items: res.results });
       })
       .catch(() => {
         if (!cancelled) setRemoteMatches(null);
@@ -135,18 +163,43 @@ export const ViewMoreScreen = ({
     const q = filterQuery.trim().toLowerCase();
     if (!q) return items;
     const localMatches = items.filter((i) => getTitle(i).toLowerCase().includes(q));
-    if (!remoteMatches) return localMatches;
+    // Remote results belong to the query that produced them; showing the
+    // previous query's matches under new filter text is a stale-result bug.
+    if (!remoteMatches || remoteMatches.q.toLowerCase() !== q) return localMatches;
     const seen = new Set(localMatches.map(keyOf));
-    return [...localMatches, ...remoteMatches.filter((i) => !seen.has(keyOf(i)))];
+    return [
+      ...localMatches,
+      ...remoteMatches.items.filter((i) => !seen.has(keyOf(i))),
+    ];
   }, [items, filterQuery, remoteMatches]);
 
   const onEndReached = useCallback(() => {
-    if (loading || loadingMore || reachedEnd) return;
+    if (loading || loadingMore || reachedEnd || loadError) return;
     setLoadingMore(true);
     const next = page + 1;
-    setPage(next);
-    loadPage(next).finally(() => setLoadingMore(false));
-  }, [loading, loadingMore, reachedEnd, page, loadPage]);
+    loadPage(next)
+      .then((ok) => {
+        if (ok) setPage(next);
+      })
+      .finally(() => setLoadingMore(false));
+  }, [loading, loadingMore, reachedEnd, loadError, page, loadPage]);
+
+  const retryLoad = useCallback(() => {
+    if (loadingMore) return;
+    setLoadError(false);
+    if (!items.length) {
+      setLoading(true);
+      loadPage(1).finally(() => setLoading(false));
+      return;
+    }
+    setLoadingMore(true);
+    const next = page + 1;
+    loadPage(next)
+      .then((ok) => {
+        if (ok) setPage(next);
+      })
+      .finally(() => setLoadingMore(false));
+  }, [items.length, loadPage, loadingMore, page]);
 
   const columns = getGridColumns(deviceKind);
   const padding = getHorizontalPadding(deviceKind);
@@ -158,7 +211,10 @@ export const ViewMoreScreen = ({
       navigation.push('Detail', {
         item,
         privateVault: isHentaiCatalog,
-        isAnime: isAnimeCatalog || isHentaiCatalog,
+        isAnime: resolveAnimeIdentity(
+          item,
+          isAnimeCatalog || isHentaiCatalog ? true : undefined,
+        ),
       }),
     [isAnimeCatalog, isHentaiCatalog, navigation],
   );
@@ -254,11 +310,23 @@ export const ViewMoreScreen = ({
               <Center className="py-6">
                 <Spinner color="#E50914" />
               </Center>
+            ) : loadError && items.length ? (
+              <Center className="py-6">
+                <Focusable onPress={retryLoad} hitSlop={12}>
+                  <Text className="text-foreground">Couldn't load more. Tap to retry.</Text>
+                </Focusable>
+              </Center>
             ) : null
           }
           ListEmptyComponent={
             <Center className="mt-20">
-              <Text className="text-muted-foreground">Nothing to show.</Text>
+              {loadError ? (
+                <Focusable onPress={retryLoad} hitSlop={12}>
+                  <Text className="text-foreground">Couldn't load. Tap to retry.</Text>
+                </Focusable>
+              ) : (
+                <Text className="text-muted-foreground">Nothing to show.</Text>
+              )}
             </Center>
           }
         />
