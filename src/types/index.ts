@@ -48,6 +48,7 @@ export interface Movie {
   popularity?: number;
   genre_ids?: number[];
   original_language?: string;
+  original_title?: string;
   media_type?: 'movie';
   providers?: ContentProviderLink[];
 }
@@ -63,6 +64,7 @@ export interface TVShow {
   popularity?: number;
   genre_ids?: number[];
   original_language?: string;
+  original_name?: string;
   media_type?: 'tv';
   providers?: ContentProviderLink[];
 }

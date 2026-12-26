@@ -18,7 +18,7 @@ import {
   evidenceForProbedSource,
   selectDubDiscoveryCandidates,
 } from '@/src/utils/dubEvidence';
-import { fetchHlsMasterInfo } from '@/src/utils/hlsVariants';
+import { fetchHlsMasterInfo, parseMasterAudioRenditions } from '@/src/utils/hlsVariants';
 import {
   CANDIDATE_CONCURRENCY,
   capCatalogCandidates,
@@ -2586,6 +2586,20 @@ const extractTooniboyUncached = async (
         resolution = height;
       }
     }
+    const rubyDubOptions = parseMasterAudioRenditions(manifest, masterUrl)
+      .map((r) => {
+        const code = normalizeLanguageTag(r.language) || normalizeLanguageTag(r.name);
+        if (!code) return null;
+        return {
+          languageCode: code,
+          label: r.name?.trim() || languageLabelFor(code) || code,
+          ...(r.isDefault ? { isDefault: true } : {}),
+        };
+      })
+      .filter((o): o is NonNullable<typeof o> => o != null);
+    const rubyProvenCodes = Array.from(
+      new Set(['hi', ...rubyDubOptions.map((o) => o.languageCode)]),
+    );
     log('tooniboy: ok', query, `${season}x${episode}`, shortUrl(masterUrl));
     return extractSuccess({
       ...source,
@@ -2593,7 +2607,10 @@ const extractTooniboyUncached = async (
       kind: 'hls',
       language: 'Hindi',
       languageProven: true,
-      provenLanguageCodes: ['hi'],
+      provenLanguageCodes: rubyProvenCodes,
+      dubOptions: rubyDubOptions.length
+        ? rubyDubOptions
+        : [{ languageCode: 'hi', label: 'Hindi', isDefault: true }],
       headers: streamHeaders,
       subtitles: parseTooniboySubtitles(dlHtml),
       ...(resolution ? { resolution, quality: `${resolution}p` } : {}),
@@ -2699,8 +2716,15 @@ const extractTooniboyUncached = async (
             language: 'Hindi',
             languageProven: true,
             provenLanguageCodes: ['hi'],
+            dubOptions: [{ languageCode: 'hi', label: 'Hindi', isDefault: true }],
           }
-        : { name: 'Tooniboy (unverified audio)', language: undefined }),
+        : {
+            name: 'Tooniboy (unverified audio)',
+            language: undefined,
+            languageProven: false,
+            provenLanguageCodes: [],
+            dubOptions: [],
+          }),
       ...(vmResolution
         ? { resolution: vmResolution, quality: `${vmResolution}p` }
         : {}),
@@ -3202,11 +3226,18 @@ const flattenAlternates = (sources: StreamflixSource[]): StreamflixSource[] => {
  */
 const probeLanguageDubs = async (
   sources: StreamflixSource[],
-  opts?: { signal?: AbortSignal; imdbId?: string | null; timeoutMs?: number },
+  opts?: {
+    signal?: AbortSignal;
+    imdbId?: string | null;
+    timeoutMs?: number;
+    forceProbe?: boolean;
+  },
 ): Promise<StreamflixSource[]> => {
   const signal = opts?.signal;
   const timeoutMs = opts?.timeoutMs ?? 5500;
-  const candidates = selectDubDiscoveryCandidates(sources);
+  const candidates = selectDubDiscoveryCandidates(sources, {
+    forceProbe: opts?.forceProbe,
+  });
   if (!candidates.length || signal?.aborted) return [];
 
   const controller = new AbortController();

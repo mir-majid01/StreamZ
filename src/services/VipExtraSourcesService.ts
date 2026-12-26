@@ -398,10 +398,24 @@ export function parseTelegramChannelHtmlWithStats(
       : undefined;
     const thumbUrl = safeHttpsUrl(decodeHtmlEntities(posterRaw ?? '')) ?? undefined;
 
-    const captionMatch = block.match(
-      /class="[^"]*tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i,
-    );
-    const caption = captionMatch ? htmlToPlainText(captionMatch[1]) : '';
+    const extractBalancedCaption = (html: string): string => {
+      const startMatch = /<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>/i.exec(html);
+      if (!startMatch) return '';
+      const contentStart = startMatch.index + startMatch[0].length;
+      let depth = 1;
+      const tagRe = /<\/?div\b[^>]*>/gi;
+      tagRe.lastIndex = contentStart;
+      let m: RegExpExecArray | null;
+      while ((m = tagRe.exec(html)) !== null) {
+        if (/^<\//i.test(m[0])) depth -= 1;
+        else if (!/\/>$/.test(m[0])) depth += 1;
+        if (depth === 0) {
+          return htmlToPlainText(html.slice(contentStart, m.index));
+        }
+      }
+      return htmlToPlainText(html.slice(contentStart, contentStart + 1200));
+    };
+    const caption = extractBalancedCaption(block);
 
     // Telegram's current markup uses <time class="message_video_duration">;
     // older widgets used a span with tgme_widget_message_video_duration.
@@ -425,11 +439,22 @@ export function parseTelegramChannelHtmlWithStats(
     if (seenIds.has(id)) continue;
     seenIds.add(id);
 
-    const firstLine = caption.split('\n').map((line) => line.trim()).find(Boolean);
+    const cleanedLines = caption
+      .split('\n')
+      .map((line) =>
+        line
+          .replace(/https?:\/\/\S+/gi, '')
+          .replace(/@[a-z0-9_]+/gi, '')
+          .replace(/(?:^|\s)#[a-z0-9_]+/gi, '')
+          .replace(/\b(?:join|subscribe|follow|share|mirror|backup)\s*(?:us|now|here|channel)?\b[:!-]*/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      )
+      .filter((line) => line.length >= 3);
     const title =
-      (firstLine?.length ?? 0) > 0
-        ? firstLine!.slice(0, 120)
-        : `${channel} · Video ${postId}`;
+      cleanedLines[0]?.slice(0, 120) ||
+      (caption.trim().length > 0 ? caption.trim().slice(0, 120) : '') ||
+      `${channel} · Clip #${postId}`;
 
     items.push({
       id,
@@ -1122,7 +1147,16 @@ const buildTeraboxItems = (
     const thumbUrl = pickThumbFromTerabox(row);
     if (!teraboxItemIsVideo(row, filename, thumbUrl)) continue;
     const sizeBytes = Number(row.size ?? 0);
-    const title = filename.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || filename;
+    const title =
+      filename
+        .replace(/\.[^.]+$/, '')
+        .replace(/\[[^\]]*\]/g, ' ')
+        .replace(/[._-]+/g, ' ')
+        .replace(/\b(?:2160p|1080p|720p|480p|360p|4k|uhd|hdr|web[- ]?dl|webrip|bluray|brrip|hdtv|x264|x265|hevc|aac|ac3|mp4|mkv|avi)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() ||
+      filename.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() ||
+      filename;
     const directUrl = safeHttpsUrl(row.dlink) ?? undefined;
     const sizeLabel = formatBytesCompact(Number.isFinite(sizeBytes) ? sizeBytes : 0);
     items.push({

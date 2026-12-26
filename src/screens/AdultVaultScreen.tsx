@@ -23,15 +23,14 @@ import {
   Download,
   Cloud,
   Grid,
-  Key,
-  Link2,
-  Lock,
   Play,
   Radio,
   RefreshCw,
   Search,
   Send,
+  Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Star,
   Trash2,
   X,
@@ -49,10 +48,15 @@ import {
 import {
   ADULT_CATEGORIES,
   ADULT_CATEGORY_GROUPS,
+  ADULT_DURATION_OPTIONS,
   ADULT_PROVIDERS,
+  ADULT_QUALITY_OPTIONS,
   ADULT_SORT_OPTIONS,
   fetchAdultVideos,
+  filterAdultVideos,
   type AdultCategory,
+  type AdultDurationFilter,
+  type AdultQualityFilter,
   loadVipCustomFeed,
   resolveAdultVideoStreams,
   type AdultSortOrder,
@@ -80,6 +84,7 @@ import {
   loadTelegramFeed,
   loadTeraboxFeed,
   loadVipExtraSources,
+  maskTeraboxSurl,
   parseTeraboxLink,
   vipEmptyStateText,
   type VipExtraDiagnostics,
@@ -87,6 +92,7 @@ import {
   type VipSectionLoadGuard,
   type VipSourceOrigin,
 } from '@/src/services/VipExtraSourcesService';
+import { formatVipBytes, formatVipViews } from '@/src/utils/vipMedia';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 type VaultTab =
@@ -98,32 +104,16 @@ type VaultTab =
   | 'downloads'
   | 'hentai';
 
-const formatBytes = (bytes: number): string => {
-  if (bytes <= 0) return '0 MB';
-  const mb = bytes / (1024 * 1024);
-  return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+const formatBytes = formatVipBytes;
+const formatViews = formatVipViews;
+
+const maskVipKey = (key: string): string => {
+  const clean = key.trim();
+  if (clean.length <= 5) return '•••••';
+  return `••••-${clean.slice(-5)}`;
 };
 
-const formatViews = (views: number): string => {
-  if (!Number.isFinite(views) || views <= 0) return '0';
-  if (views >= 1_000_000_000) return `${(views / 1_000_000_000).toFixed(1)}B`;
-  if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1)}M`;
-  if (views >= 1_000) return `${(views / 1_000).toFixed(1)}K`;
-  return String(Math.round(views));
-};
-
-const shortTeraboxLink = (link: string): string => {
-  try {
-    const parsed = new URL(link);
-    const code = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
-    const host = parsed.hostname.replace(/^www\./, '');
-    return code ? `${host}/s/${code.slice(0, 9)}${code.length > 9 ? '…' : ''}` : host;
-  } catch {
-    return link.slice(0, 32);
-  }
-};
-
-// Pre-configured Telegram public channels – content loads automatically, no manual input needed.
+// Pre-configured Telegram public channels – content loads when Telegram tab opens.
 const DEFAULT_TELEGRAM_CHANNELS = [
   'hentaivault',
   'hentai18plus',
@@ -137,7 +127,7 @@ const DEFAULT_TELEGRAM_CHANNELS = [
   'hentaiarchive',
 ];
 
-// Pre-configured Terabox public share links – content loads automatically, no manual input needed.
+// Pre-configured Terabox public share links – content loads when Terabox tab opens.
 const DEFAULT_TERABOX_LINKS = [
   'https://terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ',
 ];
@@ -178,7 +168,17 @@ export const AdultVaultScreen = ({
   const [selectedCategory, setSelectedCategory] = useState(ADULT_CATEGORY_GROUPS[0]);
   const [selectedProvider, setSelectedProvider] = useState<AdultCategory | null>(null);
   const [sortOrder, setSortOrder] = useState<AdultSortOrder>('latest');
+  const [durationFilter, setDurationFilter] = useState<AdultDurationFilter>('any');
+  const [qualityFilter, setQualityFilter] = useState<AdultQualityFilter>('any');
+  const [filterSearch, setFilterSearch] = useState('');
+  const [failedThumbIds, setFailedThumbIds] = useState<Set<string>>(() => new Set());
   const effectiveVideoQuery = query.trim() || selectedProvider?.query || '';
+  const activeFilterCount =
+    (selectedCategory.id !== 'mixed' ? 1 : 0) +
+    (selectedProvider ? 1 : 0) +
+    (sortOrder !== 'latest' ? 1 : 0) +
+    (durationFilter !== 'any' ? 1 : 0) +
+    (qualityFilter !== 'any' ? 1 : 0);
 
   const [videos, setVideos] = useState<AdultVideoItem[]>([]);
   const [page, setPage] = useState(1);
@@ -193,8 +193,6 @@ export const AdultVaultScreen = ({
   const [streamsTitle, setStreamsTitle] = useState('VIP Streams');
   const [streamsConfigured, setStreamsConfigured] = useState(false);
   const [streamsRefreshing, setStreamsRefreshing] = useState(false);
-  // Non-null only when the config/playlist load itself failed; a successful
-  // load with streamsConfigured=false means "not configured", not an error.
   const [streamsError, setStreamsError] = useState<string | null>(null);
 
   const [telegramChannels, setTelegramChannels] = useState<string[]>([]);
@@ -216,11 +214,11 @@ export const AdultVaultScreen = ({
   const [teraboxDiagExpanded, setTeraboxDiagExpanded] = useState(false);
 
   const [refreshingLocalTab, setRefreshingLocalTab] = useState<VaultTab | null>(null);
-  const [refreshCycle, setRefreshCycle] = useState(0);
-
   const [downloads, setDownloads] = useState<VipDownloadEntry[]>([]);
   const [favorites, setFavorites] = useState<VipFavoriteEntry[]>([]);
   const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [qualityPicker, setQualityPicker] = useState<{
@@ -230,8 +228,8 @@ export const AdultVaultScreen = ({
   } | null>(null);
 
   const mountedRef = useRef(true);
-  // Per-section load guards: dedupe concurrent loads (mount + tab focus +
-  // Explore retry) and stop a slow stale load overwriting a newer one.
+  const videosReqSeqRef = useRef(0);
+  const videosAbortRef = useRef<AbortController | null>(null);
   const telegramGuardRef = useRef<VipSectionLoadGuard | null>(null);
   if (!telegramGuardRef.current) telegramGuardRef.current = createVipSectionLoadGuard();
   const teraboxGuardRef = useRef<VipSectionLoadGuard | null>(null);
@@ -255,6 +253,7 @@ export const AdultVaultScreen = ({
     });
     return () => {
       mountedRef.current = false;
+      videosAbortRef.current?.abort();
       appSub.remove();
       if (noticeTimerRef.current) {
         clearTimeout(noticeTimerRef.current);
@@ -283,6 +282,14 @@ export const AdultVaultScreen = ({
       order: AdultSortOrder,
       isRefresh = false,
     ) => {
+      if (!append) {
+        videosAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      if (!append) videosAbortRef.current = controller;
+      const reqSeq = videosReqSeqRef.current + 1;
+      videosReqSeqRef.current = reqSeq;
+
       if (isRefresh) setRefreshing(true);
       else if (append) setLoadingMore(true);
       else setLoadingVideos(true);
@@ -293,8 +300,9 @@ export const AdultVaultScreen = ({
           categoryQuery: catQuery,
           order,
           page: targetPage,
+          signal: controller.signal,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqSeq !== videosReqSeqRef.current) return;
         setPage(res.page);
         setTotalPages(res.totalPages);
         setVideos((prev) => {
@@ -303,13 +311,18 @@ export const AdultVaultScreen = ({
           return [...prev, ...res.items.filter((v) => !seen.has(v.id))];
         });
       } catch (e) {
-        if (!mountedRef.current || isRequestCanceledError(e) || appStateRef.current !== 'active') {
+        if (
+          !mountedRef.current ||
+          reqSeq !== videosReqSeqRef.current ||
+          isRequestCanceledError(e) ||
+          appStateRef.current !== 'active'
+        ) {
           return;
         }
         if (!append) setVideos([]);
         setError(e instanceof Error ? e.message : 'Unable to load catalog.');
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && reqSeq === videosReqSeqRef.current) {
           setLoadingVideos(false);
           setRefreshing(false);
           setLoadingMore(false);
@@ -493,14 +506,6 @@ export const AdultVaultScreen = ({
     };
   }, [verifyAndInit]);
 
-  // Load Telegram and Terabox content automatically on init so it's ready-to-play
-  // and merged into the main video feed alongside regular categories.
-  useEffect(() => {
-    if (verifying) return;
-    void loadTelegramSection();
-    void loadTeraboxSection();
-  }, [verifying, loadTelegramSection, loadTeraboxSection]);
-
   useEffect(() => {
     if (verifying || tab !== 'videos') return;
     const timer = setTimeout(
@@ -569,11 +574,11 @@ export const AdultVaultScreen = ({
   const openHentaiCatalog = useCallback(async () => {
     const [verdict] = await Promise.all([validateVipAccess()]);
     if (!verdict.active) {
-      setActionNotice('VIP key required to open the Hentai 18+ catalog.');
+      setActionNotice('VIP key required to open the Anime 18+ catalog.');
       return;
     }
     navigation.push('ViewMore', {
-      title: 'Hentai Anime (18+)',
+      title: 'Anime (18+)',
       query: { kind: 'animeHentai' },
     });
   }, [navigation, setActionNotice]);
@@ -581,11 +586,8 @@ export const AdultVaultScreen = ({
   const handleRefreshActiveSection = useCallback(async () => {
     if (tab === 'videos') {
       if (refreshing || loadingVideos) return;
-      const maxFreshPage = Math.min(Math.max(1, totalPages), 5);
-      const nextPage = maxFreshPage > 1 ? (refreshCycle % maxFreshPage) + 1 : 1;
-      setRefreshCycle((count) => count + 1);
-      await loadVideosPage(nextPage, false, effectiveVideoQuery, selectedCategory.query, sortOrder, true);
-      if (nextPage !== 1) showInlineNotice(`Showing fresh picks from page ${nextPage}.`);
+      await loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder, true);
+      showInlineNotice('Explore feed refreshed.');
       return;
     }
     if (tab === 'streams') {
@@ -621,8 +623,6 @@ export const AdultVaultScreen = ({
     tab,
     refreshing,
     loadingVideos,
-    totalPages,
-    refreshCycle,
     effectiveVideoQuery,
     selectedCategory,
     sortOrder,
@@ -745,70 +745,81 @@ export const AdultVaultScreen = ({
     );
   }, [teraboxItems, query]);
 
-  const extraItemToVideoItem = (item: VipExtraItem): AdultVideoItem => ({
-    id: item.id,
-    title: item.title,
-    thumbUrl: item.thumbUrl ?? '',
-    durationSec: 0,
-    durationLabel: item.durationLabel ?? '0:00',
-    views: item.views ?? 0,
-    rating: '4.0',
-    tags: [],
-    embedUrl: item.streamUrl ?? '',
-  });
-
-  // Merge Telegram/Terabox extra items into the main video feed so they appear
-  // alongside regular categories like milf, etc. - no manual links required.
-  const mergedVideos = useMemo(() => {
-    const extraAsVideos: AdultVideoItem[] = [
-      ...telegramItems.map(extraItemToVideoItem),
-      ...teraboxItems.map(extraItemToVideoItem),
-    ];
-    const seen = new Set(videos.map((v) => v.id));
-    return [...videos, ...extraAsVideos.filter((v) => !seen.has(v.id))];
-  }, [videos, telegramItems, teraboxItems]);
-
-  const displayedVideos = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return mergedVideos;
-    return mergedVideos.filter(
-      (v) =>
-        v.title.toLowerCase().includes(q) ||
-        v.tags.some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [mergedVideos, query]);
-
-  const extraById = useMemo(
+  const displayedVideos = useMemo(
     () =>
-      new Map(
-        [...telegramItems, ...teraboxItems].map((x) => [x.id, x] as const),
-      ),
-    [telegramItems, teraboxItems],
+      filterAdultVideos(videos, {
+        duration: durationFilter,
+        quality: qualityFilter,
+      }),
+    [videos, durationFilter, qualityFilter],
   );
+
+  const displayedDownloads = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return downloads;
+    return downloads.filter(
+      (d) =>
+        d.title.toLowerCase().includes(q) ||
+        (d.qualityLabel ?? '').toLowerCase().includes(q),
+    );
+  }, [downloads, query]);
+
+  const markThumbFailed = useCallback((id: string) => {
+    setFailedThumbIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const clearExploreFilters = useCallback(() => {
+    setSelectedCategory(ADULT_CATEGORY_GROUPS[0]);
+    setSelectedProvider(null);
+    setSortOrder('latest');
+    setDurationFilter('any');
+    setQualityFilter('any');
+    setFilterSearch('');
+  }, []);
 
   const renderVideoCard = useCallback(
     ({ item }: { item: AdultVideoItem }) => {
       const isBusy = resolvingId === item.id;
       const isSaved = downloadedIds.has(item.id);
       const isFav = favoriteIds.has(item.id);
-      // Merged Telegram/Terabox extras must open the extra detail (which
-      // resolves playback); the catalog detail gets embedUrl '' for Terabox
-      // and the tap fails.
-      const extra = extraById.get(item.id);
-      const openCard = () =>
-        extra ? openExtraDetail(extra) : openVideoDetail(item);
+      const showThumb = Boolean(item.thumbUrl) && !failedThumbIds.has(item.id);
+      const sourceText = item.source === 'redtube' ? 'RedTube' : item.source === 'eporner' ? 'Eporner' : '';
+      const metaParts = [
+        sourceText || null,
+        item.views > 0 ? `${formatViews(item.views)} views` : null,
+        item.rating ? `★ ${item.rating}` : null,
+      ].filter(Boolean);
+      const openCard = () => openVideoDetail(item);
       return (
         <View style={[styles.videoCard, { width: cardWidth }]}>
           <Pressable onPress={openCard}>
             <View style={[styles.thumbWrap, { width: cardWidth, height: thumbHeight }]}>
-              <Image
-                source={{ uri: item.thumbUrl }}
-                style={{ width: cardWidth, height: thumbHeight }}
-                resizeMode="cover"
-              />
+              {showThumb ? (
+                <Image
+                  source={{ uri: item.thumbUrl }}
+                  style={{ width: cardWidth, height: thumbHeight }}
+                  resizeMode="cover"
+                  onError={() => markThumbFailed(item.id)}
+                />
+              ) : (
+                <View style={[styles.centered, { width: cardWidth, height: thumbHeight, backgroundColor: '#1A1A22' }]}>
+                  <Play size={22} color="#4B5563" />
+                </View>
+              )}
               <Pressable
-                onPress={() => (extra ? openExtraDetail(extra) : void toggleVipFavorite(item))}
+                onPress={() => {
+                  void toggleVipFavorite(item).catch(() =>
+                    showInlineNotice('Could not update favorites.'),
+                  );
+                }}
                 hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={isFav ? `Remove ${item.title} from favorites` : `Save ${item.title} to favorites`}
                 style={[styles.starBadge, isFav && styles.starBadgeActive]}
               >
                 <Star
@@ -817,11 +828,13 @@ export const AdultVaultScreen = ({
                   fill={isFav ? '#FBBF24' : 'transparent'}
                 />
               </Pressable>
-              <View style={styles.durationPill}>
-                <Text size="2xs" bold className="text-white">
-                  {item.durationLabel}
-                </Text>
-              </View>
+              {item.durationLabel ? (
+                <View style={styles.durationPill}>
+                  <Text size="2xs" bold className="text-white">
+                    {item.durationLabel}
+                  </Text>
+                </View>
+              ) : null}
               {isBusy ? (
                 <View style={styles.busyOverlay}>
                   <ActivityIndicator color="#FFFFFF" />
@@ -836,215 +849,173 @@ export const AdultVaultScreen = ({
 
           <View style={styles.cardBody}>
             <Pressable onPress={openCard}>
-              <Text size="xs" bold numberOfLines={2} className="text-white">
+              <Text size="xs" bold numberOfLines={2} style={{ color: '#F9FAFB', lineHeight: 16 }}>
                 {item.title}
               </Text>
             </Pressable>
-            <HStack className="items-center justify-between mt-2">
-              <HStack space="xs" className="items-center">
-                <Star size={11} color="#FBBF24" fill="#FBBF24" />
-                <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                  {item.rating}
+            <HStack className="items-center justify-between mt-2" style={{ gap: 6 }}>
+              <Text size="2xs" numberOfLines={1} style={{ color: '#9CA3AF', flex: 1 }}>
+                {metaParts.join(' · ') || 'VIP Catalog'}
+              </Text>
+              <Pressable
+                onPress={() => void handleRequestDownload(item)}
+                disabled={isBusy}
+                style={[styles.dlBtn, isSaved && styles.dlBtnSaved]}
+              >
+                {isSaved ? (
+                  <Check size={11} color="#34D399" />
+                ) : (
+                  <Download size={11} color="#FFFFFF" />
+                )}
+                <Text
+                  size="2xs"
+                  bold
+                  numberOfLines={1}
+                  style={{ color: isSaved ? '#34D399' : '#FFFFFF' }}
+                >
+                  {isSaved ? 'Saved' : 'Save'}
                 </Text>
-              </HStack>
-              <HStack space="xs" className="items-center">
-                <Pressable
-                  onPress={() => (extra ? openExtraDetail(extra) : void toggleVipFavorite(item))}
-                  hitSlop={6}
-                  style={[styles.favBtn, isFav && styles.favBtnActive]}
-                >
-                  <Star
-                    size={12}
-                    color={isFav ? '#FBBF24' : '#D1D5DB'}
-                    fill={isFav ? '#FBBF24' : 'transparent'}
-                  />
-                </Pressable>
-                <Pressable
-                  onPress={() => (extra ? openExtraDetail(extra) : void handleRequestDownload(item))}
-                  disabled={isBusy}
-                  style={[styles.dlBtn, isSaved && styles.dlBtnSaved]}
-                >
-                  {isSaved ? (
-                    <Check size={12} color="#34D399" />
-                  ) : (
-                    <Download size={12} color="#FFFFFF" />
-                  )}
-                  <Text
-                    size="2xs"
-                    bold
-                    numberOfLines={1}
-                    style={{ color: isSaved ? '#34D399' : '#FFFFFF' }}
-                  >
-                    {isSaved ? 'Saved' : 'Save'}
-                  </Text>
-                </Pressable>
-              </HStack>
+              </Pressable>
             </HStack>
           </View>
         </View>
       );
     },
-    [resolvingId, downloadedIds, favoriteIds, cardWidth, thumbHeight, openVideoDetail, openExtraDetail, extraById],
+    [
+      resolvingId,
+      downloadedIds,
+      favoriteIds,
+      failedThumbIds,
+      cardWidth,
+      thumbHeight,
+      openVideoDetail,
+      handleRequestDownload,
+      markThumbFailed,
+      showInlineNotice,
+    ],
   );
 
-  // Categories lead the Explore feed header and wrap instead of scrolling
-  // sideways: the grouped chips used to sit below SORT BY in a horizontal
-  // row, so on entry only the first few labels showed under the unchanged
-  // header/lock/search/tab chrome and the grouping read as "no change".
-  // All 9 groups are now visible at once on the screen VIP opens to, with
-  // the granular list still one tap away in Browse All.
-  const feedHeader = useMemo(
-    () => (
-      <View style={styles.feedHeaderWrap}>
-        <View style={styles.sectionBlock}>
-          <HStack className="items-center justify-between" style={{ marginBottom: 8 }}>
-            <Text size="2xs" bold style={styles.sectionLabel}>
-              CATEGORIES
-            </Text>
-            <Pressable
-              onPress={() => setAllCategoriesOpen(true)}
-              style={styles.allCatsBtn}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel={`Browse all ${ADULT_CATEGORIES.length} categories`}
-            >
-              <Grid size={12} color="#E50914" />
-              <Text size="2xs" bold style={{ color: '#E50914' }}>
-                Browse All ({ADULT_CATEGORIES.length})
-              </Text>
-            </Pressable>
-          </HStack>
+  // Compact single-line chip strip above Explore grid: active filter pills +
+  // quick category chips + Browse All / Filters entry point. Full sort, duration,
+  // quality, provider, and 25-category picker live cleanly inside the Filters sheet.
+  const feedHeader = useMemo(() => {
+    const sortLabel =
+      sortOrder !== 'latest'
+        ? ADULT_SORT_OPTIONS.find((o) => o.id === sortOrder)?.label
+        : null;
+    const durLabel =
+      durationFilter !== 'any'
+        ? ADULT_DURATION_OPTIONS.find((o) => o.id === durationFilter)?.label
+        : null;
+    const qualLabel =
+      qualityFilter !== 'any'
+        ? ADULT_QUALITY_OPTIONS.find((o) => o.id === qualityFilter)?.label
+        : null;
 
-          <View style={styles.catGroupGrid}>
-            {ADULT_CATEGORY_GROUPS.map((cat) => {
-              const active = selectedCategory.id === cat.id && !effectiveVideoQuery;
-              return (
-                <Pressable
-                  key={cat.id}
-                  onPress={() => {
-                    setQuery('');
-                    setSelectedProvider(null);
-                    setSelectedCategory(cat);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Category ${cat.label}`}
-                  accessibilityState={{ selected: active }}
-                  style={[styles.catChip, active && styles.catChipActive]}
-                >
-                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
-                    {cat.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            {/* A granular pick from Browse All has no group chip to light up;
-                surface it as its own active chip so the current filter is
-                never invisible. Tapping it reopens Browse All. */}
-            {!ADULT_CATEGORY_GROUPS.some((g) => g.id === selectedCategory.id) ? (
+    return (
+      <View style={styles.compactStripWrap}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.compactStripRow}
+        >
+          {selectedProvider ? (
+            <Pressable
+              onPress={() => setSelectedProvider(null)}
+              accessibilityRole="button"
+              accessibilityLabel={`Clear studio filter ${selectedProvider.label}`}
+              style={styles.activeFilterPill}
+            >
+              <Text size="xs" bold className="text-white">
+                {selectedProvider.label}
+              </Text>
+              <X size={12} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+          {sortLabel ? (
+            <Pressable
+              onPress={() => setSortOrder('latest')}
+              accessibilityRole="button"
+              style={styles.activeFilterPill}
+            >
+              <Text size="xs" bold className="text-white">
+                {sortLabel}
+              </Text>
+              <X size={12} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+          {durLabel ? (
+            <Pressable
+              onPress={() => setDurationFilter('any')}
+              accessibilityRole="button"
+              style={styles.activeFilterPill}
+            >
+              <Text size="xs" bold className="text-white">
+                {durLabel}
+              </Text>
+              <X size={12} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+          {qualLabel ? (
+            <Pressable
+              onPress={() => setQualityFilter('any')}
+              accessibilityRole="button"
+              style={styles.activeFilterPill}
+            >
+              <Text size="xs" bold className="text-white">
+                {qualLabel}
+              </Text>
+              <X size={12} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+
+          {ADULT_CATEGORY_GROUPS.map((cat) => {
+            const active = selectedCategory.id === cat.id;
+            return (
               <Pressable
-                onPress={() => setAllCategoriesOpen(true)}
+                key={cat.id}
+                onPress={() => setSelectedCategory(cat)}
                 accessibilityRole="button"
-                accessibilityLabel={`Category ${selectedCategory.label}, from Browse All`}
-                accessibilityState={{ selected: !effectiveVideoQuery }}
-                style={[styles.catChip, !effectiveVideoQuery && styles.catChipActive]}
+                accessibilityLabel={`Category ${cat.label}`}
+                accessibilityState={{ selected: active }}
+                style={[styles.catChip, active && styles.catChipActive]}
               >
-                <Text
-                  size="xs"
-                  bold
-                  style={{ color: !effectiveVideoQuery ? '#FFFFFF' : '#D1D5DB' }}
-                >
-                  {selectedCategory.label}
+                <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                  {cat.label}
                 </Text>
               </Pressable>
-            ) : null}
-          </View>
-        </View>
+            );
+          })}
 
-        <View style={styles.sectionBlock}>
-          <Text size="2xs" bold style={styles.sectionLabel}>
-            PROVIDERS
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.spaciousChipRow}
-          >
+          {!ADULT_CATEGORY_GROUPS.some((g) => g.id === selectedCategory.id) ? (
             <Pressable
-              onPress={() => {
-                setQuery('');
-                setSelectedProvider(null);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="All providers"
-              accessibilityState={{ selected: !selectedProvider && !query.trim() }}
-              style={[
-                styles.sortChip,
-                !selectedProvider && !query.trim() && styles.catChipActive,
-              ]}
+              onPress={() => setAllCategoriesOpen(true)}
+              style={[styles.catChip, styles.catChipActive]}
             >
-              <Text
-                size="xs"
-                bold
-                style={{ color: !selectedProvider && !query.trim() ? '#FFFFFF' : '#9CA3AF' }}
-              >
-                All
+              <Text size="xs" bold className="text-white">
+                {selectedCategory.label}
               </Text>
             </Pressable>
-            {ADULT_PROVIDERS.map((provider) => {
-              const active = selectedProvider?.id === provider.id && !query.trim();
-              return (
-                <Pressable
-                  key={provider.id}
-                  onPress={() => {
-                    setQuery('');
-                    setSelectedProvider(provider);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Provider ${provider.label}`}
-                  accessibilityState={{ selected: active }}
-                  style={[styles.sortChip, active && styles.catChipActive]}
-                >
-                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
-                    {provider.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
+          ) : null}
 
-        <View style={styles.sectionBlock}>
-          <Text size="2xs" bold style={styles.sectionLabel}>
-            SORT BY
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.spaciousChipRow}
+          <Pressable
+            onPress={() => setAllCategoriesOpen(true)}
+            style={styles.allCatsBtn}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Open filters and all ${ADULT_CATEGORIES.length} categories`}
           >
-            {ADULT_SORT_OPTIONS.map((opt) => {
-              const active = sortOrder === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setSortOrder(opt.id)}
-                  style={[styles.sortChip, active && styles.sortChipActive]}
-                >
-                  <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
+            <Grid size={12} color="#E50914" />
+            <Text size="2xs" bold style={{ color: '#E50914' }}>
+              All ({ADULT_CATEGORIES.length})
+            </Text>
+          </Pressable>
+        </ScrollView>
       </View>
-    ),
-    [sortOrder, selectedCategory, selectedProvider, query, effectiveVideoQuery],
-  );
+    );
+  }, [sortOrder, durationFilter, qualityFilter, selectedCategory, selectedProvider]);
 
-  // One-line summary always visible; expandable full per-source list
-  // (no truncation) plus Retry / Share diagnostics (redacted).
+  // Developer diagnostics stay hidden behind Vault Settings -> Show source diagnostics.
   const renderDiagnosticsPanel = (
     diagnostics: VipExtraDiagnostics | null,
     errors: string[],
@@ -1052,6 +1023,7 @@ export const AdultVaultScreen = ({
     setExpanded: (next: boolean) => void,
     onRetry: () => void,
   ) => {
+    if (!showDiagnostics) return null;
     if (!diagnostics && errors.length === 0) return null;
     return (
       <View style={{ marginTop: 8, gap: 6 }}>
@@ -1116,7 +1088,7 @@ export const AdultVaultScreen = ({
     onRetry: () => void,
   ) => (
     <View style={{ alignItems: 'center', marginTop: 12, gap: 8 }}>
-      {diagnostics ? (
+      {showDiagnostics && diagnostics ? (
         <Text size="2xs" style={{ color: '#9CA3AF', textAlign: 'center', lineHeight: 16 }}>
           {diagnostics.summary}
         </Text>
@@ -1130,7 +1102,7 @@ export const AdultVaultScreen = ({
             Retry
           </Text>
         </Pressable>
-        {diagnostics ? (
+        {showDiagnostics && diagnostics ? (
           <Pressable onPress={() => shareVipDiagnostics(diagnostics)} style={styles.tabPill}>
             <Text size="xs" bold style={{ color: '#9CA3AF' }}>
               Share diagnostics
@@ -1164,109 +1136,115 @@ export const AdultVaultScreen = ({
   }
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top + 8 }]}>
+    <View style={[styles.container, { paddingTop: insets.top + 6 }]}>
       <HStack className="items-center justify-between px-4 pb-2">
-        <HStack space="sm" className="items-center">
-          <Pressable onPress={() => navigation.goBack()} hitSlop={12} style={styles.backBtn}>
-            <ArrowLeft size={20} color="#FFFFFF" />
+        <HStack space="sm" className="items-center" style={{ flex: 1 }}>
+          <Pressable onPress={() => navigation.goBack()} hitSlop={10} style={styles.backBtn}>
+            <ArrowLeft size={19} color="#FFFFFF" />
           </Pressable>
-          <VStack>
-            <HStack space="xs" className="items-center">
-              <Text size="lg" bold className="text-white">
-                VIP Vault
+          <HStack space="xs" className="items-center" style={{ flex: 1 }}>
+            <Text size="lg" bold className="text-white" numberOfLines={1}>
+              VIP Vault
+            </Text>
+            <View style={styles.badge}>
+              <Text size="2xs" bold style={{ color: '#E50914' }}>
+                VIP
               </Text>
-              <View style={styles.badge}>
-                <Text size="2xs" bold style={{ color: '#E50914' }}>
-                  VIP
-                </Text>
-              </View>
-            </HStack>
-            {vipKey ? (
-              <Text size="2xs" style={{ color: '#9CA3AF', maxWidth: 200 }}>
-                VIP Key: {vipKey}
-              </Text>
-            ) : null}
+            </View>
             {expiresAt ? (
-              <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                Expires {new Date(expiresAt).toLocaleDateString()}
+              <Text size="2xs" numberOfLines={1} style={{ color: '#6B7280', marginLeft: 4 }}>
+                · Exp {new Date(expiresAt).toLocaleDateString()}
               </Text>
             ) : null}
-          </VStack>
+          </HStack>
         </HStack>
 
-        <HStack space="xs" className="items-center" style={{ position: 'absolute', right: 16, top: 12 }}>
-          <Pressable onPress={() => setTermsOpen(true)} hitSlop={8} style={styles.topRightIconBtn}>
-            <ShieldCheck size={14} color="#34D399" />
+        <HStack space="xs" className="items-center">
+          <Pressable
+            onPress={() => setTermsOpen(true)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="VIP privacy and terms"
+            style={styles.topRightIconBtn}
+          >
+            <ShieldCheck size={15} color="#34D399" />
           </Pressable>
-          <Pressable hitSlop={8} style={styles.topRightIconBtn}>
-            <Key size={14} color="#FBBF24" />
+          <Pressable
+            onPress={() => setSettingsOpen(true)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="VIP vault settings"
+            style={styles.topRightIconBtn}
+          >
+            <Settings size={15} color="#E5E7EB" />
           </Pressable>
         </HStack>
       </HStack>
 
-      <View style={styles.lockPrefCard}>
-        <VStack style={{ flex: 1, paddingRight: 12 }}>
-          <Text size="xs" bold className="text-white">
-            Ask VIP Key Every Time
-          </Text>
-          <Text size="2xs" style={{ color: '#9CA3AF' }}>
-            {requireKeyEachTime
-              ? 'Locked: key required each time you enter.'
-              : 'Unlocked: opens directly while your VIP pass is active.'}
-          </Text>
-        </VStack>
-        <Switch
-          value={requireKeyEachTime}
-          onValueChange={(v) => void handleToggleRequireKey(v)}
-          trackColor={{ false: '#374151', true: '#E50914' }}
-          thumbColor="#FFFFFF"
-        />
-      </View>
-
-      <View style={styles.searchWrap}>
-        <Search size={16} color="#9CA3AF" />
-        <TextInput
-          value={query}
-          onChangeText={(text) => {
-            setQuery(text);
-            if (text.trim()) setSelectedProvider(null);
-          }}
-          placeholder="Search VIP catalog…"
-          placeholderTextColor="#6B7280"
-          style={styles.searchInput}
-          autoCorrect={false}
-        />
-        {query ? (
-          <Pressable onPress={() => setQuery('')} hitSlop={10}>
-            <X size={16} color="#9CA3AF" />
-          </Pressable>
-        ) : (
+      <HStack space="xs" className="items-center px-4" style={{ marginBottom: 4 }}>
+        <View style={[styles.searchWrap, { flex: 1, marginHorizontal: 0, marginTop: 0 }]}>
+          <Search size={15} color="#9CA3AF" />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Search titles, studios, tags…"
+            placeholderTextColor="#6B7280"
+            style={styles.searchInput}
+            autoCorrect={false}
+          />
+          {query ? (
+            <Pressable onPress={() => setQuery('')} hitSlop={10}>
+              <X size={15} color="#9CA3AF" />
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => void handleRefreshActiveSection()}
+              disabled={activeRefreshing}
+              hitSlop={10}
+              style={styles.searchRefreshBtn}
+            >
+              <RefreshCw size={15} color={activeRefreshing ? '#9CA3AF' : '#E50914'} />
+            </Pressable>
+          )}
+        </View>
+        {tab === 'videos' ? (
           <Pressable
-            onPress={() => void handleRefreshActiveSection()}
-            disabled={activeRefreshing}
-            hitSlop={10}
-            style={styles.searchRefreshBtn}
+            onPress={() => setAllCategoriesOpen(true)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Open filters and sort options"
+            style={[
+              styles.filterActionBtn,
+              activeFilterCount > 0 && styles.filterActionBtnActive,
+            ]}
           >
-            <RefreshCw size={16} color={activeRefreshing ? '#9CA3AF' : '#E50914'} />
+            <SlidersHorizontal size={16} color={activeFilterCount > 0 ? '#FFFFFF' : '#E5E7EB'} />
+            {activeFilterCount > 0 ? (
+              <View style={styles.filterCountBadge}>
+                <Text size="2xs" bold className="text-white">
+                  {activeFilterCount}
+                </Text>
+              </View>
+            ) : null}
           </Pressable>
-        )}
-      </View>
+        ) : null}
+      </HStack>
 
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        style={{ maxHeight: 54 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8, alignItems: 'center' }}
+        style={{ maxHeight: 48 }}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 8, gap: 8, alignItems: 'center' }}
       >
         {(
           [
             ['videos', 'Explore'],
             ['favorites', `Favorites (${favorites.length})`],
             ['streams', streamsTitle],
-            ['telegram', `Telegram (${telegramItems.length})`],
-            ['terabox', `Terabox (${teraboxItems.length})`],
+            ['telegram', `Telegram${telegramItems.length ? ` (${telegramItems.length})` : ''}`],
+            ['terabox', `Terabox${teraboxItems.length ? ` (${teraboxItems.length})` : ''}`],
             ['downloads', `Downloads (${downloads.length})`],
-            ['hentai', 'Hentai 18+'],
+            ['hentai', 'Anime 18+'],
           ] as [VaultTab, string][]
         ).map(([key, label]) => {
           const active = tab === key;
@@ -1287,8 +1265,6 @@ export const AdultVaultScreen = ({
           );
         })}
       </ScrollView>
-
-
 
       {actionNotice ? (
         <View style={styles.noticeBanner}>
@@ -1329,7 +1305,7 @@ export const AdultVaultScreen = ({
             </View>
           ) : (
             <FlatList
-              key={`grid-${cols}-${isFocused ? 'focused' : 'idle'}`}
+              key={`grid-${cols}`}
               data={displayedVideos}
               keyExtractor={(item) => item.id}
               numColumns={cols}
@@ -1374,20 +1350,34 @@ export const AdultVaultScreen = ({
               ListEmptyComponent={
                 <View style={styles.emptyBox}>
                   <Text size="sm" style={{ color: '#9CA3AF', textAlign: 'center' }}>
-                    {query.trim()
-                      ? 'No videos matched your search.'
-                      : 'No videos returned by the catalog'}
+                    {durationFilter !== 'any' || qualityFilter !== 'any'
+                      ? 'No videos on this page matched your duration/quality filter.'
+                      : query.trim()
+                        ? 'No videos matched your search.'
+                        : 'No videos returned by the catalog'}
                   </Text>
-                  {!query.trim() ? (
-                    <Pressable
-                      onPress={() => retryExplore()}
-                      style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
-                    >
-                      <Text size="xs" bold className="text-white">
-                        Retry
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                  <HStack space="sm" className="items-center mt-3">
+                    {activeFilterCount > 0 ? (
+                      <Pressable
+                        onPress={clearExploreFilters}
+                        style={[styles.tabPill, styles.tabPillActive]}
+                      >
+                        <Text size="xs" bold className="text-white">
+                          Clear filters
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {!query.trim() ? (
+                      <Pressable
+                        onPress={() => retryExplore()}
+                        style={styles.tabPill}
+                      >
+                        <Text size="xs" bold className="text-white">
+                          Retry
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </HStack>
                 </View>
               }
               ListFooterComponent={
@@ -1414,7 +1404,7 @@ export const AdultVaultScreen = ({
         </View>
       ) : tab === 'favorites' ? (
         <FlatList
-          key={`fav-grid-${cols}-${isFocused ? 'focused' : 'idle'}`}
+          key={`fav-grid-${cols}`}
           data={displayedFavorites}
           keyExtractor={(item) => item.id}
           numColumns={cols}
@@ -1569,8 +1559,8 @@ export const AdultVaultScreen = ({
                     'telegram',
                     query,
                     telegramChannels.length === 0
-                      ? 'Add a public channel above to load its video posts. Admin-configured channels appear automatically.'
-                      : 'Use Refresh to pull fresh posts, or try another public channel.',
+                      ? 'No Telegram channels configured right now. Tap Refresh to check again.'
+                      : 'Use Refresh to pull fresh posts from configured channels.',
                   )}
                 </Text>
                 {renderEmptyDiagnosticsActions(telegramDiagnostics, () =>
@@ -1675,7 +1665,7 @@ export const AdultVaultScreen = ({
                   {[
                     'Terabox',
                     item.sizeBytes ? formatBytes(item.sizeBytes) : null,
-                    item.surl ? shortTeraboxLink(`https://www.terabox.com/s/1${item.surl}`) : null,
+                    item.surl ? maskTeraboxSurl(item.surl) : null,
                   ]
                     .filter(Boolean)
                     .join(' · ')}
@@ -1687,7 +1677,7 @@ export const AdultVaultScreen = ({
         />
       ) : (
         <FlatList
-          data={downloads}
+          data={displayedDownloads}
           keyExtractor={(item) => item.id}
           contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
           ListEmptyComponent={
@@ -1743,36 +1733,156 @@ export const AdultVaultScreen = ({
         />
       )}
 
-      {/* All Categories Picker Modal */}
+      {/* Filter & Sort Modal (Categories, Studios, Sort, Duration, Quality) */}
       <Modal
         visible={allCategoriesOpen}
         transparent
-        animationType="fade"
+        animationType="slide"
         onRequestClose={() => setAllCategoriesOpen(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: '78%' }]}>
+          <View style={[styles.modalCard, { maxHeight: '86%', width: '100%', maxWidth: 520 }]}>
             <HStack className="items-center justify-between mb-3">
-              <Text size="md" bold className="text-white">
-                Browse Categories
-              </Text>
+              <HStack space="xs" className="items-center">
+                <SlidersHorizontal size={16} color="#E50914" />
+                <Text size="md" bold className="text-white">
+                  Filters & Sort
+                </Text>
+                {activeFilterCount > 0 ? (
+                  <View style={styles.badge}>
+                    <Text size="2xs" bold style={{ color: '#E50914' }}>
+                      {activeFilterCount} active
+                    </Text>
+                  </View>
+                ) : null}
+              </HStack>
               <Pressable onPress={() => setAllCategoriesOpen(false)} hitSlop={10}>
                 <X size={20} color="#9CA3AF" />
               </Pressable>
             </HStack>
+
+            <View style={[styles.searchWrap, { marginHorizontal: 0, marginBottom: 12, height: 38 }]}>
+              <Search size={14} color="#9CA3AF" />
+              <TextInput
+                value={filterSearch}
+                onChangeText={setFilterSearch}
+                placeholder="Filter categories or studios…"
+                placeholderTextColor="#6B7280"
+                style={styles.searchInput}
+                autoCorrect={false}
+              />
+              {filterSearch ? (
+                <Pressable onPress={() => setFilterSearch('')} hitSlop={8}>
+                  <X size={14} color="#9CA3AF" />
+                </Pressable>
+              ) : null}
+            </View>
+
             <ScrollView showsVerticalScrollIndicator={false}>
+              <Text size="2xs" bold style={styles.sectionLabel}>
+                SORT BY
+              </Text>
               <View style={styles.catGrid}>
-                {ADULT_CATEGORIES.map((cat) => {
-                  const active = selectedCategory.id === cat.id && !effectiveVideoQuery;
+                {ADULT_SORT_OPTIONS.map((opt) => {
+                  const active = sortOrder === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => setSortOrder(opt.id)}
+                      style={[styles.catGridPill, active && styles.catChipActive]}
+                    >
+                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+                DURATION
+              </Text>
+              <View style={styles.catGrid}>
+                {ADULT_DURATION_OPTIONS.map((opt) => {
+                  const active = durationFilter === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => setDurationFilter(opt.id)}
+                      style={[styles.catGridPill, active && styles.catChipActive]}
+                    >
+                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+                QUALITY
+              </Text>
+              <View style={styles.catGrid}>
+                {ADULT_QUALITY_OPTIONS.map((opt) => {
+                  const active = qualityFilter === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => setQualityFilter(opt.id)}
+                      style={[styles.catGridPill, active && styles.catChipActive]}
+                    >
+                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+                STUDIOS & PROVIDERS ({ADULT_PROVIDERS.length})
+              </Text>
+              <View style={styles.catGrid}>
+                <Pressable
+                  onPress={() => setSelectedProvider(null)}
+                  style={[styles.catGridPill, !selectedProvider && styles.catChipActive]}
+                >
+                  <Text size="xs" bold style={{ color: !selectedProvider ? '#FFFFFF' : '#D1D5DB' }}>
+                    All Studios
+                  </Text>
+                </Pressable>
+                {ADULT_PROVIDERS.filter((p) => {
+                  const f = filterSearch.trim().toLowerCase();
+                  return !f || p.label.toLowerCase().includes(f);
+                }).map((provider) => {
+                  const active = selectedProvider?.id === provider.id;
+                  return (
+                    <Pressable
+                      key={provider.id}
+                      onPress={() => setSelectedProvider(active ? null : provider)}
+                      style={[styles.catGridPill, active && styles.catChipActive]}
+                    >
+                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#E5E7EB' }}>
+                        {provider.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+                CATEGORIES ({ADULT_CATEGORIES.length})
+              </Text>
+              <View style={[styles.catGrid, { paddingBottom: 12 }]}>
+                {ADULT_CATEGORIES.filter((c) => {
+                  const f = filterSearch.trim().toLowerCase();
+                  return !f || c.label.toLowerCase().includes(f);
+                }).map((cat) => {
+                  const active = selectedCategory.id === cat.id;
                   return (
                     <Pressable
                       key={cat.id}
-                      onPress={() => {
-                        setQuery('');
-                        setSelectedProvider(null);
-                        setSelectedCategory(cat);
-                        setAllCategoriesOpen(false);
-                      }}
+                      onPress={() => setSelectedCategory(cat)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
                       <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#E5E7EB' }}>
@@ -1783,6 +1893,122 @@ export const AdultVaultScreen = ({
                 })}
               </View>
             </ScrollView>
+
+            <HStack space="sm" className="mt-3 pt-3" style={{ borderTopWidth: 1, borderTopColor: '#23232D' }}>
+              <Pressable
+                onPress={clearExploreFilters}
+                style={[styles.tabPill, { flex: 1, alignItems: 'center' }]}
+              >
+                <Text size="xs" bold style={{ color: '#D1D5DB' }}>
+                  Reset
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setAllCategoriesOpen(false)}
+                style={[styles.tabPill, styles.tabPillActive, { flex: 1, alignItems: 'center' }]}
+              >
+                <Text size="xs" bold className="text-white">
+                  Apply
+                </Text>
+              </Pressable>
+            </HStack>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Vault Settings Modal */}
+      <Modal
+        visible={settingsOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSettingsOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <HStack className="items-center justify-between mb-4">
+              <HStack space="xs" className="items-center">
+                <Settings size={17} color="#E50914" />
+                <Text size="md" bold className="text-white">
+                  Vault Settings
+                </Text>
+              </HStack>
+              <Pressable onPress={() => setSettingsOpen(false)} hitSlop={10}>
+                <X size={20} color="#9CA3AF" />
+              </Pressable>
+            </HStack>
+
+            <VStack space="md">
+              <View style={styles.settingsRowCard}>
+                <VStack style={{ flex: 1, paddingRight: 12 }}>
+                  <Text size="xs" bold className="text-white">
+                    Ask VIP Key Every Time
+                  </Text>
+                  <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 2 }}>
+                    {requireKeyEachTime
+                      ? 'Locked: key required each time you enter.'
+                      : 'Unlocked: opens directly while your VIP pass is active.'}
+                  </Text>
+                </VStack>
+                <Switch
+                  value={requireKeyEachTime}
+                  onValueChange={(v) => void handleToggleRequireKey(v)}
+                  trackColor={{ false: '#374151', true: '#E50914' }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+
+              <View style={styles.settingsRowCard}>
+                <VStack style={{ flex: 1, paddingRight: 12 }}>
+                  <Text size="xs" bold className="text-white">
+                    Show Source Diagnostics
+                  </Text>
+                  <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 2 }}>
+                    Display technical status details on Telegram and Terabox tabs.
+                  </Text>
+                </VStack>
+                <Switch
+                  value={showDiagnostics}
+                  onValueChange={setShowDiagnostics}
+                  trackColor={{ false: '#374151', true: '#E50914' }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+
+              {vipKey || expiresAt ? (
+                <View style={styles.settingsRowCard}>
+                  <VStack style={{ gap: 2 }}>
+                    <Text size="xs" bold className="text-white">
+                      Active Pass
+                    </Text>
+                    {vipKey ? (
+                      <Text size="2xs" style={{ color: '#9CA3AF' }}>
+                        Key: {maskVipKey(vipKey)}
+                      </Text>
+                    ) : null}
+                    {expiresAt ? (
+                      <Text size="2xs" style={{ color: '#9CA3AF' }}>
+                        Expires {new Date(expiresAt).toLocaleDateString()}
+                      </Text>
+                    ) : null}
+                  </VStack>
+                </View>
+              ) : null}
+
+              <Pressable
+                onPress={() => {
+                  setSettingsOpen(false);
+                  setTermsOpen(true);
+                }}
+                style={styles.qualityRow}
+              >
+                <HStack space="xs" className="items-center">
+                  <ShieldCheck size={16} color="#34D399" />
+                  <Text size="xs" bold className="text-white">
+                    VIP Privacy & Terms
+                  </Text>
+                </HStack>
+              </Pressable>
+            </VStack>
           </View>
         </View>
       </Modal>
@@ -1906,31 +2132,55 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     borderRadius: 6,
   },
-  privacyBtn: {
+  compactStripWrap: {
+    paddingTop: 2,
+    paddingBottom: 10,
+  },
+  compactStripRow: {
+    gap: 8,
+    alignItems: 'center',
+    paddingRight: 8,
+  },
+  activeFilterPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: 'rgba(52,211,153,0.12)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#E50914',
     borderWidth: 1,
-    borderColor: 'rgba(52,211,153,0.35)',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
+    borderColor: '#E50914',
   },
-  lockBtn: {
-    flexDirection: 'row',
+  filterActionBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: '#16161D',
+    borderWidth: 1,
+    borderColor: '#262632',
     alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
+    justifyContent: 'center',
   },
-  lockPrefCard: {
-    marginHorizontal: 16,
-    marginBottom: 8,
+  filterActionBtnActive: {
+    backgroundColor: 'rgba(229,9,20,0.22)',
+    borderColor: '#E50914',
+  },
+  filterCountBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: '#E50914',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  settingsRowCard: {
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 10,
     borderRadius: 12,
     backgroundColor: '#14141A',
     borderWidth: 1,

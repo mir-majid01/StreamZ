@@ -371,7 +371,7 @@ describe('PlayerScreen wiring for explicit dubs, failover and position', () => {
     expect(screen).toContain('explicitDubAttemptRef.current = null;');
     expect(screen).toContain('explicitDubAttemptRef.current = id;');
     expect(screen).toContain('if (!opts?.failover) {');
-    expect(screen).toContain('{ failover: true }');
+    expect(screen).toContain('failover: true');
     expect(screen).toContain('handleSelectStreamflixSource(next.id, resumeFromSeconds, {');
   });
 

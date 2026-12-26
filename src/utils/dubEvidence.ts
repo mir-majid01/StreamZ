@@ -150,7 +150,17 @@ export const selectDubDiscoveryCandidates = <
   },
 >(
   sources: readonly T[],
+  opts?: { forceProbe?: boolean },
 ): T[] => {
+  const forceProbe = opts?.forceProbe === true;
+  if (forceProbe) {
+    return sources.filter(
+      (s) =>
+        Boolean(s.language?.trim()) ||
+        Boolean(s.alternateSources?.length) ||
+        (Boolean(s.uri) && s.kind === "hls"),
+    );
+  }
   const declared = sources.filter(
     (s) =>
       !s.skipDubProbe &&
@@ -211,17 +221,28 @@ export interface DubRow {
 export const buildDubRows = (
   sources: readonly DubEvidenceSource[],
   activeSourceId?: string | null,
+  activeAudioLanguageCode?: string | null,
 ): { available: DubRow[]; nowPlayingClaim: DubRow | null } => {
+  const activeLangNorm = normalizeLanguageTag(activeAudioLanguageCode);
   const available: DubRow[] = [];
   let nowPlayingClaim: DubRow | null = null;
   for (const source of sources) {
     if (!isAlive(source)) continue;
-    const active = source.id === activeSourceId;
+    const isActiveSource = source.id === activeSourceId;
     const name = source.name ?? source.id;
     const provenOptions = (source.dubOptions ?? []).filter((o) =>
       normalizeLanguageTag(o.languageCode),
     );
     const provenCodes = provenCodesOf(source);
+    const totalProvenCount = new Set([
+      ...provenOptions.map((o) => normalizeLanguageTag(o.languageCode) as string),
+      ...provenCodes,
+    ]).size;
+    const isRowActive = (code: string): boolean => {
+      if (!isActiveSource) return false;
+      if (activeLangNorm) return code === activeLangNorm;
+      return totalProvenCount <= 1;
+    };
     for (const option of provenOptions) {
       const code = normalizeLanguageTag(option.languageCode) as string;
       available.push({
@@ -233,7 +254,7 @@ export const buildDubRows = (
         claimed: false,
         languageProven: true,
         isDefault: option.isDefault,
-        active,
+        active: isRowActive(code),
       });
     }
     // Proven codes without rendition detail (e.g. Tooniboy's verified
@@ -252,7 +273,7 @@ export const buildDubRows = (
         languageCode: code,
         claimed: false,
         languageProven: true,
-        active,
+        active: isRowActive(code),
       });
     }
     const claimedCode = normalizeLanguageTag(source.language);
@@ -265,9 +286,9 @@ export const buildDubRows = (
         languageCode: claimedCode,
         claimed: true,
         languageProven: false,
-        active,
+        active: isActiveSource,
       };
-      if (active) {
+      if (isActiveSource) {
         nowPlayingClaim = row;
       } else if (!source.languageContradicted) {
         // Contradicted claims (renditions seen, claim absent) are not

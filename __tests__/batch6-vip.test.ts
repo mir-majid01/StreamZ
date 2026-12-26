@@ -85,13 +85,13 @@ describe('batch6 VIP extras', () => {
     expect(rows.map((r) => r.fs_id)).toEqual(['1', '2', '3', '4']);
   });
 
-  it('merged Explore extras route to openExtraDetail, not catalog detail', () => {
+  it('Telegram and Terabox items live in dedicated tabs and route to openExtraDetail', () => {
     const src = fs.readFileSync(
       path.join(process.cwd(), 'src/screens/AdultVaultScreen.tsx'),
       'utf8',
     );
-    expect(src).toContain('extraById');
-    expect(src).toContain('extra ? openExtraDetail(extra) : openVideoDetail(item)');
+    expect(src).toContain('onPress={() => openExtraDetail(item)}');
+    expect(src).not.toContain('extraItemToVideoItem');
     expect(src).toContain('vipEmptyStateText(');
     expect(src).toContain('sources.configError');
   });

@@ -97,33 +97,15 @@ describe('AdultCatalogService', () => {
       page: 1,
     });
 
-    expect(requested).toEqual(
-      expect.arrayContaining([
-        'hentai',
-        '3d hentai',
-        'hentai animation',
-        'anime hentai',
-        'hentai parody',
-        'cartoon hentai',
-        'sfm hentai',
-        'blender hentai',
-        'hentai cosplay',
-        'cosplay hentai',
-        'cosplay adult',
-        'anime cosplay',
-        'pov hentai',
-        'hentai pov',
-        'vr hentai',
-        'first person hentai',
-        'hentai uncensored',
-        'uncensored hentai',
-        'hentai english sub',
-        'hentai rule 34',
-        'anime porn',
-        'animated adult',
-      ]),
-    );
-    expect(requested.length).toBeGreaterThanOrEqual(6);
+    expect(requested).toEqual([
+      'hentai',
+      '3d hentai',
+      'anime hentai',
+      'hentai uncensored',
+      'hentai english sub',
+      'hentai cosplay',
+    ]);
+    expect(requested).toHaveLength(6);
     // First round is one item from each distinct feed, in request order.
     expect(res.items.slice(0, requested.length).map((item) => item.id)).toEqual(
       requested.map((q) => `${q}-one`),
@@ -437,26 +419,21 @@ describe('VIP vault explore/streams error states (source guards)', () => {
     expect(screen).toContain("'No videos returned by the catalog'");
   });
 
-  it('grouped category chips lead the VIP entry screen, Browse All kept', () => {
+  it('grouped category chips stay on Explore with Filters & Sort modal kept', () => {
     const screen = read('src/screens/AdultVaultScreen.tsx');
     // VIP opens on the Explore ('videos') tab with a group selected.
     expect(screen).toContain("useState<VaultTab>('videos')");
     expect(screen).toContain('useState(ADULT_CATEGORY_GROUPS[0])');
-    // Categories render before SORT BY in the feed header (they used to sit
-    // below it in a sideways-scrolling row, so the grouping was invisible
-    // on entry), and wrap so every group shows at once.
+    // Compact single-line strip shows grouped chips + active filter pills + All (25).
     const header = screen.slice(screen.indexOf('const feedHeader'));
-    expect(header.indexOf('CATEGORIES')).toBeGreaterThan(-1);
-    expect(header.indexOf('CATEGORIES')).toBeLessThan(header.indexOf('SORT BY'));
     expect(header).toContain('ADULT_CATEGORY_GROUPS.map');
-    expect(header).toContain('styles.catGroupGrid');
-    expect(screen).toMatch(/catGroupGrid:\s*\{[^}]*flexWrap: 'wrap'/);
-    // Granular Browse All stays, and a granular pick surfaces as a chip.
-    expect(header).toContain('Browse All ({ADULT_CATEGORIES.length})');
-    expect(screen).toContain('{ADULT_CATEGORIES.map((cat) => {');
+    expect(header).toContain('All ({ADULT_CATEGORIES.length})');
     expect(header).toContain(
       '!ADULT_CATEGORY_GROUPS.some((g) => g.id === selectedCategory.id)',
     );
+    // Full sort, duration, quality, provider, and granular category pickers live in the modal.
+    expect(screen).toContain('Filters & Sort');
+    expect(screen).toContain('ADULT_CATEGORIES.filter');
   });
 
   it('streams tab distinguishes load error from not-configured', () => {

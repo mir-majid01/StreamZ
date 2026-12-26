@@ -1797,6 +1797,9 @@ export const PlayerScreen = ({
     ) => {
       if (opts?.persist) setActive(id);
       setSessionServerId(id);
+      if (opts?.reason !== 'user_source_switch') {
+        setSessionAudioLanguage(null);
+      }
       listedCacheRef.current = null;
       triedStreamflixIdsRef.current = new Set();
       setTriedStreamflixIds(new Set());
@@ -2088,10 +2091,18 @@ export const PlayerScreen = ({
   const [fallbackDubSources, setFallbackDubSources] = useState<
     StreamflixSource[]
   >([]);
+  const fallbackDubSourcesRef = useRef(fallbackDubSources);
+  fallbackDubSourcesRef.current = fallbackDubSources;
   // Alive (probe ok/uncertain) — tappable, not language proof.
   const [verifiedDubIds, setVerifiedDubIds] = useState<Set<string>>(
     () => new Set(),
   );
+  // Tracks sources actually checked by probeLanguageDubs (distinct from
+  // handlePlaybackConfirmed marking a playing source alive).
+  const probedDubIdsRef = useRef<Set<string>>(new Set());
+  // Monotonic bump so re-selecting an already-preferred source id still
+  // re-triggers the resolver effect.
+  const [sourceSwitchNonce, setSourceSwitchNonce] = useState(0);
   // Language-proven (stream-declared renditions/tracks) — the only set
   // ranking may award the primary-preference bonus to.
   const [languageProvenDubIds, setLanguageProvenDubIds] = useState<
@@ -2099,6 +2110,9 @@ export const PlayerScreen = ({
   >(() => new Set());
   const languageProvenDubIdsRef = useRef(languageProvenDubIds);
   languageProvenDubIdsRef.current = languageProvenDubIds;
+  const handleManualAudioLanguageChange = useCallback((lang: string | null) => {
+    setSessionAudioLanguage(lang);
+  }, []);
   const [dubsLoading, setDubsLoading] = useState(false);
   const explicitDubAttemptRef = useRef<string | null>(null);
   const dubValidationRef = useRef<{ id: string; token: number } | null>(null);
@@ -2938,25 +2952,34 @@ export const PlayerScreen = ({
             continue;
           }
 
+          const pickedLangNorm = normalizeLanguageTag(pickedLang);
+          const matchesPickedLang = (s: StreamflixSource) => {
+            if (!pickedLangNorm) return false;
+            if (normalizeLanguageTag(s.language) === pickedLangNorm) return true;
+            if (s.provenLanguageCodes?.some((c) => normalizeLanguageTag(c) === pickedLangNorm)) return true;
+            return Boolean(s.dubOptions?.some((o) => normalizeLanguageTag(o.languageCode) === pickedLangNorm));
+          };
+          const isExplicitTarget = preferredStreamflixSourceId === current.id;
           const isRequestedOrSameLangDub =
             Boolean(explicitDubAttemptRef.current) &&
-            (preferredStreamflixSourceId === current.id ||
-              (Boolean(pickedLang) &&
-                !isCatalogExtractor(current.extractor) &&
-                current.language?.trim().toLowerCase() === pickedLang));
+            (isExplicitTarget ||
+              (!isCatalogExtractor(current.extractor) && matchesPickedLang(current)));
 
           if (isRequestedOrSameLangDub) {
             const outcome = await tryCandidate(
               current,
-              budgetForExtractor(current.extractor, 1, RESOLVE_CANDIDATE_BUDGET_MS),
+              budgetForExtractor(
+                current.extractor,
+                1,
+                RESOLVE_CANDIDATE_BUDGET_MS,
+                isExplicitTarget,
+              ),
               true,
             );
             if (outcome === 'stop') return;
             const hasMoreSameLang =
-              Boolean(pickedLang) &&
-              order
-                .slice(cursor + 1)
-                .some((s) => s.language?.trim().toLowerCase() === pickedLang);
+              Boolean(pickedLangNorm) &&
+              order.slice(cursor + 1).some(matchesPickedLang);
             if (explicitDubAttemptRef.current && !hasMoreSameLang) {
               explicitDubAttemptRef.current = null;
               notifySelectedDubUnavailableRef.current(
@@ -3343,6 +3366,7 @@ export const PlayerScreen = ({
     stopForTotalDeadline,
     scraperDebugEnabled,
     resolutionRetryNonce,
+    sourceSwitchNonce,
   ]);
 
   const handleSelectStreamflixSource = useCallback(
@@ -3358,12 +3382,37 @@ export const PlayerScreen = ({
       const requestedLang = opts?.languageCode
         ? normalizeAudioLanguageCode(opts.languageCode)
         : undefined;
+      const isExplicitDub = !opts?.failover && Boolean(opts?.languageCode);
+
+      const commitDubIntent = () => {
+        if (isExplicitDub && requestedLang) {
+          // Apply immediately for both source ranking and the remounted PlayerCore
+          // before AudioSettingsProvider commits its async React state update.
+          wantedAudioLanguageRef.current = requestedLang;
+          setSessionAudioLanguage(requestedLang);
+          if (!privateVault) {
+            // Explicit dub pick remembers user INTENT for this title. It is
+            // never displayed as proof the language is in the stream — the
+            // drawer header/rows read evidence, not memory. Auto-played
+            // untagged sources remember nothing (no write on that path).
+            rememberTitleLanguage(item.media_type, item.id, requestedLang);
+          }
+        } else if (!opts?.failover && !opts?.languageCode) {
+          setSessionAudioLanguage(null);
+        }
+      };
 
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
+        commitDubIntent();
         if (!opts?.failover) {
           resetResolutionChain();
           seekRecoveryRef.current = null;
           resetTriedStreamflix();
+          // Keep the currently playing stream out of an explicit dub switch's
+          // fallback loop so a failed dub does not relaunch the exact same audio.
+          if (isExplicitDub && activeStreamflixSourceId && activeStreamflixSourceId !== id) {
+            markTriedStreamflix(activeStreamflixSourceId);
+          }
           StreamflixService.resetTransientCaches();
           explicitDubAttemptRef.current = id;
         }
@@ -3371,7 +3420,7 @@ export const PlayerScreen = ({
           const streamflixServerId =
             servers.find(isStreamflixServer)?.id ?? STREAMFLIX_SERVER_ID;
           const dubTargetKey = `${streamflixServerId}:${item.id}:${type}:${season ?? ''}:${episode ?? ''}`;
-          const fallbackPool = fallbackOverride ?? fallbackDubSources;
+          const fallbackPool = fallbackOverride ?? fallbackDubSourcesRef.current;
           if (fallbackPool.length > 0) {
             listedCacheRef.current = {
               key: dubTargetKey,
@@ -3382,6 +3431,7 @@ export const PlayerScreen = ({
           setSessionServerId(streamflixServerId);
         }
         setPreferredStreamflixSourceId(id);
+        setSourceSwitchNonce((n) => n + 1);
         resolvedRef.current = false;
         // Keep the current stream on screen until this source resolves (A3);
         // `playResolvedSource` then commits the replacement.
@@ -3398,31 +3448,14 @@ export const PlayerScreen = ({
         );
       };
 
-      const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
+      const pool = usingRestResolver ? streamflixSources : fallbackDubSourcesRef.current;
       const candidate = pool.find((s) => s.id === id);
-      // Only treat a pick as an explicit dub request when the caller asked for
-      // a specific language (Audio -> Available language dubs). Picking a
-      // source such as HDHub4u from Source -> Sources must switch through the
-      // normal non-destructive handoff instead of being blocked by its
-      // hardcoded default language claim.
-      const isExplicitDub = !opts?.failover && Boolean(opts?.languageCode);
-      if (isExplicitDub && requestedLang) {
-        // Apply immediately for both source ranking and the remounted PlayerCore
-        // before AudioSettingsProvider commits its async React state update.
-        wantedAudioLanguageRef.current = requestedLang;
-        setSessionAudioLanguage(requestedLang);
-        if (!privateVault) {
-          // Explicit dub pick remembers user INTENT for this title. It is
-          // never displayed as proof the language is in the stream — the
-          // drawer header/rows read evidence, not memory. Auto-played
-          // untagged sources remember nothing (no write on that path).
-          rememberTitleLanguage(item.media_type, item.id, requestedLang);
+
+      const validateAndSwitch = () => {
+        if (!candidate) {
+          switchToSource();
+          return;
         }
-      }
-      if (isExplicitDub && candidate && !verifiedDubIds.has(id)) {
-        // Validate the announced dub before unmounting the current playback:
-        // a dead or unverified entry must not turn into a full-screen loader
-        // followed by a stream that cannot deliver the promised language.
         if (dubValidationRef.current?.id === id) return;
         const token = dubValidationTokenRef.current + 1;
         dubValidationTokenRef.current = token;
@@ -3433,23 +3466,34 @@ export const PlayerScreen = ({
               [candidate],
               {
                 imdbId: imdbIdForListingRef.current,
+                forceProbe: true,
                 timeoutMs: isCatalogExtractor(candidate.extractor)
                   ? 12_000
                   : 6500,
               },
             );
             if (dubValidationTokenRef.current !== token) return;
+            for (const v of verified) probedDubIdsRef.current.add(v.id);
             const hit = verified.find((v) => v.id === id);
             const hasRequestedProven = Boolean(
               requestedLang && hit?.provenLanguageCodes?.includes(requestedLang),
             );
+            const provenMissesRequested = Boolean(
+              requestedLang &&
+                hit?.provenLanguageCodes &&
+                hit.provenLanguageCodes.length > 0 &&
+                !hasRequestedProven,
+            );
             // Refuse only on POSITIVE evidence: the probe answered for this
-            // source and found it dead, or its own renditions contradict the
-            // requested language. A probe that timed out / rate-limited / never
-            // answered for this id is NOT evidence of absence — switch anyway.
+            // source and found it dead, or its own renditions contradict or
+            // exclude the requested language. A probe that timed out /
+            // rate-limited / never answered for this id is NOT evidence of
+            // absence — switch anyway.
             if (
               hit &&
-              (!hit.uri || (hit.languageContradicted && !hasRequestedProven))
+              (!hit.uri ||
+                (hit.languageContradicted && !hasRequestedProven) ||
+                provenMissesRequested)
             ) {
               notifySelectedDubUnavailableRef.current('Kept the current audio.');
               return;
@@ -3489,7 +3533,7 @@ export const PlayerScreen = ({
               dubValidationRef.current = null;
               switchToSource();
             } else {
-              const mergedFallback = merge(fallbackDubSources);
+              const mergedFallback = merge(fallbackDubSourcesRef.current);
               setFallbackDubSources(mergedFallback);
               dubValidationRef.current = null;
               switchToSource(mergedFallback);
@@ -3512,6 +3556,22 @@ export const PlayerScreen = ({
             }
           }
         })();
+      };
+
+      if (isExplicitDub && candidate && !verifiedDubIds.has(id)) {
+        // Validate the announced dub before unmounting the current playback:
+        // a dead or unverified entry must not turn into a full-screen loader
+        // followed by a stream that cannot deliver the promised language.
+        validateAndSwitch();
+        return;
+      }
+      if (
+        isExplicitDub &&
+        candidate &&
+        !probedDubIdsRef.current.has(id) &&
+        !languageProvenDubIds.has(id)
+      ) {
+        validateAndSwitch();
         return;
       }
 
@@ -3523,14 +3583,15 @@ export const PlayerScreen = ({
       usingFlixquest,
       activeStreamflixSourceId,
       resetTriedStreamflix,
+      markTriedStreamflix,
       servers,
       item.id,
       type,
       season,
       episode,
-      fallbackDubSources,
       streamflixSources,
       verifiedDubIds,
+      languageProvenDubIds,
       privateVault,
       rememberTitleLanguage,
       item.media_type,
@@ -4442,13 +4503,26 @@ export const PlayerScreen = ({
         markTriedStreamflix(badId);
       }
       const pool = usingRestResolver ? streamflixSources : fallbackDubSources;
-      const norm = claimedLanguage.trim().toLowerCase();
-      const alt = pool.find(
+      const norm = normalizeLanguageTag(claimedLanguage);
+      const untried = pool.filter(
         (s) =>
           s.id !== badId &&
           !triedStreamflixIdsRef.current.has(s.id) &&
-          s.language?.trim().toLowerCase() === norm,
+          !s.languageContradicted,
       );
+      const alt =
+        (norm
+          ? untried.find(
+              (s) =>
+                s.provenLanguageCodes?.some(
+                  (c) => normalizeLanguageTag(c) === norm,
+                ) ||
+                s.dubOptions?.some(
+                  (o) => normalizeLanguageTag(o.languageCode) === norm,
+                ),
+            ) ??
+            untried.find((s) => normalizeLanguageTag(s.language) === norm)
+          : undefined) ?? undefined;
       reportPlaybackIssue(
         'dub_failure',
         alt
@@ -4460,7 +4534,10 @@ export const PlayerScreen = ({
         },
       );
       if (alt) {
-        handleSelectStreamflixSource(alt.id, resumeFrom, { failover: true });
+        handleSelectStreamflixSource(alt.id, resumeFrom, {
+          failover: true,
+          languageCode: norm ?? claimedLanguage,
+        });
         return;
       }
       toast.show({
@@ -4480,8 +4557,10 @@ export const PlayerScreen = ({
       isAnime,
       playingDownloaded,
       directPlayback,
+      usingRestResolver,
       activeStreamflixSourceId,
       streamflixSources,
+      fallbackDubSources,
       handleSelectStreamflixSource,
       triedStreamflixIdsRef,
       markTriedStreamflix,
@@ -4684,6 +4763,8 @@ export const PlayerScreen = ({
       setStreamflixSources([]);
       setFallbackDubSources([]);
       setVerifiedDubIds(new Set());
+      probedDubIdsRef.current.clear();
+      setSessionAudioLanguage(null);
       setSourceRanking([]);
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
@@ -4725,6 +4806,8 @@ export const PlayerScreen = ({
       setStreamflixSources([]);
       setFallbackDubSources([]);
       setVerifiedDubIds(new Set());
+      probedDubIdsRef.current.clear();
+      setSessionAudioLanguage(null);
       setSourceRanking([]);
       setActiveStreamflixSourceId(null);
       setExtractorSubtitles([]);
@@ -5212,6 +5295,7 @@ export const PlayerScreen = ({
         }
         privateVault={privateVault}
         preferredAudioLanguageOverride={sessionAudioLanguage}
+        onManualAudioLanguageChange={handleManualAudioLanguageChange}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}
         onPlayRecommendation={handlePlayRecommendation}

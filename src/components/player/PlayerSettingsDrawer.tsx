@@ -172,6 +172,8 @@ interface PlayerSettingsDrawerProps {
   onSelectAudio?: (index: number | null) => void;
   /** User's preferred audio language code for context in the Audio drawer. */
   preferredAudioLanguage?: string;
+  /** Currently active audio track language code so multi-audio dub rows only mark the playing language. */
+  activeAudioLanguageCode?: string | null;
   variants: Variant[];
   /** `null` means "Auto" (master ABR). */
   selectedVariantUri: string | null;
@@ -237,6 +239,7 @@ export const PlayerSettingsDrawer = ({
   selectedAudioIndex,
   onSelectAudio,
   preferredAudioLanguage,
+  activeAudioLanguageCode = null,
   variants,
   selectedVariantUri,
   onSelectQuality,
@@ -312,6 +315,7 @@ export const PlayerSettingsDrawer = ({
   const { available: dubRows, nowPlayingClaim } = buildDubRows(
     streamflixSources,
     activeStreamflixSourceId,
+    activeAudioLanguageCode,
   );
   const activeAudioTrack =
     selectedAudioIndex != null
@@ -527,7 +531,7 @@ export const PlayerSettingsDrawer = ({
                   label="Default"
                   hint="Player's choice"
                   active={selectedAudioIndex == null}
-                  hasTVPreferredFocus
+                  hasTVPreferredFocus={audioTracks.length <= 1}
                   onPress={() => {
                     onSelectAudio?.(null);
                     setActiveCategory(null);

@@ -184,26 +184,10 @@ const ADULT_CATEGORY_MULTI_FEEDS: Record<string, string[]> = {
   'hentai 18+': [
     'hentai',
     '3d hentai',
-    'hentai animation',
     'anime hentai',
-    'hentai parody',
-    'cartoon hentai',
-    'sfm hentai',
-    'blender hentai',
-    'hentai cosplay',
-    'cosplay hentai',
-    'cosplay adult',
-    'anime cosplay',
-    'pov hentai',
-    'hentai pov',
-    'vr hentai',
-    'first person hentai',
     'hentai uncensored',
-    'uncensored hentai',
     'hentai english sub',
-    'hentai rule 34',
-    'anime porn',
-    'animated adult',
+    'hentai cosplay',
   ],
 };
 
@@ -254,6 +238,21 @@ export const ADULT_PROVIDERS: AdultCategory[] = [
 ];
 
 export type AdultSortOrder = 'latest' | 'top-weekly' | 'most-popular' | 'top-rated';
+export type AdultDurationFilter = 'any' | 'short' | 'medium' | 'long';
+export type AdultQualityFilter = 'any' | 'hd' | '4k';
+
+export const ADULT_DURATION_OPTIONS: { id: AdultDurationFilter; label: string }[] = [
+  { id: 'any', label: 'Any length' },
+  { id: 'short', label: 'Under 10m' },
+  { id: 'medium', label: '10–30m' },
+  { id: 'long', label: '30m+' },
+];
+
+export const ADULT_QUALITY_OPTIONS: { id: AdultQualityFilter; label: string }[] = [
+  { id: 'any', label: 'Any quality' },
+  { id: 'hd', label: 'HD' },
+  { id: '4k', label: '4K / UHD' },
+];
 
 export const ADULT_SORT_OPTIONS: { id: AdultSortOrder; label: string }[] = [
   { id: 'latest', label: 'Newest' },
@@ -272,6 +271,8 @@ export interface AdultVideoItem {
   rating: string;
   tags: string[];
   embedUrl: string;
+  source?: 'eporner' | 'redtube';
+  description?: string;
 }
 
 export interface AdultVideoSearchResult {
@@ -496,11 +497,96 @@ const parseHeightFromLabel = (label: string): number => {
   return m ? Number(m[1]) : 0;
 };
 
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+export const decodeAdultHtmlEntities = (raw: string): string =>
+  raw
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&([a-z]+);/gi, (m, name) => HTML_ENTITIES[name.toLowerCase()] ?? m);
+
+export const cleanAdultTitle = (raw: string): string =>
+  decodeAdultHtmlEntities(raw)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const JUNK_SEO_TAGS = new Set([
+  'hd', 'full hd', 'fullhd', '1080p', '720p', '480p', '360p', '4k', 'uhd', '60fps',
+  'free', 'video', 'videos', 'porn', 'porno', 'xxx', 'sex', 'movie', 'watch', 'online',
+]);
+
+export const cleanAdultTags = (rawTags: readonly string[], limit = 12): string[] => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tag of rawTags) {
+    const clean = cleanAdultTitle(tag);
+    if (!clean || clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (JUNK_SEO_TAGS.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+};
+
+export const parseDurationLabelToSec = (raw: string | undefined | null): number => {
+  if (!raw || typeof raw !== 'string') return 0;
+  const parts = raw
+    .trim()
+    .split(':')
+    .map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+};
+
+export function filterAdultVideos(
+  items: readonly AdultVideoItem[],
+  filters: { duration?: AdultDurationFilter; quality?: AdultQualityFilter },
+): AdultVideoItem[] {
+  const dur = filters.duration ?? 'any';
+  const qual = filters.quality ?? 'any';
+  if (dur === 'any' && qual === 'any') return [...items];
+  return items.filter((item) => {
+    if (dur !== 'any' && item.durationSec > 0) {
+      if (dur === 'short' && item.durationSec >= 600) return false;
+      if (dur === 'medium' && (item.durationSec < 600 || item.durationSec > 1800)) return false;
+      if (dur === 'long' && item.durationSec <= 1800) return false;
+    } else if (dur !== 'any') {
+      return false;
+    }
+    if (qual !== 'any') {
+      const hay = `${item.title} ${item.description ?? ''} ${item.tags.join(' ')}`.toLowerCase();
+      if (qual === '4k' && !/\b(4k|2160p|uhd)\b/.test(hay)) return false;
+      if (qual === 'hd' && !/\b(hd|720p|1080p|4k|2160p|uhd|fullhd)\b/.test(hay)) return false;
+    }
+    return true;
+  });
+}
+
 async function fetchEpornerSearchPage(
   query: string,
   order: AdultSortOrder,
   page: number,
   perPage: number,
+  callerSignal?: AbortSignal,
 ): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
     query,
@@ -514,6 +600,9 @@ async function fetchEpornerSearchPage(
   });
 
   const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(`https://www.eporner.com/api/v2/video/search/?${params.toString()}`, {
@@ -541,6 +630,7 @@ async function fetchEpornerSearchPage(
         length_min?: string;
         embed?: string;
         default_thumb?: { src?: string };
+        thumbs?: Array<{ src?: string }>;
       }>;
       total_pages?: number;
     };
@@ -548,28 +638,35 @@ async function fetchEpornerSearchPage(
     const items: AdultVideoItem[] = [];
     for (const v of data.videos ?? []) {
       const id = typeof v.id === 'string' ? v.id.trim() : '';
-      const title = typeof v.title === 'string' ? v.title.trim() : '';
-      const thumbUrl = safeHttpsUrl(v.default_thumb?.src) ?? '';
+      const title = typeof v.title === 'string' ? cleanAdultTitle(v.title) : '';
+      const thumbUrl =
+        safeHttpsUrl(v.default_thumb?.src) ??
+        safeHttpsUrl(v.thumbs?.[0]?.src) ??
+        '';
       const embedUrl = safeHttpsUrl(v.embed) ?? `https://www.eporner.com/embed/${id}/`;
       if (!id || !title || !thumbUrl) continue;
       const tags =
         typeof v.keywords === 'string'
-          ? v.keywords
-              .split(',')
-              .map((t) => t.trim())
-              .filter(Boolean)
-              .slice(0, 4)
+          ? cleanAdultTags(v.keywords.split(','), 12)
           : [];
+      const durationSec = typeof v.length_sec === 'number' && v.length_sec > 0
+        ? v.length_sec
+        : parseDurationLabelToSec(v.length_min);
+      const durationLabel = typeof v.length_min === 'string' ? v.length_min.trim() : '';
+      const rating = typeof v.rate === 'string' && v.rate.trim() && v.rate.trim() !== '0'
+        ? v.rate.trim()
+        : '';
       items.push({
         id,
         title,
         thumbUrl,
-        durationSec: typeof v.length_sec === 'number' ? v.length_sec : 0,
-        durationLabel: typeof v.length_min === 'string' && v.length_min ? v.length_min : '0:00',
-        views: typeof v.views === 'number' ? v.views : 0,
-        rating: typeof v.rate === 'string' && v.rate ? v.rate : '4.0',
+        durationSec,
+        durationLabel,
+        views: typeof v.views === 'number' && Number.isFinite(v.views) ? v.views : 0,
+        rating,
         tags,
         embedUrl,
+        source: 'eporner',
       });
     }
     return {
@@ -579,6 +676,7 @@ async function fetchEpornerSearchPage(
     };
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
 }
 
@@ -587,11 +685,11 @@ const MIXED_FEED_STREAMS = ['all', 'american', 'european'] as const;
 const mapRedTubeOrdering = (order: AdultSortOrder): string => {
   switch (order) {
     case 'most-popular':
+    case 'top-weekly':
       return 'mostviewed';
     case 'top-rated':
       return 'rating';
     case 'latest':
-    case 'top-weekly':
     default:
       return 'newest';
   }
@@ -601,6 +699,7 @@ async function fetchRedTubeSearchPage(
   query: string,
   order: AdultSortOrder,
   page: number,
+  callerSignal?: AbortSignal,
 ): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
     data: 'redtube.Videos.searchVideos',
@@ -609,10 +708,16 @@ async function fetchRedTubeSearchPage(
     ordering: mapRedTubeOrdering(order),
     page: String(page),
   });
+  if (order === 'top-weekly') {
+    params.set('period', 'weekly');
+  }
   if (query && query !== 'all' && query !== '__mixed__') {
     params.set('search', query);
   }
   const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(`https://api.redtube.com/?${params.toString()}`, {
@@ -632,6 +737,7 @@ async function fetchRedTubeSearchPage(
           thumb?: string;
           default_thumb?: string;
           embed_url?: string;
+          tags?: Array<{ tag_name?: string } | string>;
         };
       }>;
     };
@@ -640,23 +746,32 @@ async function fetchRedTubeSearchPage(
       const v = row.video;
       if (!v) continue;
       const rawId = String(v.video_id ?? '').trim();
-      const title = String(v.title ?? '').trim();
+      const title = cleanAdultTitle(String(v.title ?? ''));
       const thumbUrl = safeHttpsUrl(v.default_thumb ?? v.thumb) ?? '';
       if (!rawId || !title || !thumbUrl) continue;
-      const ratingNum = Number(v.rating ?? 80);
-      const ratingOut = Number.isFinite(ratingNum)
-        ? (Math.min(5, Math.max(1, ratingNum / 20))).toFixed(1)
-        : '4.5';
+      const rawRating = Number(v.rating);
+      const ratingOut =
+        v.rating != null && String(v.rating).trim() !== '' && Number.isFinite(rawRating) && rawRating > 0
+          ? Math.min(5, Math.max(1, rawRating / 20)).toFixed(1)
+          : '';
+      const durationLabel = typeof v.duration === 'string' ? v.duration.trim() : '';
+      const durationSec = parseDurationLabelToSec(durationLabel);
+      const rawTags = Array.isArray(v.tags)
+        ? v.tags
+            .map((t) => (typeof t === 'string' ? t : t?.tag_name ?? ''))
+            .filter(Boolean)
+        : [];
       items.push({
         id: `rt:${rawId}`,
         title,
         thumbUrl,
-        durationSec: 0,
-        durationLabel: String(v.duration ?? '0:00'),
-        views: Number(v.views ?? 0),
+        durationSec,
+        durationLabel,
+        views: Number.isFinite(Number(v.views)) ? Number(v.views) : 0,
         rating: ratingOut,
-        tags: [],
+        tags: cleanAdultTags(rawTags, 12),
         embedUrl: safeHttpsUrl(v.embed_url) ?? `https://embed.redtube.com/?id=${rawId}`,
+        source: 'redtube',
       });
     }
     return {
@@ -666,6 +781,7 @@ async function fetchRedTubeSearchPage(
     };
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
 }
 
@@ -748,15 +864,18 @@ export async function fetchAdultVideos(options: {
   categoryQuery?: string;
   order?: AdultSortOrder;
   page?: number;
+  signal?: AbortSignal;
 }): Promise<AdultVideoSearchResult> {
   const rawQuery = options.query?.trim();
   const catQuery = options.categoryQuery?.trim();
+  const hasRealCat = Boolean(catQuery && catQuery !== '__mixed__' && catQuery !== 'all');
   const page = Math.max(1, Math.floor(options.page ?? 1));
   const order = options.order ?? 'latest';
+  const signal = options.signal;
 
-  if (!rawQuery && (!catQuery || catQuery === '__mixed__')) {
+  if (!rawQuery && !hasRealCat) {
     const epornerSettled = await Promise.allSettled(
-      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 12)),
+      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 12, signal)),
     );
     const epornerOk = nonEmptyPages(epornerSettled);
     if (epornerOk.length > 0) {
@@ -768,9 +887,9 @@ export async function fetchAdultVideos(options: {
     }
     // Empty-but-successful Eporner pages must not suppress the RedTube fallback.
     const rtSettled = await Promise.allSettled([
-      fetchRedTubeSearchPage('american', order, page),
-      fetchRedTubeSearchPage('european', order, page),
-      fetchRedTubeSearchPage('milf', order, page),
+      fetchRedTubeSearchPage('american', order, page, signal),
+      fetchRedTubeSearchPage('european', order, page, signal),
+      fetchRedTubeSearchPage('milf', order, page, signal),
     ]);
     const rtOk = nonEmptyPages(rtSettled);
     if (rtOk.length > 0) {
@@ -786,14 +905,25 @@ export async function fetchAdultVideos(options: {
     ]);
   }
 
-  const q = (rawQuery || catQuery || 'all').slice(0, 80);
+  // Combine provider/search query with a selected category so advanced search
+  // narrows within the category rather than silently discarding it.
+  const combinedQuery = (() => {
+    if (rawQuery && hasRealCat && catQuery) {
+      const catClean = catQuery === 'hentai 18+' ? 'hentai' : catQuery;
+      return rawQuery.toLowerCase().includes(catClean.toLowerCase())
+        ? rawQuery
+        : `${rawQuery} ${catClean}`;
+    }
+    return rawQuery || catQuery || 'all';
+  })().slice(0, 80);
+
   const multiFeeds = !rawQuery && catQuery
     ? ADULT_CATEGORY_MULTI_FEEDS[catQuery.toLowerCase()]
     : undefined;
   let epornerReasons: string[] = [];
   if (multiFeeds && multiFeeds.length > 0) {
     const settled = await Promise.allSettled(
-      multiFeeds.map((feed) => fetchEpornerSearchPage(feed, order, page, 12)),
+      multiFeeds.map((feed) => fetchEpornerSearchPage(feed, order, page, 12, signal)),
     );
     const ok = nonEmptyPages(settled);
     if (ok.length > 0) {
@@ -803,13 +933,11 @@ export async function fetchAdultVideos(options: {
         totalPages: Math.max(...ok.map((result) => result.totalPages)),
       };
     }
-    // All multi-feed pages empty/failed: fall through to the single-query
-    // Eporner attempt and then RedTube instead of returning an empty feed.
     epornerReasons = settledFailureReasons(settled);
   }
 
   try {
-    const eporner = await fetchEpornerSearchPage(q, order, page, 30);
+    const eporner = await fetchEpornerSearchPage(combinedQuery, order, page, 30, signal);
     if (eporner.items.length > 0) return eporner;
     epornerReasons = mergeReasons(epornerReasons, ['no results']);
   } catch (e) {
@@ -818,7 +946,7 @@ export async function fetchAdultVideos(options: {
 
   let redTubeReasons: string[];
   try {
-    const redTube = await fetchRedTubeSearchPage(q, order, page);
+    const redTube = await fetchRedTubeSearchPage(combinedQuery, order, page, signal);
     if (redTube.items.length > 0) return redTube;
     redTubeReasons = ['no results'];
   } catch (e) {
@@ -1087,13 +1215,43 @@ const ADULT_TITLE_STOPWORDS = new Set([
   'subbed', 'english', 'raw', 'hd', 'uncensored', 'censored',
 ]);
 
-export const tokenizeAdultTitle = (title: string): string[] =>
-  title
+/**
+ * Normalize punctuation, diacritics, and spacing identically on both query
+ * titles and candidate video titles so `:` / `-` / `'` / `_` never break
+ * phrase containment checks.
+ */
+export const normalizeAdultComparisonText = (raw: string): string =>
+  cleanAdultTitle(raw)
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Lightweight romanization canonicalizer for Japanese hentai/anime titles
+ * (e.g. "shidou" ~ "shido", "kuroinu" ~ "kuroinu", "tsu" ~ "tu").
+ */
+export const foldRomanization = (raw: string): string =>
+  raw
+    .replace(/ou|oo|oh/g, 'o')
+    .replace(/uu/g, 'u')
+    .replace(/tsu/g, 'tu')
+    .replace(/shi/g, 'si')
+    .replace(/chi/g, 'ti')
+    .replace(/fu/g, 'hu');
+
+export const tokenizeAdultTitle = (title: string): string[] =>
+  normalizeAdultComparisonText(title)
     .replace(/\b(season|episode|part|vol|volume)\s*\d+\b/gi, ' ')
-    .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length > 1 && !ADULT_TITLE_STOPWORDS.has(w));
+    .filter((w) => {
+      if (!w || ADULT_TITLE_STOPWORDS.has(w)) return false;
+      // Preserve single-character sequel numbers/letters ("2", "3", "x") and CJK glyphs.
+      if (w.length === 1) return /^[0-9x]|[^\x00-\x7f]/i.test(w);
+      return true;
+    });
 
 export interface AdultTitleMatch {
   streams: ResolvedAdultStreams;
@@ -1103,31 +1261,13 @@ export interface AdultTitleMatch {
   score: number;
 }
 
-/**
- * Minimum share of the catalog title's tokens that a search hit's title must
- * contain before it may be played. Below this the hit is *some other video*
- * that merely shares a word — playing it is exactly the wrong-content bug
- * the hentai catalog shipped with (TMDB titles resolved through the general
- * stream chain, which has no hentai sources and returns whatever it can).
- */
 const ADULT_TITLE_MIN_OVERLAP = 0.6;
 
 /**
- * Resolve playback for a TMDB hentai-catalog title by *searching the adult
- * catalog* for the title, then running the same identity-guarded embed/xhr
- * resolution used by every vault card. Duration sanity against the TMDB
- * runtime rejects full-movie compilations matched for an episode-length
- * title; the returned streams are the matched video's own, so id/title/
- * duration stay internally consistent by construction.
- */
-/**
  * Strip the player/Detail label suffixes from a catalog title so the
  * search query is the work's own name. DetailScreen passes
- * `${title} — ${episode.name}` for TV, and episode names ("The Beginning")
- * pollute both the search and the token-overlap math: the search then
- * returns tag-stuffed videos matching the episode's generic words, which
- * is exactly the wrong-content bug. Only em/en-dash separators are
- * stripped — they are this app's own label format, not title punctuation.
+ * `${title} — ${episode.name}` for TV, and episode names pollute both
+ * search and token-overlap math.
  */
 export const stripEpisodeLabelSuffix = (title: string): string =>
   title
@@ -1135,47 +1275,71 @@ export const stripEpisodeLabelSuffix = (title: string): string =>
     .replace(/\s*[[(](?:[^\])]*)[\])]$/g, '')
     .trim();
 
+export const stripSubtitleSuffix = (title: string): string =>
+  title
+    .split(/\s*(?::|\s-\s)\s*/)[0]
+    .replace(/\s*[[(](?:[^\])]*)[\])]$/g, '')
+    .trim();
+
 export interface AdultTitleCandidateScore {
   item: AdultVideoItem;
   overlap: number;
-  /** The hit's title contains the full work title as a contiguous phrase. */
+  /** The hit's normalized title contains the full work title as a contiguous phrase. */
   phraseMatch: boolean;
   durationPenalty: number;
   refused: boolean;
+  episodeBoost: number;
 }
+
+const matchesEpisodeMarker = (title: string, episode?: number | null): boolean => {
+  if (episode == null || !Number.isFinite(episode) || episode <= 0) return false;
+  const ep = Math.floor(episode);
+  const padded = ep < 10 ? `0${ep}` : String(ep);
+  const rx = new RegExp(`\\b(?:ep(?:isode)?\\s*0*${ep}|e0*${ep}|#0*${ep}|\\s${padded})\\b`, 'i');
+  return rx.test(title);
+};
 
 /**
  * Pure scoring for by-title adult resolution. Refusal rules:
  *  - token overlap below {@link ADULT_TITLE_MIN_OVERLAP};
- *  - with a known expected runtime, duration outside [0.5×, 2.0×] — the
- *    old rule only refused >2.5×, so a 3-minute scene clip of a 20-minute
- *    episode (and a 50-minute compilation) both passed and played;
- *  - with a known expected runtime and no phrase match anywhere, a hit
- *    must contain EVERY query token — generic English titles ("Angel of
- *    Darkness") tag-match junk at 0.6–0.9 overlap, and the phrase test is
- *    what separates the actual work from keyword spam.
+ *  - with a known expected runtime, duration outside [0.5×, 2.0×];
+ *  - with a known expected runtime and no phrase match anywhere, caller
+ *    requires full token overlap so generic English titles cannot match spam.
  */
 export const scoreAdultTitleCandidates = (
   items: readonly AdultVideoItem[],
   tokens: readonly string[],
   expectedSec: number | null,
   normalizedTitle: string,
+  opts?: { episode?: number | null },
 ): AdultTitleCandidateScore[] => {
   const queryTokens = new Set(tokens);
+  const foldedQueryTokens = new Set(tokens.map(foldRomanization));
+  const normQuery = normalizeAdultComparisonText(normalizedTitle);
+  const foldedQuery = foldRomanization(normQuery);
   return items
     .map((item) => {
-      const hitTitle = (item.title || '').toLowerCase();
-      const hitTokens = new Set(tokenizeAdultTitle(item.title));
+      const hitTitle = normalizeAdultComparisonText(item.title || '');
+      const hitTokensArr = tokenizeAdultTitle(item.title || '');
+      const hitTokens = new Set(hitTokensArr);
+      const foldedHitTokens = new Set(hitTokensArr.map(foldRomanization));
       let hits = 0;
-      for (const t of queryTokens) if (hitTokens.has(t)) hits += 1;
-      const overlap = queryTokens.size ? hits / queryTokens.size : 0;
+      for (const t of queryTokens) {
+        if (hitTokens.has(t) || foldedHitTokens.has(foldRomanization(t))) hits += 1;
+      }
+      let foldedHits = 0;
+      for (const t of foldedQueryTokens) {
+        if (foldedHitTokens.has(t)) foldedHits += 1;
+      }
+      const overlap = queryTokens.size
+        ? Math.max(hits / queryTokens.size, foldedHits / foldedQueryTokens.size)
+        : 0;
       const phraseMatch =
-        normalizedTitle.length > 0 && hitTitle.includes(normalizedTitle);
+        (normQuery.length > 0 && hitTitle.includes(normQuery)) ||
+        (foldedQuery.length > 2 && foldRomanization(hitTitle).includes(foldedQuery));
       let durationPenalty = 0;
       let refused = false;
       if (expectedSec != null && item.durationSec > 0) {
-        // Both sides bounded now: a clip far SHORTER than the episode is
-        // a scene, not the episode; a far longer one is a compilation.
         if (
           item.durationSec < expectedSec * 0.5 ||
           item.durationSec > expectedSec * 2.0
@@ -1186,12 +1350,14 @@ export const scoreAdultTitleCandidates = (
             Math.abs(item.durationSec - expectedSec) / expectedSec;
         }
       }
-      return { item, overlap, phraseMatch, durationPenalty, refused };
+      const episodeBoost = matchesEpisodeMarker(item.title || '', opts?.episode) ? 1 : 0;
+      return { item, overlap, phraseMatch, durationPenalty, refused, episodeBoost };
     })
     .filter((c) => c.overlap >= ADULT_TITLE_MIN_OVERLAP && !c.refused)
     .sort(
       (a, b) =>
         (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
+        b.episodeBoost - a.episodeBoost ||
         b.overlap - a.overlap ||
         a.durationPenalty - b.durationPenalty ||
         b.item.views - a.item.views,
@@ -1200,26 +1366,56 @@ export const scoreAdultTitleCandidates = (
 
 export async function resolveAdultVideoByTitle(options: {
   title: string;
+  /** Additional localized / romaji / synonym titles (e.g. from TMDB/AniList). */
+  altTitles?: readonly string[];
+  originalTitle?: string | null;
+  year?: string | number | null;
+  season?: number | null;
+  episode?: number | null;
   /** TMDB runtime (minutes) of the movie/episode, when known. */
   expectedRuntimeMinutes?: number | null;
 }): Promise<AdultTitleMatch> {
-  const baseTitle = stripEpisodeLabelSuffix(options.title);
-  const tokens = tokenizeAdultTitle(baseTitle);
-  if (tokens.length === 0) {
+  const rawNames = [
+    options.title,
+    options.originalTitle ?? '',
+    ...(options.altTitles ?? []),
+  ];
+  const candidateNames: string[] = [];
+  const seenNames = new Set<string>();
+  for (const raw of rawNames) {
+    const base = stripEpisodeLabelSuffix(raw || '');
+    if (!base) continue;
+    const norm = normalizeAdultComparisonText(base);
+    if (!norm || seenNames.has(norm)) continue;
+    seenNames.add(norm);
+    candidateNames.push(base);
+    const shortBase = stripSubtitleSuffix(base);
+    const shortNorm = normalizeAdultComparisonText(shortBase);
+    if (shortBase && shortNorm && !seenNames.has(shortNorm)) {
+      seenNames.add(shortNorm);
+      candidateNames.push(shortBase);
+    }
+    if (candidateNames.length >= 6) break;
+  }
+
+  const nameTokenSets = candidateNames
+    .map((name) => ({
+      name,
+      normalized: normalizeAdultComparisonText(name),
+      tokens: tokenizeAdultTitle(name),
+    }))
+    .filter((entry) => entry.tokens.length > 0);
+
+  if (nameTokenSets.length === 0) {
     throw new Error('This title has no searchable words.');
   }
+
   const expectedSec =
     options.expectedRuntimeMinutes != null &&
     Number.isFinite(options.expectedRuntimeMinutes) &&
     options.expectedRuntimeMinutes > 0
       ? options.expectedRuntimeMinutes * 60
       : null;
-
-  const normalizedTitle = baseTitle
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 
   const dedupeItems = (list: AdultVideoItem[]): AdultVideoItem[] => {
     const seen = new Set<string>();
@@ -1233,64 +1429,121 @@ export async function resolveAdultVideoByTitle(options: {
   };
 
   const evaluateCandidates = (candidates: AdultVideoItem[]) => {
-    const scored = scoreAdultTitleCandidates(
-      candidates,
-      tokens,
-      expectedSec,
-      normalizedTitle,
+    const bestById = new Map<string, AdultTitleCandidateScore>();
+    for (const entry of nameTokenSets) {
+      const scored = scoreAdultTitleCandidates(
+        candidates,
+        entry.tokens,
+        expectedSec,
+        entry.normalized,
+        { episode: options.episode },
+      );
+      const requireFullOverlap =
+        expectedSec != null && !scored.some((c) => c.phraseMatch);
+      const filtered = requireFullOverlap
+        ? scored.filter((c) => c.overlap >= 0.999)
+        : scored;
+      for (const hit of filtered) {
+        const prev = bestById.get(hit.item.id);
+        if (
+          !prev ||
+          (hit.phraseMatch && !prev.phraseMatch) ||
+          (hit.phraseMatch === prev.phraseMatch &&
+            (hit.episodeBoost > prev.episodeBoost ||
+              (hit.episodeBoost === prev.episodeBoost && hit.overlap > prev.overlap)))
+        ) {
+          bestById.set(hit.item.id, hit);
+        }
+      }
+    }
+    return Array.from(bestById.values()).sort(
+      (a, b) =>
+        (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
+        b.episodeBoost - a.episodeBoost ||
+        b.overlap - a.overlap ||
+        a.durationPenalty - b.durationPenalty ||
+        b.item.views - a.item.views,
     );
-    // No phrase match anywhere and a runtime to check against: generic-English
-    // titles cannot be told apart from tag-stuffed junk by token overlap
-    // alone (spam titles carry every query word), so require the full token
-    // set before playing anything.
-    const requireFullOverlap =
-      expectedSec != null && !scored.some((c) => c.phraseMatch);
-    return requireFullOverlap
-      ? scored.filter((c) => c.overlap >= 0.999)
-      : scored;
   };
 
-  const fullQuery = tokens.join(' ');
+  const primary = nameTokenSets[0];
+  const fullQuery = primary.tokens.join(' ');
+  const errorReasons: string[] = [];
+  let anyFulfilled = false;
+
+  const trackSettled = (res: PromiseSettledResult<AdultVideoSearchResult>[]): AdultVideoItem[] => {
+    const out: AdultVideoItem[] = [];
+    for (const r of res) {
+      if (r.status === 'fulfilled') {
+        anyFulfilled = true;
+        out.push(...r.value.items);
+      } else {
+        const reason = sanitizeCatalogReason(r.reason);
+        if (!errorReasons.includes(reason)) errorReasons.push(reason);
+      }
+    }
+    return out;
+  };
+
   // Search all-time popular + newest (not `top-weekly`, which only returns
   // uploads from the last 7 days and missed almost every catalog title).
-  const pages = await Promise.allSettled([
+  const initialCalls: Array<Promise<AdultVideoSearchResult>> = [
     fetchEpornerSearchPage(fullQuery, 'most-popular', 1, 20),
     fetchEpornerSearchPage(fullQuery, 'most-popular', 2, 20),
     fetchEpornerSearchPage(fullQuery, 'latest', 1, 20),
-  ]);
-  let items = dedupeItems(
-    pages.flatMap((p) => (p.status === 'fulfilled' ? p.value.items : [])),
-  );
+  ];
+  const primaryPages = await Promise.allSettled(initialCalls);
+  let items = dedupeItems(trackSettled(primaryPages));
   let accepted = evaluateCandidates(items);
 
-  // Long anime/hentai titles often carry subtitles that miss strict AND search;
-  // try the first 3 core tokens while still scoring against the FULL token set.
-  if (accepted.length === 0 && tokens.length > 3) {
-    try {
-      const shortRes = await fetchEpornerSearchPage(
-        tokens.slice(0, 3).join(' '),
-        'most-popular',
-        1,
-        20,
-      );
-      items = dedupeItems([...items, ...shortRes.items]);
-      accepted = evaluateCandidates(items);
-    } catch {
-      // Keep going to RedTube fallback.
-    }
+  // Build ordered fallback queries: shorter core tokens (2–3 words), episode-specific
+  // query, and alternate TMDB/AniList romaji names.
+  const fallbackQueries: string[] = [];
+  const seenQueries = new Set<string>([fullQuery]);
+  const pushQuery = (q: string) => {
+    const clean = q.trim();
+    if (!clean || seenQueries.has(clean)) return;
+    seenQueries.add(clean);
+    fallbackQueries.push(clean);
+  };
+  if (primary.tokens.length > 3) {
+    pushQuery(primary.tokens.slice(0, 3).join(' '));
+  }
+  if (options.episode != null && options.episode > 0) {
+    pushQuery(`${primary.tokens.slice(0, 3).join(' ')} episode ${Math.floor(options.episode)}`);
+  }
+  for (const alt of nameTokenSets.slice(1, 4)) {
+    pushQuery(alt.tokens.join(' '));
+    if (alt.tokens.length > 3) pushQuery(alt.tokens.slice(0, 3).join(' '));
+  }
+  if (primary.tokens.length > 2) {
+    pushQuery(primary.tokens.slice(0, 2).join(' '));
   }
 
-  if (accepted.length === 0) {
-    try {
-      const rtRes = await fetchRedTubeSearchPage(fullQuery, 'most-popular', 1);
-      items = dedupeItems([...items, ...rtRes.items]);
-      accepted = evaluateCandidates(items);
-    } catch {
-      // Handled by empty checks below.
-    }
+  for (const fq of fallbackQueries.slice(0, 4)) {
+    if (accepted.length > 0) break;
+    const res = await Promise.allSettled([
+      fetchEpornerSearchPage(fq, 'most-popular', 1, 20),
+    ]);
+    items = dedupeItems([...items, ...trackSettled(res)]);
+    accepted = evaluateCandidates(items);
+  }
+
+  // RedTube fallback tries the full query and the first short/alt query.
+  const rtQueries = [fullQuery, ...fallbackQueries.slice(0, 2)];
+  for (const rtq of rtQueries) {
+    if (accepted.length > 0) break;
+    const res = await Promise.allSettled([
+      fetchRedTubeSearchPage(rtq, 'most-popular', 1),
+    ]);
+    items = dedupeItems([...items, ...trackSettled(res)]);
+    accepted = evaluateCandidates(items);
   }
 
   if (items.length === 0) {
+    if (!anyFulfilled && errorReasons.length > 0) {
+      throw new Error(`Unable to reach 18+ sources (${errorReasons.join(', ')}).`);
+    }
     throw new Error('No 18+ source carries this title.');
   }
   if (accepted.length === 0) {
@@ -1298,7 +1551,7 @@ export async function resolveAdultVideoByTitle(options: {
   }
 
   let lastError: unknown = null;
-  for (const candidate of accepted.slice(0, 3)) {
+  for (const candidate of accepted.slice(0, 5)) {
     try {
       const streams = await resolveAdultVideoStreams(candidate.item.id, {
         expectedDurationSec: candidate.item.durationSec,

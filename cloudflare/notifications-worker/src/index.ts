@@ -18,6 +18,7 @@ import {
   validateMaxTokens,
   validateModelSelection,
   validateTemperature,
+  formatAppContextBlock,
   type AiChatRequestBody,
   type ReasoningEffort,
   type StoredAiConfig,
@@ -1265,10 +1266,13 @@ export default {
               }
 
               send({ type: 'stage', stage: 'preparing', label: 'Preparing your results', status: 'active', detail: chosenModel });
+              const appContextBlock = formatAppContextBlock(body.appContext);
               const payload = buildNvidiaPayload({
                 model: chosenModel,
                 messages: msgCheck.messages,
                 contextBlock,
+                appContextBlock,
+                timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
                 thinkingEnabled,
                 reasoningEffort,
                 maxTokens,
@@ -1396,10 +1400,13 @@ export default {
           sources = res.sources;
           matches = res.matches;
         }
+        const appContextBlock = formatAppContextBlock(body.appContext);
         const payload = buildNvidiaPayload({
           model: chosenModel,
           messages: msgCheck.messages,
           contextBlock,
+          appContextBlock,
+          timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
           thinkingEnabled,
           reasoningEffort,
           maxTokens,

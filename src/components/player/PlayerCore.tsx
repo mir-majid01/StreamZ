@@ -311,6 +311,8 @@ interface PlayerCoreProps {
   privateVault?: boolean;
   /** Immediate per-session audio language override set when switching dub sources. */
   preferredAudioLanguageOverride?: string | null;
+  /** Called when the user explicitly selects an audio track or switches dub language in-place. */
+  onManualAudioLanguageChange?: (languageCode: string | null) => void;
   /**
    * Fired when a source claimed a specific audio dub language (e.g. Hindi)
    * but the loaded media tracks do not include that language at all.
@@ -444,6 +446,7 @@ export const PlayerCore = ({
   onPlayRecommendation,
   privateVault = false,
   preferredAudioLanguageOverride = null,
+  onManualAudioLanguageChange,
   onAudioLanguageMismatch,
   onLongRebuffer,
   hasProvenBackup = false,
@@ -691,8 +694,12 @@ export const PlayerCore = ({
   const detectedLanguagesRef = useRef<Set<string>>(new Set());
   const hlsRenditionsSettledRef = useRef(false);
   const manualAudioPickRef = useRef(false);
+  const [manualAudioPickState, setManualAudioPickState] = useState(false);
   const defaultAudioIndexRef = useRef<number | null>(null);
+  const [defaultAudioFallbackIndex, setDefaultAudioFallbackIndex] = useState<number | null>(null);
   const audioMismatchFiredRef = useRef(false);
+  const onManualAudioLanguageChangeRef = useRef(onManualAudioLanguageChange);
+  onManualAudioLanguageChangeRef.current = onManualAudioLanguageChange;
   const onAudioLanguageMismatchRef = useRef(onAudioLanguageMismatch);
   onAudioLanguageMismatchRef.current = onAudioLanguageMismatch;
   const onLongRebufferRef = useRef(onLongRebuffer);
@@ -727,6 +734,7 @@ export const PlayerCore = ({
   const pendingAudioSwitchRef = useRef<{
     token: number;
     targetIndex: number | null;
+    targetLabel: string;
     previousSelected: number | null;
     /** How many times the deadline has been extended on observed progress. */
     progressReports: number;
@@ -792,6 +800,27 @@ export const PlayerCore = ({
     return restored;
   }, []);
 
+  const armAudioSwitchTimer = useCallback(
+    (token: number, targetLabel: string) =>
+      setTimeout(() => {
+        const current = pendingAudioSwitchRef.current;
+        if (!current || current.token !== token) return;
+        const verdict =
+          current.targetIndex != null
+            ? evaluateAudioSwitch(audioTracksRef.current, current.targetIndex)
+            : 'failed';
+        // Silence must NOT self-extend the timer — only fresh `pending`
+        // reports observed in `onAudioTracks` extend the deadline.
+        pendingAudioSwitchRef.current = null;
+        if (verdict === 'confirmed' || verdict === 'unconfirmed') return;
+        restoreAudioSelection(current.previousSelected);
+        showAudioSwitchProblem(
+          `Couldn't confirm “${targetLabel}”. Restored the previous audio track.`,
+        );
+      }, AUDIO_SWITCH_CONFIRM_TIMEOUT_MS),
+    [restoreAudioSelection, showAudioSwitchProblem],
+  );
+
   const beginAudioSwitch = useCallback(
     (
       targetIndex: number | null,
@@ -806,50 +835,16 @@ export const PlayerCore = ({
         pendingAudioSwitchRef.current = null;
         return;
       }
-      // The deadline used to measure only "time since the tap", so a player
-      // that was visibly working on the switch and one that had gone silent
-      // both failed at 3 s. See `AUDIO_SWITCH_MAX_PROGRESS_EXTENSIONS`: a
-      // report showing the switch still pending restarts this deadline, and
-      // the count lives on the pending entry so a new switch starts fresh.
-      const armTimer = (progressReports: number) => {
-        const timer = setTimeout(() => {
-          const current = pendingAudioSwitchRef.current;
-          if (!current || current.token !== token) return;
-          const verdict =
-            current.targetIndex != null
-              ? evaluateAudioSwitch(audioTracksRef.current, current.targetIndex)
-              : 'failed';
-          if (
-            verdict === 'pending' &&
-            shouldExtendAudioSwitchDeadline(current.progressReports)
-          ) {
-            // Still switching and still within the extension budget: keep
-            // waiting rather than claiming the track is unavailable.
-            current.progressReports += 1;
-            current.timer = armTimer(current.progressReports);
-            return;
-          }
-          pendingAudioSwitchRef.current = null;
-          if (verdict === 'confirmed' || verdict === 'unconfirmed') return;
-          // The native player never reported the requested track selected
-          // (or the list changed underneath us): put the old choice back and
-          // say so instead of leaving a highlighted row that is not playing.
-          restoreAudioSelection(current.previousSelected);
-          showAudioSwitchProblem(
-            `Couldn't confirm “${targetLabel}”. Restored the previous audio track.`,
-          );
-        }, AUDIO_SWITCH_CONFIRM_TIMEOUT_MS);
-        return timer;
-      };
       pendingAudioSwitchRef.current = {
         token,
         targetIndex,
+        targetLabel,
         previousSelected,
         progressReports: 0,
-        timer: armTimer(0),
+        timer: armAudioSwitchTimer(token, targetLabel),
       };
     },
-    [restoreAudioSelection, showAudioSwitchProblem],
+    [armAudioSwitchTimer],
   );
 
   const evaluateAudioMismatch = useCallback(() => {
@@ -890,24 +885,44 @@ export const PlayerCore = ({
       }
       detectedLanguagesRef.current = detected;
 
+      // Transient empty callbacks during period transitions or sidecar subtitle
+      // reloads must NOT wipe the user's manual selection or trigger re-auto-select.
+      if (tracks.length === 0) {
+        evaluateAudioMismatch();
+        return;
+      }
+
       // Default index is a fallback for the "Default" pick; it must stay valid
       // when the native track list changes, not stay frozen at first report.
       if (
         defaultAudioIndexRef.current == null ||
         !hasAudioTrackIndex(tracks, defaultAudioIndexRef.current)
       ) {
-        defaultAudioIndexRef.current =
+        const nextDefault =
           tracks.find((t) => t.selected)?.index ?? tracks[0]?.index ?? null;
+        defaultAudioIndexRef.current = nextDefault;
+        setDefaultAudioFallbackIndex(nextDefault);
       }
 
       const pending = pendingAudioSwitchRef.current;
       if (pending) {
         if (pending.targetIndex == null) {
           clearPendingAudioSwitch();
-        } else if (
-          evaluateAudioSwitch(tracks, pending.targetIndex) === 'confirmed'
-        ) {
-          clearPendingAudioSwitch();
+        } else {
+          const verdict = evaluateAudioSwitch(tracks, pending.targetIndex);
+          if (verdict === 'confirmed' || verdict === 'unconfirmed') {
+            clearPendingAudioSwitch();
+          } else if (
+            verdict === 'pending' &&
+            shouldExtendAudioSwitchDeadline(pending.progressReports)
+          ) {
+            if (pending.timer != null) clearTimeout(pending.timer);
+            pending.progressReports += 1;
+            pending.timer = armAudioSwitchTimer(
+              pending.token,
+              pending.targetLabel,
+            );
+          }
         }
       }
 
@@ -918,8 +933,9 @@ export const PlayerCore = ({
         clearPendingAudioSwitch();
         if (failedPending) {
           restoreAudioSelection(pending.previousSelected);
-          manualAudioPickRef.current =
-            selectedAudioIndexRef.current != null;
+          const keepManual = selectedAudioIndexRef.current != null;
+          manualAudioPickRef.current = keepManual;
+          setManualAudioPickState(keepManual);
           showAudioSwitchProblem(
             'That audio track disappeared before it could be confirmed. Restored the previous audio track.',
           );
@@ -927,14 +943,19 @@ export const PlayerCore = ({
           selectedAudioIndexRef.current = null;
           setSelectedAudioIndex(null);
           manualAudioPickRef.current = false;
+          setManualAudioPickState(false);
           showAudioSwitchProblem(
             'The selected audio track is no longer available.',
           );
         }
       }
 
+      // Respect explicit '' ("Original / Default") instead of falling through
+      // to a provider's claimed language.
       const targetLang =
-        wantedAudioLanguageRef.current || claimedSourceLanguageRef.current;
+        wantedAudioLanguageRef.current === ''
+          ? ''
+          : wantedAudioLanguageRef.current || claimedSourceLanguageRef.current;
       if (!manualAudioPickRef.current && targetLang) {
         const preferred = findPreferredAudioTrackIndex(tracks, targetLang);
         if (preferred !== null) {
@@ -947,6 +968,7 @@ export const PlayerCore = ({
       evaluateAudioMismatch();
     },
     [
+      armAudioSwitchTimer,
       clearPendingAudioSwitch,
       evaluateAudioMismatch,
       restoreAudioSelection,
@@ -961,7 +983,7 @@ export const PlayerCore = ({
     if (
       manualAudioPickRef.current ||
       selectedAudioIndex != null ||
-      !audioSettingsLoaded ||
+      (!audioSettingsLoaded && preferredAudioLanguageOverride == null) ||
       !wantedAudioLanguage ||
       !audioTracks.length ||
       !hlsAudioRenditions.length
@@ -984,6 +1006,7 @@ export const PlayerCore = ({
     audioTracks,
     hlsAudioRenditions,
     audioSettingsLoaded,
+    preferredAudioLanguageOverride,
     wantedAudioLanguage,
     selectedAudioIndex,
   ]);
@@ -992,7 +1015,7 @@ export const PlayerCore = ({
   // (cold start straight into the player): re-run auto-selection once the
   // wanted language is known, unless the user already picked manually.
   useEffect(() => {
-    if (!audioSettingsLoaded || manualAudioPickRef.current) return;
+    if ((!audioSettingsLoaded && preferredAudioLanguageOverride == null) || manualAudioPickRef.current) return;
     const tracks = audioTracksRef.current;
     if (!tracks.length || !wantedAudioLanguage) return;
     const preferred = findPreferredAudioTrackIndex(
@@ -1003,7 +1026,7 @@ export const PlayerCore = ({
       selectedAudioIndexRef.current = preferred;
       setSelectedAudioIndex(preferred);
     }
-  }, [audioSettingsLoaded, wantedAudioLanguage]);
+  }, [audioSettingsLoaded, preferredAudioLanguageOverride, wantedAudioLanguage]);
 
   const handleSelectAudio = useCallback(
     (index: number | null) => {
@@ -1015,9 +1038,11 @@ export const PlayerCore = ({
         return;
       }
       manualAudioPickRef.current = true;
+      setManualAudioPickState(true);
       if (index == null) {
         selectedAudioIndexRef.current = null;
         setSelectedAudioIndex(null);
+        onManualAudioLanguageChangeRef.current?.(null);
         const defaultIndex = hasAudioTrackIndex(
           audioTracksRef.current,
           defaultAudioIndexRef.current,
@@ -1040,7 +1065,6 @@ export const PlayerCore = ({
       // tagged English). `describeAudioTrackOption` is the drawer's
       // gate; memory must not be more credulous than the label.
       const rememberPickedLanguage = () => {
-        if (privateVault) return;
         const option = enrichAudioTrackOptions(
           audioTracksRef.current,
           hlsAudioRenditionsRef.current,
@@ -1051,6 +1075,12 @@ export const PlayerCore = ({
               provenLanguageCodes: activeProvenCodesRef.current,
             })
           : undefined;
+        // Clear any stale sessionAudioLanguage override from an earlier dub
+        // switch when the user manually switches tracks in-player.
+        onManualAudioLanguageChangeRef.current?.(
+          display?.languageConfirmed ? (display.languageCode ?? null) : null,
+        );
+        if (privateVault) return;
         rememberTitleLanguage(
           item.media_type,
           item.id,
@@ -1093,6 +1123,7 @@ export const PlayerCore = ({
             normalizeAudioLanguageCode(opt.label) === targetCode,
         );
         if (match != null) {
+          onManualAudioLanguageChangeRef.current?.(targetCode);
           handleSelectAudio(match.index);
         } else {
           showAudioSwitchProblem(
@@ -1131,6 +1162,26 @@ export const PlayerCore = ({
     () => enrichAudioTrackOptions(audioTracks, hlsAudioRenditions),
     [audioTracks, hlsAudioRenditions],
   );
+
+  const selectedAudioTrack = useMemo(
+    () =>
+      selectedAudioIndex != null
+        ? { type: SelectedTrackType.INDEX, value: selectedAudioIndex }
+        : manualAudioPickState && defaultAudioFallbackIndex != null
+          ? { type: SelectedTrackType.INDEX, value: defaultAudioFallbackIndex }
+          : undefined,
+    [selectedAudioIndex, manualAudioPickState, defaultAudioFallbackIndex],
+  );
+
+  const activeAudioLanguageCode = useMemo(() => {
+    if (activeAudioIndex == null) return null;
+    const match = audioTrackOptions.find((o) => o.index === activeAudioIndex);
+    return (
+      match?.languageCode ||
+      (match?.label ? normalizeAudioLanguageCode(match.label) : null) ||
+      null
+    );
+  }, [activeAudioIndex, audioTrackOptions]);
 
   const siblingQualityOptions = useMemo(
     () =>
@@ -3526,13 +3577,7 @@ export const PlayerCore = ({
           onAudioTracks={onAudioTracks}
           onVideoTracks={onVideoTracks}
           onTextTracks={onTextTracks}
-          selectedAudioTrack={
-            selectedAudioIndex != null
-              ? { type: SelectedTrackType.INDEX, value: selectedAudioIndex }
-              : manualAudioPickRef.current && defaultAudioIndexRef.current != null
-                ? { type: SelectedTrackType.INDEX, value: defaultAudioIndexRef.current }
-                : undefined
-          }
+          selectedAudioTrack={selectedAudioTrack}
           selectedVideoTrack={selectedVideoTrack}
           maxBitRate={maxBitRate}
           onError={onError}
@@ -3811,6 +3856,7 @@ export const PlayerCore = ({
         selectedAudioIndex={activeAudioIndex}
         onSelectAudio={handleSelectAudio}
         preferredAudioLanguage={wantedAudioLanguage}
+        activeAudioLanguageCode={activeAudioLanguageCode}
         variants={variants}
         selectedVariantUri={selectedVariantUri}
         onSelectQuality={onSelectQuality}

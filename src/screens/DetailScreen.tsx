@@ -40,6 +40,7 @@ import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useDownloads } from '@/src/hooks/useDownloads';
 import { isCatalogExtractor } from '@/src/services/catalog/providers';
 import { resolveAdultVideoByTitle } from '@/src/services/AdultCatalogService';
+import { fetchAnimeTitleAliases } from '@/src/services/AnimeAliasService';
 import { useServers } from '@/src/hooks/useServers';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
 import { DownloadService } from '@/src/services/DownloadService';
@@ -536,16 +537,40 @@ export const DetailScreen = ({
         setAdultResolving(true);
         void (async () => {
           try {
-            const runtimeMinutes = movie
+            const targetSeason = opts?.season ?? selectedSeason ?? null;
+            const targetEpisode = opts?.episode ?? firstEpisode?.episode_number ?? null;
+            const tmdbRuntime = movie
               ? ((details as MovieDetails | null)?.runtime ?? null)
               : (episodes.find(
                   (e) =>
-                    e.season_number === (opts?.season ?? selectedSeason) &&
-                    e.episode_number ===
-                      (opts?.episode ?? firstEpisode?.episode_number),
+                    e.season_number === targetSeason &&
+                    e.episode_number === targetEpisode,
                 )?.runtime ?? null);
+            const workTitle = getTitle(item);
+            const originalTitle =
+              'original_title' in item
+                ? item.original_title
+                : 'original_name' in item
+                  ? item.original_name
+                  : undefined;
+            const [tmdbAltsRes, aniListRes] = await Promise.allSettled([
+              TMDBService.getAlternativeTitles(movie ? 'movie' : 'tv', item.id),
+              fetchAnimeTitleAliases({ title: workTitle, year }),
+            ]);
+            const altTitles = [
+              ...(tmdbAltsRes.status === 'fulfilled' ? tmdbAltsRes.value : []),
+              ...(aniListRes.status === 'fulfilled' ? aniListRes.value.aliases : []),
+            ];
+            const runtimeMinutes =
+              tmdbRuntime ??
+              (aniListRes.status === 'fulfilled' ? aniListRes.value.durationMinutes : null);
             const match = await resolveAdultVideoByTitle({
-              title: opts?.label ?? getTitle(item),
+              title: opts?.label ?? workTitle,
+              originalTitle,
+              altTitles,
+              year,
+              season: targetSeason,
+              episode: targetEpisode,
               expectedRuntimeMinutes: runtimeMinutes,
             });
             navigation.navigate('Player', {
@@ -1543,6 +1568,9 @@ export const DetailScreen = ({
           })
         }
         watchProviders={privateVault ? [] : watchProviders}
+        privateVault={privateVault}
+        adultResolving={adultResolving}
+        adultNotice={adultNotice}
         onOpenProvider={(pid) =>
           navigation.navigate('ProviderDetail', {
             providerId: pid as StreamingProviderId,

@@ -148,17 +148,18 @@ export const VipDetailScreen = ({
   const meta = useMemo(() => {
     if (params.source === 'catalog') {
       const v = params.video;
+      const sourceLabel = v.source === 'redtube' ? 'RedTube' : 'Eporner';
       return {
         id: v.id,
         title: v.title,
         thumbUrl: v.thumbUrl,
-        durationLabel: v.durationLabel,
+        durationLabel: v.durationLabel || undefined,
         views: v.views,
-        rating: v.rating,
+        rating: v.rating || undefined,
         tags: v.tags,
-        category: 'VIP Catalog',
-        description: v.tags.length > 0 ? `Featuring ${v.tags.join(', ')}.` : '',
-        sourceLabel: 'VIP Catalog',
+        category: v.tags[0] ?? 'VIP Catalog',
+        description: v.description?.trim() ?? '',
+        sourceLabel,
         sizeBytes: undefined as number | undefined,
         pageUrl: v.embedUrl,
       };
@@ -239,7 +240,12 @@ export const VipDetailScreen = ({
   useEffect(() => {
     if (verifying || !catalogVideo) return;
     let active = true;
-    void fetchAdultVideos({ page: 1, order: 'top-weekly' })
+    const relatedQuery = catalogVideo.tags[0]?.trim() || undefined;
+    void fetchAdultVideos({
+      query: relatedQuery,
+      page: 1,
+      order: 'most-popular',
+    })
       .then((res) => {
         if (!active) return;
         setRelated(res.items.filter((item) => item.id !== catalogVideo.id).slice(0, 8));
@@ -774,19 +780,27 @@ export const VipDetailScreen = ({
                       style={styles.relatedCard}
                     >
                       <View style={styles.relatedThumb}>
-                        <Image
-                          source={{ uri: item.thumbUrl }}
-                          style={StyleSheet.absoluteFill}
-                          resizeMode="cover"
-                        />
+                        {item.thumbUrl ? (
+                          <Image
+                            source={{ uri: item.thumbUrl }}
+                            style={StyleSheet.absoluteFill}
+                            resizeMode="cover"
+                          />
+                        ) : (
+                          <View style={[StyleSheet.absoluteFill, styles.centered, { backgroundColor: '#18181F' }]}>
+                            <Play size={16} color="#6B7280" />
+                          </View>
+                        )}
                         <View style={styles.relatedPlay}>
                           <Play size={12} color="#FFFFFF" fill="#FFFFFF" />
                         </View>
-                        <View style={styles.relatedDuration}>
-                          <Text size="2xs" bold className="text-white">
-                            {item.durationLabel}
-                          </Text>
-                        </View>
+                        {item.durationLabel ? (
+                          <View style={styles.relatedDuration}>
+                            <Text size="2xs" bold className="text-white">
+                              {item.durationLabel}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
                       <Text
                         size="2xs"

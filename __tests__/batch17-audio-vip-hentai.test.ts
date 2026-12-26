@@ -32,7 +32,8 @@ describe('Batch 17: source switching & multi-audio dubs', () => {
     expect(screen).toContain(
       'isCatalogExtractor(candidate.extractor)\n                  ? 12_000\n                  : 6500',
     );
-    expect(screen).toContain('!hit.uri || (hit.languageContradicted && !hasRequestedProven)');
+    expect(screen).toContain('(hit.languageContradicted && !hasRequestedProven)');
+    expect(screen).toContain('provenMissesRequested');
   });
 
   it('syncs sessionAudioLanguage immediately before relaunching on a cross-source dub pick', () => {
