@@ -35,6 +35,7 @@ import { usePlayerDebugSettings } from '@/src/hooks/usePlayerDebugSettings';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import {
   buildPreferredAudioOrder,
+  getAudioLanguageLabel,
   normalizeAudioLanguageCode,
 } from '@/src/utils/audioTracks';
 import {
@@ -1865,6 +1866,7 @@ export const PlayerScreen = ({
    */
   const abandonReplacement = useCallback(
     (extraTriedIds: readonly string[] = []) => {
+      setSwitchingSourceLabel(null);
       const retained = retainedSourceRef.current ?? committedSourceRef.current;
       const retainedServerId = retainedServerIdRef.current;
       const next = abandonHandoff(handoff);
@@ -2148,6 +2150,9 @@ export const PlayerScreen = ({
     id: string;
     name: string;
   } | null>(null);
+  const [switchingSourceLabel, setSwitchingSourceLabel] = useState<string | null>(
+    null,
+  );
 
   const resetTriedStreamflix = useCallback(() => {
     triedStreamflixIdsRef.current = new Set();
@@ -2156,6 +2161,7 @@ export const PlayerScreen = ({
     // history; only automatic failover keeps the previous reason around to name.
     setLastFailure(null);
     setTryingStreamflixSource(null);
+    setSwitchingSourceLabel(null);
   }, []);
 
   const markTriedStreamflix = useCallback((id: string) => {
@@ -2168,6 +2174,7 @@ export const PlayerScreen = ({
   const playResolvedSource = useCallback(
     (resolved: StreamflixSource, epoch?: number) => {
       explicitDubAttemptRef.current = null;
+      setSwitchingSourceLabel(null);
       const unpacked = StreamflixService.flattenAlternates([resolved]);
       if (unpacked.length > 0) {
         // Having a URI is not proof a dub is playable; only the playback
@@ -3402,12 +3409,19 @@ export const PlayerScreen = ({
         }
       };
 
+      const pool = usingRestResolver ? streamflixSources : fallbackDubSourcesRef.current;
+      const candidate = pool.find((s) => s.id === id);
+
       const switchToSource = (fallbackOverride?: StreamflixSource[]) => {
         commitDubIntent();
         if (!opts?.failover) {
           resetResolutionChain();
           seekRecoveryRef.current = null;
           resetTriedStreamflix();
+          const targetName = candidate?.name?.trim();
+          setSwitchingSourceLabel(
+            targetName ? `Switching to ${targetName}…` : 'Switching source…',
+          );
           // Keep the currently playing stream out of an explicit dub switch's
           // fallback loop so a failed dub does not relaunch the exact same audio.
           if (isExplicitDub && activeStreamflixSourceId && activeStreamflixSourceId !== id) {
@@ -3448,15 +3462,14 @@ export const PlayerScreen = ({
         );
       };
 
-      const pool = usingRestResolver ? streamflixSources : fallbackDubSourcesRef.current;
-      const candidate = pool.find((s) => s.id === id);
-
       const validateAndSwitch = () => {
         if (!candidate) {
           switchToSource();
           return;
         }
         if (dubValidationRef.current?.id === id) return;
+        const langLabel = requestedLang ? getAudioLanguageLabel(requestedLang) : 'audio';
+        setSwitchingSourceLabel(`Checking ${langLabel} dub…`);
         const token = dubValidationTokenRef.current + 1;
         dubValidationTokenRef.current = token;
         dubValidationRef.current = { id, token };
@@ -3495,6 +3508,7 @@ export const PlayerScreen = ({
                 (hit.languageContradicted && !hasRequestedProven) ||
                 provenMissesRequested)
             ) {
+              setSwitchingSourceLabel(null);
               notifySelectedDubUnavailableRef.current('Kept the current audio.');
               return;
             }
@@ -5296,6 +5310,7 @@ export const PlayerScreen = ({
         privateVault={privateVault}
         preferredAudioLanguageOverride={sessionAudioLanguage}
         onManualAudioLanguageChange={handleManualAudioLanguageChange}
+        switchingSourceLabel={switchingSourceLabel}
         localSubtitles={localSubtitles}
         isLocalDownload={playingDownloaded}
         onPlayRecommendation={handlePlayRecommendation}

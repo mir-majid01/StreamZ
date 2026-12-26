@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   AppState,
   BackHandler,
   Platform,
@@ -379,6 +380,8 @@ interface PlayerCoreProps {
    * failing the whole source over.
    */
   onPinnedQualityFailed?: (resumeFrom: number, qualityLabel: string) => void;
+  /** Non-blocking indicator label shown while a manual source or dub switch resolves in the background. */
+  switchingSourceLabel?: string | null;
 }
 
 /** Android has no PiP concept below API 26; iOS/tvOS support it wherever the
@@ -456,6 +459,7 @@ export const PlayerCore = ({
   onTruncatedDiagnostics,
   skipInitialQualityPin = false,
   onPinnedQualityFailed,
+  switchingSourceLabel = null,
 }: PlayerCoreProps) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isFocused = useIsFocused();
@@ -2441,7 +2445,7 @@ export const PlayerCore = ({
   // Apply (or clear) the local-VTT sidecar whenever the converted file is
   // ready or the user turns captions Off / changes sync offset. Preserve
   // playhead across setSource so native sync does not jump to 0.
-  const lastSidecarKeyRef = useRef<string>('');
+  const lastSidecarKeyRef = useRef<string>('__none__');
   useEffect(() => {
     if (!useNativeSidecar) return;
     const tracks =
@@ -3721,6 +3725,31 @@ export const PlayerCore = ({
             <Box style={StyleSheet.absoluteFill} collapsable={false} />
           </GestureDetector>
         ))}
+
+      {!pipActive && switchingSourceLabel && !holding2x && (
+        <Box
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: visible ? 58 : 24,
+            alignSelf: 'center',
+            zIndex: 40,
+            backgroundColor: 'rgba(10, 10, 12, 0.88)',
+            borderColor: 'rgba(255, 255, 255, 0.18)',
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 14,
+            paddingVertical: 7,
+          }}
+        >
+          <HStack space="xs" className="items-center">
+            <ActivityIndicator size="small" color="#FFFFFF" />
+            <Text size="xs" bold numberOfLines={1} className="text-white">
+              {switchingSourceLabel}
+            </Text>
+          </HStack>
+        </Box>
+      )}
 
       {!pipActive && holding2x && (
         <Box

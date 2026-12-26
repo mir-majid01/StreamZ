@@ -2485,10 +2485,10 @@ index 5e36ef2..961b1d9 100644
      }
  }
 diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-index e16ac96..9466c11 100644
+index e16ac96..2676143 100644
 --- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-@@ -90,6 +90,9 @@ import androidx.media3.exoplayer.source.MediaSource;
+@@ -90,6 +90,9 @@
  import androidx.media3.exoplayer.source.MergingMediaSource;
  import androidx.media3.exoplayer.source.ProgressiveMediaSource;
  import androidx.media3.exoplayer.source.TrackGroupArray;
@@ -2498,7 +2498,7 @@ index e16ac96..9466c11 100644
  import androidx.media3.exoplayer.source.ads.AdsMediaSource;
  import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection;
  import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
-@@ -1144,12 +1147,48 @@ public class ReactExoplayerView extends FrameLayout implements
+@@ -1144,12 +1147,48 @@
                  ? overridenMediaItemBuilder.build()
                  : mediaItemBuilder.build();
  
@@ -2584,7 +2584,23 @@ index e16ac96..9466c11 100644
          TrackGroupArray groups = info.getTrackGroups(index);
  
          for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
-@@ -2349,6 +2388,11 @@
+@@ -2314,7 +2353,14 @@
+                 groupIndex = getGroupIndexForDefaultLocale(groups);
+             }
+         } else if (trackType == C.TRACK_TYPE_AUDIO) { // Audio default
+-            groupIndex = getGroupIndexForDefaultLocale(groups);
++            // Clear prior audio overrides so ExoPlayer returns to the stream's own default track
++            // instead of forcing playback onto the phone system locale (e.g. English on Hindi/anime).
++            DefaultTrackSelector.Parameters.Builder selectionParameters = trackSelector.getParameters()
++                    .buildUpon()
++                    .setRendererDisabled(rendererIndex, false)
++                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO);
++            trackSelector.setParameters(selectionParameters.build());
++            return;
+         }
+ 
+         if (groupIndex == C.INDEX_UNSET && trackType == C.TRACK_TYPE_VIDEO && groups.length != 0) { // Video auto
+@@ -2349,6 +2395,11 @@
          }
  
          if (groupIndex == C.INDEX_UNSET) {
@@ -2596,7 +2612,7 @@ index e16ac96..9466c11 100644
              disableTrack(rendererIndex);
              return;
          }
-@@ -2363,11 +2407,9 @@
+@@ -2363,11 +2414,9 @@
                      .setExceedVideoConstraintsIfNecessary(true)
                      .setRendererDisabled(rendererIndex, false);
  

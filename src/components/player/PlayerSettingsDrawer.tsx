@@ -610,12 +610,20 @@ export const PlayerSettingsDrawer = ({
                       label={row.claimed ? `${row.label} (claimed)` : row.label}
                       hint={
                         row.active
-                          ? `${row.name} · Playing`
+                          ? 'Playing'
+                          : row.isDefault
+                            ? 'Default track'
+                            : undefined
+                      }
+                      detail={
+                        row.active
+                          ? row.claimed
+                            ? `${row.name} · language not confirmed`
+                            : row.name
                           : row.claimed
                             ? `${row.name} · language not confirmed`
                             : `${row.name} · Ready`
                       }
-                      detail={row.isDefault ? 'Default track' : undefined}
                       active={row.active}
                       onPress={() => {
                         setActiveCategory(null);

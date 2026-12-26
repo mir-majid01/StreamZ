@@ -3,6 +3,7 @@ import {
   extractCatalogSource,
   isCatalogExtractor,
   listCatalogSources,
+  warmCatalogDomains,
 } from '@/src/services/catalog/CatalogSourcesService';
 import { cbc, gcm } from '@noble/ciphers/aes.js';
 import { bytesToUtf8, hexToBytes, utf8ToBytes } from '@noble/ciphers/utils.js';
@@ -3096,6 +3097,10 @@ const listSources = async (
   // unbounded — a slow Vidrock blew the 5s first-contact listing budget,
   // PlayerScreen retried the whole listing, and "listed" landed at ~10s
   // (qa-2 diagnostics) before any candidate was even tried.
+  // Pre-warm rotating catalog domains in the background so explicit source
+  // picks (HDHub4u, Movies4u, etc.) do not burn 3.5s of their extraction
+  // budget fetching domains.json on first tap.
+  void warmCatalogDomains(signal);
   const listers = [
     safeList('vidrock', () => listVidrock(req, signal), signal),
     safeList(

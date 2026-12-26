@@ -20,7 +20,7 @@ import {
   type CatalogSearchHit,
   type CatalogSearchQuery,
 } from './providers';
-import { resolveCatalogBases, type CatalogProviderId } from './domains';
+import { resolveCatalogBases, warmCatalogDomains, type CatalogProviderId } from './domains';
 import {
   isDirectMediaUrl,
   rankMediaCandidates,
@@ -251,8 +251,9 @@ export const CatalogSourcesService = {
   extractSource: extractCatalogSource,
   buildSearchUrl: buildCatalogSearchUrl,
   parseSearchUrl: parseCatalogSearchUrl,
+  warmDomains: warmCatalogDomains,
   isCatalogExtractor,
 };
 
-export { isCatalogExtractor };
+export { isCatalogExtractor, warmCatalogDomains };
 export type { CatalogProviderId };

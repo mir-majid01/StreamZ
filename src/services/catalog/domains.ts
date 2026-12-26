@@ -146,6 +146,14 @@ export const resolveCatalogBases = async (
   return Array.from(new Set(all));
 };
 
+export const warmCatalogDomains = async (signal?: AbortSignal): Promise<void> => {
+  try {
+    await loadDomainList(signal);
+  } catch {
+    // Best-effort cache warm; extractors fall back to baked-in hosts.
+  }
+};
+
 export const resetCatalogDomainCache = (): void => {
   cachedDomains = null;
   cachedAt = 0;
