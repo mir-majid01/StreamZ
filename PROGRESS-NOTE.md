@@ -162,3 +162,46 @@ git push origin jarvis-qa-2   # Push to remote
 - Source-level hybrid search alongside TMDB.
 - TMDB title-clash disambiguation UI.
 - Sleep-timer clock drift (low impact).
+
+---
+
+# Batch16 — Offline playback mode (3-way preference) + sleep-timer deadline fix
+
+**Tests:** 1977/1977 passing (135 suites) · `tsc --noEmit` clean
+**UX:** 3-way preference (`prefer-downloads` default, `downloads-only`, `always-stream`), exposed in Settings → PLAYBACK and as a 3-chip selector in Downloads. Playback-only scope (Home/Search browsing unchanged).
+
+| File | Change |
+|------|--------|
+| `src/utils/offlinePlayback.ts` | Pure helpers: mode parsing (fallback `prefer-downloads`), cycling, option metadata, and `resolveOfflinePlaybackDecision()` |
+| `src/hooks/usePlaybackSettings.tsx` | Persisted `offlineMode` / `setOfflineMode` on separate AsyncStorage key `flick.offlinePlaybackMode` (keeps `flick.playbackSettings` isolated) |
+| `src/screens/PlayerScreen.tsx` | Computes offline decision before TMDB/resolution effects; blocks runtime, rescue, IMDb, `LONG_BUFFERING_STARTUP_MS`, direct, REST, and WebView paths under `downloads-only`; renders `Downloads only mode is on` gate (`Open Downloads`, `Stream anyway (once)`, `Switch to Prefer downloads`); lets `always-stream` skip auto-matched downloads while honoring explicit `localSourceId`; hides auto-download toast on explicit launches; fixes `startPlaybackSession` mode reporting |
+| `src/screens/SettingsScreen.tsx` | Tap-to-cycle `Offline playback` row under `PLAYBACK` |
+| `src/screens/DownloadsScreen.tsx` | Compact 3-chip selector (`Prefer` / `Offline only` / `Stream`) + description below header |
+| `src/screens/DetailScreen.tsx` | Guards `privateVault` adult-title lookup under `downloads-only` with an inline notice |
+| `src/utils/sleepTimer.ts` | Added `isSleepTimerExpired` and `sleepTimerNextDelayMs` wall-clock deadline helpers |
+| `src/components/player/PlayerCore.tsx` | Stores sleep-timer deadline in refs (`sleepTimerDeadlineRef` / `sleepTimerHandleRef`), enforces it on `onProgress` (no timer churn), and expires or reschedules on `AppState` `'active'` resume / early timeout wakeup |
+| `__tests__/player-screen-render.test.ts` | Added `Download`/`WifiOff` icon mocks and `usePlaybackSettings` mock |
+| `__tests__/batch16-offline-mode.test.ts` | 9 tests covering pure helpers, AsyncStorage isolation, and PlayerScreen runtime gating |
+| `__tests__/qa-batch3-features.test.ts` | Added wall-clock expiry/delay and PlayerCore wiring tests for sleep timer |
+
+**Remaining / deferred:**
+- Source-level hybrid search alongside TMDB.
+- TMDB title-clash disambiguation UI.
+- Repo hygiene: `apk/` missing from `.gitignore` and ~363 MiB of old APK/zip blobs in `jarvis-qa-2` history.
+- Cloudflare `Workers Builds: streamz` build failure on PR #3.
+
+---
+
+# Batch17 — Source/dub switching, VIP subtitles, hentai lookup, VIP providers
+
+**Tests:** 1985/1985 passing (136 suites) · `tsc --noEmit` clean
+
+| Issue | Root cause | Fix |
+|-------|------------|-----|
+| HDHub4u / claimed Hindi dub refused ("Kept the current audio.") | `isExplicitDub` triggered on any source carrying a hardcoded `language` claim (even Source-menu switches with no `opts.languageCode`), ran `probeLanguageDubs` with a 6.5s timeout (too short for multi-hop catalog chains), and blocked on `languageContradicted` | `PlayerScreen.tsx`: set `isExplicitDub = !opts?.failover && Boolean(opts?.languageCode)`, give catalog extractors `12_000ms` probe timeout, only refuse `languageContradicted` when the requested language isn't proven, and stop poisoning `rememberTitleLanguage` from source claims |
+| Audio dub switching did nothing or relaunched in the same language | Same-source multi-audio `dubOptions` rows hit `if (usingRestResolver && id === activeStreamflixSourceId) return;`; cross-source dub picks updated `AudioSettingsProvider` asynchronously so the resolver/remounted `PlayerCore` saw the old `wantedAudioLanguage` | `PlayerCore.tsx`: `handleSelectStreamflixSource` switches native audio track in-place via `handleSelectAudio` when `id === activeStreamflixSourceId && targetCode` (toast if missing); added `preferredAudioLanguageOverride` prop. `PlayerScreen.tsx`: synchronous `sessionAudioLanguage` state + ref update before `switchToSource()` |
+| VIP red "Subtitles unavailable" popup | `useSubtitles` ran remote Wyzie/VDRK searches with synthetic VIP IDs and the failure toast had no `privateVault` guard | `PlayerCore.tsx`: pass `enabled: !privateVault` to `useSubtitles` and return early in the `Subtitles unavailable` toast effect when `privateVault` is true |
+| Hentai "No 18+ source carries this title." | `resolveAdultVideoByTitle` passed raw `options.title` (not stripped `baseTitle`) to `tokenizeAdultTitle`, searched only `top-weekly` (last 7 days), had no long-title fallback, and never tried RedTube | `AdultCatalogService.ts`: tokenize `baseTitle`, query Eporner `most-popular` (p1/p2) + `latest` (p1), retry `>3`-token titles with first 3 core tokens (still scored against full tokens + Batch 14 duration/phrase guards), fall back to RedTube search |
+| VIP providers row | Explore only had category chips, no studio/brand filter bar | `AdultCatalogService.ts` + `AdultVaultScreen.tsx`: added `ADULT_PROVIDERS` (18 studio query filters backed by the existing Eporner + RedTube APIs) as a horizontal `PROVIDERS` chip row wired via `effectiveVideoQuery` across fetch, retry, refresh, and pagination |
+
+**New tests:** `__tests__/batch17-audio-vip-hentai.test.ts` (8 tests).
