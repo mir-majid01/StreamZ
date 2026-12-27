@@ -13,6 +13,7 @@ import {
   toLiveChannel,
 } from '@/src/services/liveTv/liveChannelMapper';
 import { appendUniqueChannels } from '@/src/services/liveTv/channelIndex';
+import { isHlsPathname } from '@/src/utils/sourceFormat';
 
 const TAG = '[LiveTV]';
 // eslint-disable-next-line no-console
@@ -329,7 +330,7 @@ const extractM3u8Urls = (html: string, pageUrl: string): string[] => {
       /* ignore */
     }
   }
-  return [...new Set(resolved.filter((url) => url.includes('.m3u8')))];
+  return [...new Set(resolved.filter((url) => isHlsPathname(url)))];
 };
 
 const isPlayable = async (
@@ -366,10 +367,12 @@ const resolveFromEmbed = async (
       },
       signal: controller.signal,
     });
-    clearTimeout(timeout);
     if (!res.ok) return null;
     const html = await res.text();
-    const candidates = extractM3u8Urls(html, apiStream.embedUrl);
+    clearTimeout(timeout);
+    // Bound sequential candidate probing (15s each) so one embed page
+    // cannot stall channel tuning for minutes.
+    const candidates = extractM3u8Urls(html, apiStream.embedUrl).slice(0, 5);
     for (const url of candidates) {
       if (await isPlayable(url, apiStream.headers)) {
         return { ...apiStream, url };
@@ -699,7 +702,34 @@ const findPlaylistStreamUrl = async (channelId: string): Promise<string | null> 
 const playlistHeadersOf = (channelId: string): Record<string, string> =>
   withDefaultLiveHeaders(lastChannelById.get(channelId)?.headers);
 
+/**
+ * Batch15: short-TTL cache of resolved streams. Tapping a channel re-resolves
+ * the stream URL from scratch (playlist lookup or the embed chain, the latter
+ * costing several sequential requests); while that is running nothing plays.
+ * Neighbour channels warmed from the player land here, so a channel switch
+ * hits already-resolved work. 60 s keeps token'd embed URLs inside their
+ * validity window; a failed warm leaves no entry, never a cached error.
+ */
+const STREAM_WARM_TTL_MS = 60_000;
+const streamWarmCache = new Map<
+  string,
+  { value: LiveStream; expiresAt: number }
+>();
+
 const getStream = async (channelId: string): Promise<LiveStream> => {
+  const warm = streamWarmCache.get(channelId);
+  if (warm && warm.expiresAt > Date.now()) {
+    return warm.value;
+  }
+  const stream = await resolveStreamUncached(channelId);
+  streamWarmCache.set(channelId, {
+    value: stream,
+    expiresAt: Date.now() + STREAM_WARM_TTL_MS,
+  });
+  return stream;
+};
+
+const resolveStreamUncached = async (channelId: string): Promise<LiveStream> => {
   if (channelId.startsWith(IPTV_ID_PREFIX)) {
     const url = await findPlaylistStreamUrl(channelId);
     if (!url) {
@@ -800,6 +830,12 @@ export const DaddyLiveService = {
   getCatalog,
   refreshIfStale,
   getStream,
+  /** Fire-and-forget resolve used to pre-load neighbour channels' streams. */
+  warmStream: (channelId: string): void => {
+    void getStream(channelId).catch(() => {
+      /* a warm that fails just leaves the switch resolving on demand */
+    });
+  },
   getFavorites,
   toggleFavorite,
   getRecents,

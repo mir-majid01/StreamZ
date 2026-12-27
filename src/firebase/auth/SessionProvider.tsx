@@ -7,8 +7,23 @@ import {
   type User,
 } from '@react-native-firebase/auth';
 import { doc, getFirestore, onSnapshot } from '@react-native-firebase/firestore';
-import { decideGate, routeFor, shouldRevalidate, type GateFacts } from '@/src/firebase/subscriptions/gate';
+import {
+  decideGate,
+  routeFor,
+  shouldRevalidate,
+  type GateFacts,
+  type GateRoute,
+} from '@/src/firebase/subscriptions/gate';
 import { readConfig, validate, TransportError } from '@/src/firebase/subscriptions/api';
+import {
+  readMaintenancePolicy,
+  subscribeMaintenancePolicy,
+} from '@/src/firebase/release/maintenance';
+import {
+  maintenanceMessage,
+  maintenanceStateAt,
+  type MaintenanceRead,
+} from '@/src/utils/maintenancePolicy';
 import {
   clearSealedAccessCache,
   effectiveOfflineNowMs,
@@ -48,12 +63,18 @@ export interface SessionSnapshot {
 
 interface SessionValue {
   decision: GateDecision;
-  route: 'Login' | 'Subscription' | 'Main' | 'Blocked';
+  route: GateRoute;
   user: SessionSnapshot | null;
   access: AccessResult | null;
   integrityTampered: boolean;
   tamperReasons: string[];
   refresh: () => Promise<void>;
+  /** The sentence the maintenance screen shows while the notice is in force. */
+  maintenanceText: string;
+  /** Whether a notice is currently in force, for screens that must not offer a way past it. */
+  maintenanceActive: boolean;
+  /** "Check again": force a server read of the notice and re-arm the listener. */
+  retryMaintenance: () => Promise<void>;
 }
 
 const Ctx = createContext<SessionValue | null>(null);
@@ -66,6 +87,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [transportFailed, setTransportFailed] = useState(false);
   const [sealedCache, setSealedCache] = useState<SealedAccessRecord | null>(null);
   const [config, setConfig] = useState<AppConfigDoc>(CONFIG_DEFAULTS);
+  /**
+   * The service notice, as last read. Held as `null` until the first read answers, so the gate
+   * does not invent an all-clear before it has asked: `decideGate` only blocks on a positive
+   * `true`, and "not asked yet" is therefore the same as "not in force" for the few hundred
+   * milliseconds before the read lands.
+   */
+  const [maintenance, setMaintenance] = useState<MaintenanceRead | null>(null);
+  /** Bumped by "Check again" so the listener effect re-arms with a fresh server read. */
+  const [maintenanceEpoch, setMaintenanceEpoch] = useState(0);
   const [nowMs, setNowMs] = useState(() => trustedNowSyncMs());
   const [integrityTampered, setIntegrityTampered] = useState(() => {
     const report = checkRuntimeIntegritySync();
@@ -153,6 +183,49 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       .then(setConfig)
       .catch(() => setConfig(CONFIG_DEFAULTS));
   }, [verifyIntegrityNow]);
+
+  /**
+   * The notice is read on every boot — signed in or not — because a device parked on Login is
+   * still a device the operator meant to hold. The first read decides the boot verdict, and the
+   * listener keeps it current afterwards, so a switch flipped while the app is open lands on
+   * every phone without waiting for a restart.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    void readMaintenancePolicy({ force: maintenanceEpoch > 0 }).then((read) => {
+      if (!cancelled) setMaintenance(read);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [maintenanceEpoch]);
+
+  useEffect(() => {
+    // Re-armed on every "Check again" as well: a notice published right after the retry must
+    // still be delivered, and a listener that died quietly would otherwise never be replaced.
+    return subscribeMaintenancePolicy(
+      (read) => setMaintenance(read),
+      () => {
+        /* transient listener errors keep the last good value; the next boot retries it */
+      },
+    );
+  }, [maintenanceEpoch]);
+
+  /**
+   * The gate evaluates the window against `nowMs`, which otherwise only moves on auth or
+   * server-time events. A notice with a `startsAt`/`endsAt` window needs the clock to move on
+   * its own: without this tick a device left open across the boundary stays on the old
+   * verdict — a scheduled notice never became active, and an active one never self-cleared —
+   * until an unrelated state change or a restart. 30 s keeps the transition prompt enough
+   * for an operator's schedule while costing one cheap re-render per interval, and the
+   * interval only exists while a windowed notice is actually held.
+   */
+  useEffect(() => {
+    const policy = maintenance?.policy;
+    if (!policy || (policy.startsAt === null && policy.endsAt === null)) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [maintenance]);
 
   useEffect(() => {
     if (!uid) {
@@ -330,9 +403,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const effectiveOfflineNow = effectiveOfflineNowMs(nowMs, sealedCache, getMonotonicUptimeMs());
 
+  /**
+   * The notice is evaluated against the same clock the rest of the gate uses, so a window that
+   * has ended stops blocking at the moment the device believes it ended — not at the next read.
+   */
+  const maintenanceInForce = useMemo(
+    () => maintenance?.outcome === 'ok' && maintenanceStateAt(maintenance.policy, nowMs) === 'active',
+    [maintenance, nowMs],
+  );
+
   const facts: GateFacts = useMemo(
     () => ({
       uid,
+      maintenanceActive: maintenanceInForce,
       authHydrated,
       authInitFailed,
       liveUid,
@@ -357,18 +440,22 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       effectiveOfflineNow,
       config,
       integrityTampered,
+      maintenanceInForce,
     ],
   );
 
   const decision = decideGate(facts);
 
-  // Presence is only meaningful for someone who is allowed in.
-  useEffect(() => {
-    if (decision !== 'ready' && decision !== 'offlineCached') return;
-    return startPresenceHeartbeat();
-  }, [decision, uid]);
+  const retryMaintenance = useCallback(async () => {
+    setMaintenanceEpoch((e) => e + 1);
+  }, []);
+
+  const maintenanceText = maintenance?.outcome === 'ok'
+    ? maintenanceMessage(maintenance.policy)
+    : '';
 
   const access = liveUid === uid ? live : null;
+
   const value: SessionValue = useMemo(
     () => ({
       decision,
@@ -378,9 +465,28 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       integrityTampered,
       tamperReasons,
       refresh,
+      maintenanceText,
+      maintenanceActive: maintenanceInForce,
+      retryMaintenance,
     }),
-    [decision, user, access, integrityTampered, tamperReasons, refresh],
+    [
+      decision,
+      user,
+      access,
+      integrityTampered,
+      tamperReasons,
+      refresh,
+      maintenanceText,
+      maintenanceInForce,
+      retryMaintenance,
+    ],
   );
+
+  // Presence is only meaningful for someone who is allowed in.
+  useEffect(() => {
+    if (decision !== 'ready' && decision !== 'offlineCached') return;
+    return startPresenceHeartbeat();
+  }, [decision, uid]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

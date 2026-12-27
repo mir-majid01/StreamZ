@@ -417,7 +417,9 @@ describe('VipExtraSourcesService', () => {
       expect(feed.items).toHaveLength(1);
       expect(feed.items[0].id).toBe('tb:LNr3tyl5pI5KUM8BecGtyQ:427229025274675');
       expect(feed.errors).toHaveLength(1);
-      expect(feed.errors[0]).toContain('MissingShareCode');
+      // Masked share code only — full code/URL must not reach UI text.
+      expect(feed.errors[0]).toContain('Mi…de');
+      expect(feed.errors[0]).not.toContain('MissingShareCode');
     });
   });
 

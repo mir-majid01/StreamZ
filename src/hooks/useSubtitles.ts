@@ -10,10 +10,12 @@ import {
 } from '@/src/utils/subtitles';
 import {
   findDefaultSubtitleTrack,
+  findSubtitleTrackByLanguages,
   loadFirstReadableSubtitle,
   mergeSubtitleSearchResults,
   resolveSubtitleSelection,
   sortSubtitleTracks,
+  sortSubtitleTracksByLanguages,
   subtitleCandidateUrls,
   subtitleMediaKey,
 } from '@/src/utils/subtitleSearch';
@@ -57,6 +59,13 @@ interface UseSubtitlesArgs {
   format?: 'srt' | 'vtt';
   /** Extractor sidecar tracks (Streamflix Videasy/Vidzee), shown above Wyzie. */
   extraTracks?: WyzieSubtitle[];
+  /**
+   * Hindi subtitle fallback order (['hi', 'en']) when wanted audio is Hindi
+   * but no Hindi dub is language-proven. Sorts by this order and
+   * auto-selects the first match — but never overrides an explicit user
+   * pick or explicit Off.
+   */
+  fallbackLanguages?: readonly string[] | null;
 }
 
 const MAX_TRACKS = 80;
@@ -106,6 +115,7 @@ export const useSubtitles = ({
   localTracks,
   format = 'srt',
   extraTracks = NO_EXTRA_TRACKS,
+  fallbackLanguages = null,
 }: UseSubtitlesArgs) => {
   /**
    * Media identity is TMDB id + media type + season + episode. Every state
@@ -140,6 +150,12 @@ export const useSubtitles = ({
     key: mediaKey,
     done: false,
   });
+  // Explicit user choice (a track, or Off). The Hindi fallback may replace
+  // an AUTO selection when dub evidence settles, never this.
+  const explicitPickRef = useRef<{ key: string; done: boolean }>({
+    key: mediaKey,
+    done: false,
+  });
 
   const searchActive = Boolean(enabled && tmdbId && !useLocal);
   const remoteMatches = remoteState.key === mediaKey;
@@ -153,18 +169,26 @@ export const useSubtitles = ({
     [extraTracks],
   );
 
+  const fallbackKey = fallbackLanguages?.join(',') ?? '';
   const sortedRemoteTracks = useMemo(
-    () => sortSubtitleTracks(remoteTracks, defaultLanguage),
-    [remoteTracks, defaultLanguage],
+    () =>
+      fallbackLanguages?.length
+        ? sortSubtitleTracksByLanguages(remoteTracks, fallbackLanguages)
+        : sortSubtitleTracks(remoteTracks, defaultLanguage),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [remoteTracks, defaultLanguage, fallbackKey],
   );
 
   const orderedTracks = useMemo<SubtitleTrack[]>(() => {
     if (useLocal) return localTracks as LocalDownloadedSubtitle[];
-    return [...extraTracks, ...sortedRemoteTracks];
+    const extras = fallbackLanguages?.length
+      ? sortSubtitleTracksByLanguages(extraTracks, fallbackLanguages)
+      : extraTracks;
+    return [...extras, ...sortedRemoteTracks];
     // `extraKey` captures the ids; extraTracks metadata changes on source
     // change are rare and the list identity is stable per resolution.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useLocal, localTracks, extraKey, sortedRemoteTracks]);
+  }, [useLocal, localTracks, extraKey, sortedRemoteTracks, fallbackKey]);
 
   // Auto-selection prefers provider tracks (which carry alternate URLs from
   // both VDRK and Wyzie) and falls back to stream sidecars only when no
@@ -173,12 +197,19 @@ export const useSubtitles = ({
     () =>
       useLocal
         ? orderedTracks[0] ?? null
-        : findDefaultSubtitleTrack(
-            sortedRemoteTracks,
-            extraTracks,
-            defaultLanguage,
-          ),
-    [useLocal, orderedTracks, sortedRemoteTracks, extraTracks, defaultLanguage],
+        : fallbackLanguages?.length
+          ? findSubtitleTrackByLanguages(
+              sortedRemoteTracks,
+              extraTracks,
+              fallbackLanguages,
+            )
+          : findDefaultSubtitleTrack(
+              sortedRemoteTracks,
+              extraTracks,
+              defaultLanguage,
+            ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [useLocal, orderedTracks, sortedRemoteTracks, extraTracks, defaultLanguage, fallbackKey],
   );
 
   const rawSelectedId =
@@ -213,52 +244,77 @@ export const useSubtitles = ({
       warning: null,
     });
 
-    void (async () => {
-      const [wyzieRes, vdrkRes] = await Promise.allSettled([
-        WyzieService.searchSubtitles({ tmdbId, season, episode, format }),
-        VdrkSubtitleService.searchSubtitlesDetailed({
-          tmdbId,
-          season,
-          episode,
-        }),
-      ]);
+    // Progressive merge: publish each provider's result as it settles
+    // instead of waiting for both. VDRK currently hangs until its timeout
+    // (Batch12/13: 16/16 titles, TLS completes, no response), and the old
+    // Promise.allSettled gate delayed working Wyzie tracks — and
+    // auto-selection — by that full timeout on every title. `loading`
+    // stays true until both settle so "searching" remains honest.
+    const outcome = {
+      wyzieTracks: [] as WyzieSubtitle[],
+      wyzieError: null as string | null,
+      wyzieSettled: false,
+      vdrkTracks: [] as WyzieSubtitle[],
+      vdrkError: null as string | null,
+      vdrkSettled: false,
+    };
+    const publish = () => {
       if (cancelled) return;
-
-      const wyzieTracks =
-        wyzieRes.status === 'fulfilled' ? wyzieRes.value : [];
-      const wyzieError =
-        wyzieRes.status === 'rejected'
-          ? errorMessage(wyzieRes.reason, 'search failed')
-          : null;
-      const vdrk =
-        vdrkRes.status === 'fulfilled'
-          ? vdrkRes.value
-          : {
-              tracks: [],
-              error: errorMessage(vdrkRes.reason, 'search failed'),
-            };
       const merged = mergeSubtitleSearchResults(
         {
-          wyzieTracks,
-          wyzieError,
-          vdrkTracks: vdrk.tracks,
-          vdrkError: vdrk.error,
+          wyzieTracks: outcome.wyzieTracks,
+          wyzieError: outcome.wyzieSettled ? outcome.wyzieError : null,
+          vdrkTracks: outcome.vdrkTracks,
+          vdrkError: outcome.vdrkSettled ? outcome.vdrkError : null,
         },
         MAX_TRACKS,
       );
       setRemoteState({
         key: mediaKey,
         tracks: merged.tracks,
-        loading: false,
-        error: merged.error,
+        loading: !(outcome.wyzieSettled && outcome.vdrkSettled),
+        // No error verdict until both providers settled: the pending one
+        // may still deliver tracks.
+        error:
+          outcome.wyzieSettled && outcome.vdrkSettled ? merged.error : null,
         warning: merged.warning,
       });
-    })();
+    };
+    void WyzieService.searchSubtitles({ tmdbId, season, episode, format }).then(
+      (tracks) => {
+        outcome.wyzieTracks = tracks;
+        outcome.wyzieSettled = true;
+        publish();
+      },
+      (reason: unknown) => {
+        outcome.wyzieError = errorMessage(reason, 'search failed');
+        outcome.wyzieSettled = true;
+        publish();
+      },
+    );
+    void VdrkSubtitleService.searchSubtitlesDetailed({
+      tmdbId,
+      season,
+      episode,
+      mediaType,
+    }).then(
+      (vdrk) => {
+        outcome.vdrkTracks = vdrk.tracks;
+        outcome.vdrkError = vdrk.error;
+        outcome.vdrkSettled = true;
+        publish();
+      },
+      (reason: unknown) => {
+        outcome.vdrkError = errorMessage(reason, 'search failed');
+        outcome.vdrkSettled = true;
+        publish();
+      },
+    );
 
     return () => {
       cancelled = true;
     };
-  }, [mediaKey, tmdbId, season, episode, enabled, useLocal, format]);
+  }, [mediaKey, tmdbId, mediaType, season, episode, enabled, useLocal, format]);
 
   // Auto-select the first track that matches the default language (once per
   // media identity). For offline local tracks, auto-select the first track.
@@ -272,9 +328,22 @@ export const useSubtitles = ({
       // leave a ghost selection active.
       setSelectionState({ key: mediaKey, id: null });
     }
-    if (selectedId != null) return;
-    if (didAutoSelectRef.current.done) return;
+    if (explicitPickRef.current.key !== mediaKey) {
+      explicitPickRef.current = { key: mediaKey, done: false };
+    }
+    if (explicitPickRef.current.done) return;
     if (!defaultTrack) return;
+    if (selectedId != null) {
+      // Already auto-selected. Only the Hindi fallback may upgrade that
+      // auto pick (e.g. English auto-picked before dub discovery settled
+      // with no proven Hindi dub, Hindi subs now lead). Explicit picks
+      // and explicit Off returned above and are never overridden.
+      if (!fallbackLanguages?.length) return;
+      if (selectedId === defaultTrack.id) return;
+      setSelectionState({ key: mediaKey, id: defaultTrack.id });
+      return;
+    }
+    if (didAutoSelectRef.current.done && !fallbackLanguages?.length) return;
     didAutoSelectRef.current = { key: mediaKey, done: true };
     setSelectionState({ key: mediaKey, id: defaultTrack.id });
   }, [
@@ -284,13 +353,15 @@ export const useSubtitles = ({
     selectedId,
     rawSelectedId,
     useLocal,
+    fallbackKey,
   ]);
 
   const selectTrack = useCallback(
     (id: string | null) => {
       // Any manual selection (including explicit "Off") disables auto-select
-      // for this media identity only.
+      // for this media identity only, including the Hindi fallback.
       didAutoSelectRef.current = { key: mediaKey, done: true };
+      explicitPickRef.current = { key: mediaKey, done: true };
       setSelectionState({ key: mediaKey, id });
     },
     [mediaKey],

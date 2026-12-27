@@ -24,6 +24,7 @@ import { HomeScreen } from '@/src/screens/HomeScreen';
 import { SettingsScreen } from '@/src/screens/SettingsScreen';
 import { LiveTvScreen } from '@/src/screens/LiveTvScreen';
 import { LIVE_TV_CONFIG } from '@/src/config/env';
+import { StreamZErrorBoundary } from '@/src/components/StreamZErrorBoundary';
 import { BRAND_COLOR, TEXT_COLOR } from '@/src/theme/tokens';
 import { mark } from '@/src/utils/startupTiming';
 import { holdVerticalInsets } from '@/src/utils/shellInsets';
@@ -116,9 +117,16 @@ export const TabNavigator = () => {
       tabBar={renderTabBar}
       screenOptions={screenOptions}
     >
+      {/* Batch15: per-tab boundaries — a crash in one tab renders its own
+          retry state instead of unmounting the whole navigator (the root
+          boundary in App.tsx then never has to fire for these). */}
       <Tab.Screen
         name="Home"
-        component={HomeScreen}
+        component={() => (
+          <StreamZErrorBoundary key="tab-home">
+            <HomeScreen />
+          </StreamZErrorBoundary>
+        )}
         options={{
           tabBarIcon: ({ color, size }) => <HomeIcon color={color} size={size} />,
         }}
@@ -126,7 +134,11 @@ export const TabNavigator = () => {
       {LIVE_TV_CONFIG.enabled ? (
         <Tab.Screen
           name="Live"
-          component={LiveTvScreen}
+          component={() => (
+            <StreamZErrorBoundary key="tab-live">
+              <LiveTvScreen />
+            </StreamZErrorBoundary>
+          )}
           options={{
             tabBarIcon: ({ color, size }) => (
               <LiveIcon color={color} size={size} />
@@ -136,7 +148,11 @@ export const TabNavigator = () => {
       ) : null}
       <Tab.Screen
         name="Settings"
-        component={SettingsScreen}
+        component={() => (
+          <StreamZErrorBoundary key="tab-settings">
+            <SettingsScreen />
+          </StreamZErrorBoundary>
+        )}
         options={{
           tabBarIcon: ({ color, size }) => (
             <SettingsIcon color={color} size={size} />

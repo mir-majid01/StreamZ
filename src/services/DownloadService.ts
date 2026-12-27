@@ -5,6 +5,12 @@ import { getExistingDownloadTasks } from '@kesha-antonov/react-native-background
 import type { ReactVideoSource } from 'react-native-video';
 import { getTitle, type MediaItem } from '@/src/types';
 import { originOf } from '@/src/utils/streamUrl';
+import { downloadRetryDelayMs } from '@/src/utils/downloadRetry';
+import {
+  downloadFileRanged,
+  probeRangeSupport,
+  RANGED_MIN_FILE_BYTES,
+} from '@/src/utils/rangedDownload';
 import type { PlaybackServer } from '@/src/hooks/useServers';
 import {
   WEBVIEW_USER_AGENT,
@@ -39,9 +45,16 @@ import {
   isCompleteMediaSegment,
   isPlausibleDownload,
   looksLikeErrorBody,
+  needsMoovTrailerCheck,
+  validateIsoBmffTransfer,
   type DownloadedKind,
 } from '@/src/utils/downloadIntegrity';
 import { WyzieService } from './WyzieService';
+import {
+  downloadSourceFingerprint,
+  extForUrl,
+  sniffContainerExt,
+} from '@/src/utils/downloadSource';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -104,6 +117,8 @@ export interface DownloadJob {
   audioRenditionUri?: string;
   /** Human-readable name for the selected HLS audio rendition. */
   audioRenditionName?: string;
+  /** Fingerprint of the encode/dub the on-disk segments belong to. */
+  segmentSourceFingerprint?: string;
   subtitleLanguage?: string;
   /** Local subtitle files written next to the video (default language). */
   subtitles?: LocalDownloadedSubtitle[];
@@ -212,15 +227,6 @@ const inferKind = (url: string): 'hls' | 'file' => {
   return 'file';
 };
 
-const extForUrl = (url: string, fallback = 'ts'): string => {
-  const lower = url.split('?')[0].toLowerCase();
-  const dot = lower.lastIndexOf('.');
-  if (dot === -1) return fallback;
-  const ext = lower.slice(dot + 1);
-  if (ext.length > 5) return fallback;
-  return ext;
-};
-
 const assertPlausibleDownload = async (
   destFile: File,
   kind: DownloadedKind,
@@ -253,16 +259,56 @@ const assertPlausibleSegment = async (
 
 const IOS_UNSUPPORTED_EXTS = new Set(['webm', 'mkv', 'avi']);
 
-const jobIdFor = (
-  item: MediaItem,
+/**
+ * Audio language as it appears in a job id: `hi`/`hin`/`Hindi` all become
+ * `hi`, so the same dub requested under different labels de-dupes to one
+ * job. Languages `normalizeAudioLanguageCode` does not know keep a
+ * sanitized form of their label instead of collapsing to '' — otherwise a
+ * Bengali and a Punjabi download would share an id. Empty/und/default/
+ * original means "no language chosen" and yields '', which keeps the id
+ * byte-identical to the pre-language format.
+ */
+const audioLanguageForJobId = (raw?: string | null): string => {
+  const normalized = normalizeAudioLanguageCode(raw);
+  if (normalized) return normalized;
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  if (
+    !cleaned ||
+    cleaned === 'und' ||
+    cleaned === 'unknown' ||
+    cleaned === 'default' ||
+    cleaned === 'original'
+  ) {
+    return '';
+  }
+  return cleaned
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24)
+    .replace(/-+$/, '');
+};
+
+/**
+ * Identity of a download job. The audio language is part of it: a Hindi and
+ * an English download of the same title at the same quality are different
+ * files, and without the language in the id the second enqueue de-duped
+ * onto the first job and silently returned the wrong dub. Jobs persisted
+ * by older builds have no `-a<lang>` suffix; `enqueue` still recognises
+ * those (see there), and a job with no language chosen keeps the old id.
+ */
+export const jobIdFor = (
+  item: Pick<MediaItem, 'id' | 'media_type'>,
   season: number | undefined,
   episode: number | undefined,
   qualityHeight: number,
+  audioLanguage?: string,
 ): string => {
   const media = item.media_type ?? 'movie';
   const suffix =
     season != null && episode != null ? `-s${season}e${episode}` : '';
-  return `${media}-${item.id}${suffix}-q${qualityHeight}`;
+  const language = audioLanguageForJobId(audioLanguage);
+  const languageSuffix = language ? `-a${language}` : '';
+  return `${media}-${item.id}${suffix}-q${qualityHeight}${languageSuffix}`;
 };
 
 const buildHeaders = (
@@ -403,14 +449,21 @@ class DownloadServiceImpl {
     item: Pick<MediaItem, 'id' | 'media_type'>,
     season?: number,
     episode?: number,
+    audioLanguage?: string,
   ): DownloadJob | undefined {
     const media = item.media_type ?? 'movie';
+    // When a language is named, only a job for that dub matches — a job
+    // with no recorded language is not evidence of Hindi. Callers that do
+    // not pass a language keep the old any-language behaviour.
+    const wantedLanguage = audioLanguageForJobId(audioLanguage);
     for (const j of this.jobs.values()) {
       if (
         (j.item.media_type ?? 'movie') === media &&
         j.item.id === item.id &&
         j.season === season &&
-        j.episode === episode
+        j.episode === episode &&
+        (!wantedLanguage ||
+          audioLanguageForJobId(j.audioLanguage) === wantedLanguage)
       ) {
         return j;
       }
@@ -518,21 +571,47 @@ class DownloadServiceImpl {
       );
     }
 
-    const id = jobIdFor(item, opts.season, opts.episode, opts.qualityHeight);
+    const id = jobIdFor(
+      item,
+      opts.season,
+      opts.episode,
+      opts.qualityHeight,
+      opts.audioLanguage,
+    );
     const kind =
       opts.kind ?? (opts.streamUri ? inferKind(opts.streamUri) : 'hls');
 
+    // Backward compat: jobs persisted before the language entered the id
+    // sit under the language-less id. If that job is for the same dub being
+    // requested now, it *is* this download — adopt it (keeping its id and
+    // on-disk directory) instead of starting a duplicate. A legacy job for
+    // a different (or unrecorded) language is not adopted.
+    const legacyId = jobIdFor(
+      item,
+      opts.season,
+      opts.episode,
+      opts.qualityHeight,
+    );
+    const legacyJob = legacyId !== id ? this.jobs.get(legacyId) : undefined;
+    const existing =
+      this.jobs.get(id) ??
+      (legacyJob &&
+      audioLanguageForJobId(legacyJob.audioLanguage) ===
+        audioLanguageForJobId(opts.audioLanguage)
+        ? legacyJob
+        : undefined);
+
     // Restart a hung queued / paused / failed job instead of returning it
     // forever. In-flight and completed jobs still de-dupe.
-    const existing = this.jobs.get(id);
     if (existing) {
+      const existingId = existing.id;
       if (
         existing.status === 'queued' ||
         existing.status === 'paused' ||
         existing.status === 'failed'
       ) {
-        this.cancelled.delete(id);
-        this.updateJob(id, {
+        this.cancelled.delete(existingId);
+        this.updateJob(existingId, {
           streamUri: opts.streamUri ?? existing.streamUri,
           kind,
           headers: opts.headers ?? existing.headers,
@@ -548,10 +627,10 @@ class DownloadServiceImpl {
           error: undefined,
           status: 'queued',
         });
-        void this.process(id, opts).catch((e) => {
-          log('unhandled process error for', id, e);
+        void this.process(existingId, opts).catch((e) => {
+          log('unhandled process error for', existingId, e);
         });
-        return this.jobs.get(id)!;
+        return this.jobs.get(existingId)!;
       }
       return existing;
     }
@@ -852,7 +931,7 @@ class DownloadServiceImpl {
       totalBytes: 0,
     });
 
-    const ext = extForUrl(url, 'mp4');
+    const ext = extForUrl(url, 'file');
     if (Platform.OS === 'ios' && IOS_UNSUPPORTED_EXTS.has(ext)) {
       this.updateJob(id, {
         status: 'failed',
@@ -879,31 +958,103 @@ class DownloadServiceImpl {
     // floor alone would wave through as "complete".
     let reportedTotal = 0;
     for (let attempt = 1; attempt <= SEGMENT_RETRIES; attempt++) {
+      reportedTotal = 0;
       if (this.cancelled.has(id)) return;
       const controller = new AbortController();
       this.trackAbort(id, controller);
       try {
-        await File.downloadFileAsync(url, partFile, {
-          headers: job.headers,
-          idempotent: true,
-          signal: controller.signal,
-          onProgress: ({ bytesWritten, totalBytes }) => {
-            if (this.cancelled.has(id)) return;
-            if (totalBytes > 0) reportedTotal = totalBytes;
-            this.updateJob(id, {
-              bytesWritten,
-              totalBytes: totalBytes > 0 ? totalBytes : undefined,
-            });
-          },
-        });
+        // Big direct files go through parallel range requests when the host
+        // honours them (signed R2, workers.dev and cdn fronts overwhelmingly
+        // do): one connection's throughput is the old ceiling, and a failure
+        // at 90% restarted from zero. Small files, or hosts that answer a
+        // range probe with 200, keep the plain single-stream path.
+        const probe = await probeRangeSupport(url, job.headers, controller.signal);
+        if (probe.supported && probe.totalSize >= RANGED_MIN_FILE_BYTES) {
+          reportedTotal = probe.totalSize;
+          this.updateJob(id, { totalBytes: probe.totalSize });
+          await downloadFileRanged(url, partFile, {
+            headers: job.headers,
+            totalSize: probe.totalSize,
+            signal: controller.signal,
+            onProgress: (bytes, total) => {
+              if (this.cancelled.has(id)) return;
+              this.updateJob(id, { bytesWritten: bytes, totalBytes: total });
+            },
+          });
+        } else {
+          await File.downloadFileAsync(url, partFile, {
+            headers: job.headers,
+            idempotent: true,
+            signal: controller.signal,
+            onProgress: ({ bytesWritten, totalBytes }) => {
+              if (this.cancelled.has(id)) return;
+              if (totalBytes > 0) reportedTotal = totalBytes;
+              this.updateJob(id, {
+                bytesWritten,
+                totalBytes: totalBytes > 0 ? totalBytes : undefined,
+              });
+            },
+          });
+        }
         await assertPlausibleDownload(partFile, 'file');
-        // Server told us how big the file is; if what landed is materially
-        // smaller, the connection dropped mid-transfer. Treat that as a failure
-        // (retryable) rather than a completed-but-corrupt download.
+        // Container sniff on a bounded head read: an error page or wrong
+        // content must not complete as a movie. (assertPlausibleDownload
+        // reads the whole file; head slice keeps this cheap.)
+        let sniffed: string | null = null;
+        try {
+          const head = new Uint8Array(
+            await partFile.slice(0, 8192).arrayBuffer(),
+          );
+          sniffed = sniffContainerExt(head);
+          if (!sniffed) {
+            throw new Error('Downloaded file is not a recognised media container');
+          }
+          if (Platform.OS === 'ios' && IOS_UNSUPPORTED_EXTS.has(sniffed)) {
+            throw new Error(
+              `${sniffed.toUpperCase()} cannot be played offline on iOS`,
+            );
+          }
+        } catch (e) {
+          if (e instanceof Error && /container|iOS/.test(e.message)) throw e;
+          // Slice unsupported on this platform build: size checks below
+          // still apply; do not fail a good download for a probe error.
+        }
+        // Batch15: trailer integrity on bounded head+tail windows — a body cut
+        // before the moov atom passes the head sniff and the size floor, then
+        // fails (or plays corruption) in the offline player. Never read the
+        // whole file here: a 2 GB movie cannot go through JS memory.
+        try {
+          if (sniffed && needsMoovTrailerCheck(sniffed)) {
+            const size = partFile.size ?? 0;
+            const head = new Uint8Array(
+              await partFile.slice(0, Math.min(8192, size)).arrayBuffer(),
+            );
+            const tail = new Uint8Array(
+              await partFile.slice(Math.max(0, size - 16384), size).arrayBuffer(),
+            );
+            if (!validateIsoBmffTransfer(head, tail)) {
+              throw new Error(
+                `Incomplete download (missing video header/trailer)`,
+              );
+            }
+          }
+        } catch (e) {
+          if (
+            e instanceof Error &&
+            /Incomplete download \(missing/.test(e.message)
+          ) {
+            throw e;
+          }
+          // slice unsupported on this platform: the reportedTotal check below
+          // still catches the common truncation case.
+        }
+        // Server told us how big the file is; anything smaller is a
+        // truncated transfer (the old 95% rule waved through a missing
+        // trailing moov). Larger stays allowed (gzip-encoded bodies).
         if (
           reportedTotal > 0 &&
           partFile.size != null &&
-          partFile.size < reportedTotal * 0.95
+          partFile.size < reportedTotal
         ) {
           throw new Error(
             `Incomplete download (${partFile.size} of ${reportedTotal} bytes)`,
@@ -934,7 +1085,7 @@ class DownloadServiceImpl {
           e,
         );
         if (this.cancelled.has(id)) return;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }
@@ -1041,13 +1192,73 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 3) Build URL maps and prepare the segments folder.
+    // 3) Source-identity gate: on-disk segments are positional files.
+    // If this pass resolved a different encode/dub than the partial on
+    // disk, reusing them splices two streams into one corrupt file.
+    // Mismatch (or legacy partial with no provenance) purges segments.
     const segmentsDirUri = `${job.localDir}/segments`;
+    const fingerprint = downloadSourceFingerprint({
+      qualityHeight,
+      audioLanguage: job.audioLanguage,
+      variant: chosenVariant,
+      audio: chosenAudio,
+      video: media,
+      audioPlaylist: audioMedia,
+    });
+    const markerFile = new File(`${segmentsDirUri}/.source-fingerprint`);
+    let storedFingerprint: string | null = null;
+    try {
+      if (markerFile.exists) storedFingerprint = (await markerFile.text()).trim();
+    } catch {
+      storedFingerprint = null;
+    }
+    storedFingerprint = storedFingerprint || job.segmentSourceFingerprint || null;
+    let existingSegmentFiles = 0;
+    try {
+      const dir = new Directory(segmentsDirUri);
+      if (dir.exists) {
+        existingSegmentFiles = dir
+          .list()
+          .filter((entry) => !entry.uri.endsWith('.source-fingerprint')).length;
+      }
+    } catch {
+      existingSegmentFiles = 0;
+    }
+    if (
+      existingSegmentFiles > 0 &&
+      storedFingerprint !== fingerprint
+    ) {
+      log('download source changed; purging partial segments', id);
+      try {
+        const dir = new Directory(segmentsDirUri);
+        if (dir.exists) dir.delete();
+      } catch {
+        /* recreated below */
+      }
+      for (const stale of ['video.m3u8', 'audio.m3u8', 'local.m3u8']) {
+        try {
+          const f = new File(job.localDir, stale);
+          if (f.exists) f.delete();
+        } catch {
+          /* noop */
+        }
+      }
+    }
     try {
       new Directory(segmentsDirUri).create({ intermediates: true });
     } catch {
       /* exists */
     }
+    try {
+      if (markerFile.exists) markerFile.delete();
+      markerFile.create();
+      markerFile.write(fingerprint);
+    } catch {
+      /* job record below is the fallback */
+    }
+    this.updateJob(id, { segmentSourceFingerprint: fingerprint });
+
+    // 4) Build URL maps.
 
     const absLocal = (rel: string): string => {
       const dir = job.localDir.endsWith('/')
@@ -1061,7 +1272,7 @@ class DownloadServiceImpl {
     const segmentTasks: { uri: string; destRel: string }[] = [];
 
     media.mapInits.forEach((uri, i) => {
-      const rel = `segments/init-${i}.${extForUrl(uri, 'mp4')}`;
+      const rel = `segments/init-${i}.${extForUrl(uri, 'init')}`;
       urlMap.set(uri, rel);
       sidecars.push({ uri, destRel: rel, kind: 'init' });
     });
@@ -1071,7 +1282,7 @@ class DownloadServiceImpl {
       sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
     });
     media.segments.forEach((seg, idx) => {
-      const rel = `segments/${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+      const rel = `segments/${pad(idx)}.${extForUrl(seg.uri, 'segment')}`;
       urlMap.set(seg.uri, rel);
       segmentTasks.push({ uri: seg.uri, destRel: rel });
     });
@@ -1080,7 +1291,7 @@ class DownloadServiceImpl {
     if (audioMedia) {
       const map = new Map<string, string>();
       audioMedia.mapInits.forEach((uri, i) => {
-        const rel = `segments/aud-init-${i}.${extForUrl(uri, 'mp4')}`;
+        const rel = `segments/aud-init-${i}.${extForUrl(uri, 'init')}`;
         map.set(uri, rel);
         sidecars.push({ uri, destRel: rel, kind: 'init' });
       });
@@ -1090,7 +1301,7 @@ class DownloadServiceImpl {
         sidecars.push({ uri: k.uri, destRel: rel, kind: 'key' });
       });
       audioMedia.segments.forEach((seg, idx) => {
-        const rel = `segments/aud-${pad(idx)}.${extForUrl(seg.uri, 'ts')}`;
+        const rel = `segments/aud-${pad(idx)}.${extForUrl(seg.uri, 'segment')}`;
         map.set(seg.uri, rel);
         segmentTasks.push({ uri: seg.uri, destRel: rel });
       });
@@ -1107,7 +1318,7 @@ class DownloadServiceImpl {
       totalBytes: 0,
     });
 
-    // 4) Download every sidecar (init + key) first.
+    // 5) Download every sidecar (init + key) first.
     for (const sc of sidecars) {
       const ok = await this.downloadSidecar(id, sc.uri, absLocal(sc.destRel));
       if (!ok) {
@@ -1123,7 +1334,7 @@ class DownloadServiceImpl {
       if (this.cancelled.has(id)) return;
     }
 
-    // 5) Segments — concurrent with a small pool.
+    // 6) Segments — concurrent with a small pool.
     let cursor = 0;
 
     const runner = async () => {
@@ -1153,7 +1364,34 @@ class DownloadServiceImpl {
       return;
     }
 
-    // 6) Rewrite playlist(s) to relative local paths and save local.m3u8.
+    // Batch15: final sweep before the playlist is rewritten — every segment
+    // file must exist and be non-empty. A resume edge (job crashed between
+    // markSegmentComplete and the write reaching disk) previously produced a
+    // "completed" playlist with holes; the player then failed far from the
+    // cause. A stat per file is cheap next to the transfer itself.
+    {
+      let emptyHits = 0;
+      let firstMissing = '';
+      for (const entry of segmentTasks) {
+        const f = new File(absLocal(entry.destRel));
+        if (!f.exists || (f.size != null && f.size <= 0)) {
+          emptyHits += 1;
+          if (!firstMissing) firstMissing = entry.destRel;
+        }
+      }
+      if (emptyHits > 0) {
+        this.updateJob(id, {
+          status: 'failed',
+          error:
+            emptyHits === 1
+              ? `Segment file missing/empty: ${firstMissing}`
+              : `${emptyHits} segment files missing or empty (first: ${firstMissing})`,
+        });
+        return;
+      }
+    }
+
+    // 7) Rewrite playlist(s) to relative local paths and save local.m3u8.
     try {
       const { playlist: rewrittenVideo, leftoverRemoteUris } =
         rewriteMediaPlaylist(media.rawText, variantUri, urlMap);
@@ -1305,7 +1543,7 @@ class DownloadServiceImpl {
         }
         log('sidecar download failed', `attempt ${attempt}/${SEGMENT_RETRIES}`, url, e);
         if (this.cancelled.has(id)) return false;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }
@@ -1371,12 +1609,14 @@ class DownloadServiceImpl {
       const controller = new AbortController();
       this.trackAbort(id, controller);
       let last = 0;
+      let segmentTotal = 0;
       try {
         await File.downloadFileAsync(url, partFile, {
           headers: job.headers,
           idempotent: true,
           signal: controller.signal,
-          onProgress: ({ bytesWritten }) => {
+          onProgress: ({ bytesWritten, totalBytes }) => {
+            if (totalBytes > 0) segmentTotal = totalBytes;
             const delta = bytesWritten - last;
             last = bytesWritten;
             if (delta <= 0) return;
@@ -1391,6 +1631,15 @@ class DownloadServiceImpl {
         // still exceed the size floor, so only a body that parses as a media
         // segment is promoted.
         await assertPlausibleSegment(partFile, idx);
+        if (
+          segmentTotal > 0 &&
+          partFile.size != null &&
+          partFile.size < segmentTotal
+        ) {
+          throw new Error(
+            `Segment ${idx} truncated (${partFile.size} of ${segmentTotal} bytes)`,
+          );
+        }
         try {
           if (destFile.exists) destFile.delete();
         } catch {
@@ -1421,7 +1670,7 @@ class DownloadServiceImpl {
           e,
         );
         if (this.cancelled.has(id)) return;
-        if (attempt < SEGMENT_RETRIES) await sleep(300 * attempt);
+        if (attempt < SEGMENT_RETRIES) await sleep(downloadRetryDelayMs(attempt));
       } finally {
         this.untrackAbort(id, controller);
       }

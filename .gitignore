@@ -75,3 +75,5 @@ functions/lib/
 # SDD scratch (ledger is local recovery state, not project history)
 .superpowers/*.log
 apk-download/
+apk/
+*.apk

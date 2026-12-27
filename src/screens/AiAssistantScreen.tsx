@@ -78,14 +78,29 @@ import {
   type AiConversationSummary,
   type StoredAiMessage,
 } from '@/src/services/AiConversationStore';
+import {
+  buildAiAppContext,
+  fetchTrendingContextSummary,
+  summarizeContextBadges,
+} from '@/src/utils/aiContext';
+import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
+import { useContinueWatching } from '@/src/hooks/useContinueWatching';
+import { useMyList } from '@/src/hooks/useMyList';
+import { useFinishedMovies } from '@/src/hooks/useFinishedMovies';
+import { useWatchHistory } from '@/src/hooks/useWatchHistory';
+import { useDownloads } from '@/src/hooks/useDownloads';
+import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
+import { useAudioSettings } from '@/src/hooks/useAudioSettings';
+import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
+import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 const SUGGESTIONS = [
-  'Best Indian OTT thrillers like Mirzapur',
-  'Tell me about Alan Ritchson in Reacher',
-  'When does the next season of Bigg Boss start?',
-  'Mind-bending sci-fi movies like Interstellar',
+  'What is trending right now that I should watch tonight?',
+  'Recommend something based on my Watchlist & history',
+  'What is today’s date and what releases are coming soon?',
+  'How do I switch Hindi dub or use Downloads only mode?',
 ];
 
 const EFFORT_OPTIONS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -100,7 +115,7 @@ const WELCOME_MESSAGE: StoredAiMessage = {
   id: 'welcome',
   role: 'assistant',
   content:
-    'Hey! I am **StreamZ AI** powered by **MiniMax M3.1 Flash**. Ask me about any movie, web series, Indian OTT/TV show, actor, character, or release date — or attach a poster/screenshot for analysis.',
+    'Hey! I am **StreamZ AI** with live date/time awareness, real-time trending data, your non-private StreamZ library (Continue Watching, My List, Finished & Downloads), and full app knowledge. Ask me what to watch tonight, check release dates, analyze a poster, or get help with any StreamZ feature.',
   createdAt: 0,
   status: 'complete',
 };
@@ -123,6 +138,21 @@ export const AiAssistantScreen = ({
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeRequestLockRef = useRef(false);
   const nearBottomRef = useRef(true);
+
+  const { region } = useCatalogRegion();
+  const deviceKind = useDeviceKind();
+  const { entries: continueWatchingEntries } = useContinueWatching();
+  const { items: myListItems } = useMyList();
+  const { entries: finishedEntries } = useFinishedMovies();
+  const { entries: watchHistoryEntries } = useWatchHistory();
+  const { jobs: downloadJobs } = useDownloads();
+  const { offlineMode } = usePlaybackSettings();
+  const { settings: audioSettings } = useAudioSettings();
+  const { settings: subtitleSettings } = useSubtitleSettings();
+  const [trendingCtx, setTrendingCtx] = useState<{ movies: string[]; tv: string[] }>({
+    movies: [],
+    tv: [],
+  });
 
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversationTitle, setConversationTitle] = useState('New Conversation');
@@ -172,12 +202,30 @@ export const AiAssistantScreen = ({
       getSavedNvidiaApiKey(),
       getAiPreferences(),
       getSharedAiStatus(),
-    ]).then(([k, savedPrefs, shared]) => {
+      fetchTrendingContextSummary(),
+    ]).then(([k, savedPrefs, shared, trending]) => {
       setHasPersonalKey(Boolean(k));
       setPrefs(savedPrefs);
       setSharedKeyActive(shared.configured);
+      setTrendingCtx(trending);
     });
   }, []);
+
+  const appContext = buildAiAppContext({
+    region,
+    deviceKind,
+    offlineMode,
+    preferredAudioLanguage: audioSettings.preferredLanguage,
+    subtitleRenderMode: subtitleSettings.renderMode,
+    continueWatching: continueWatchingEntries,
+    myList: myListItems,
+    watchHistory: watchHistoryEntries,
+    finished: finishedEntries,
+    downloads: downloadJobs,
+    trendingMovies: trendingCtx.movies,
+    trendingTv: trendingCtx.tv,
+  });
+  const contextBadges = summarizeContextBadges(appContext);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -334,6 +382,7 @@ export const AiAssistantScreen = ({
     try {
       const res = await streamMovieAi(apiHistory, prefs, {
         signal: controller.signal,
+        appContext,
         callbacks: {
           onStage: upsertStage,
           onDelta: (delta) => {
@@ -689,6 +738,12 @@ export const AiAssistantScreen = ({
             {prefs.thinkingEnabled ? `Think: ${prefs.reasoningEffort}` : 'Think: Off'}
           </Text>
         </Pressable>
+
+        <View style={{ flex: 1, alignItems: 'flex-end' }}>
+          <Text size="2xs" numberOfLines={1} style={{ color: '#6B7280' }}>
+            {contextBadges.join(' · ')}
+          </Text>
+        </View>
       </View>
 
       {/* Messages */}

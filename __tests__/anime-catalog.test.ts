@@ -176,13 +176,13 @@ describe('anime catalog wiring and VIP isolation', () => {
     expect(source).toContain('<VipUnlockModal');
   });
 
-  it('exposes Hentai 18+ entry in the VIP Vault with VIP authorization', () => {
+  it('exposes Anime 18+ entry in the VIP Vault with VIP authorization', () => {
     const source = readFileSync(
       resolve(ROOT, 'src/screens/AdultVaultScreen.tsx'),
       'utf8',
     );
     expect(source).toContain("kind: 'animeHentai'");
     expect(source).toContain('validateVipAccess()');
-    expect(source).toContain('Hentai 18+');
+    expect(source).toContain('Anime 18+');
   });
 });

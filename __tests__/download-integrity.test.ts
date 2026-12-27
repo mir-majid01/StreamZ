@@ -18,6 +18,10 @@ import {
   looksLikeErrorBody,
   looksLikeIsoBmff,
   looksLikeMpegTs,
+  needsMoovTrailerCheck,
+  validateIsoBmffTransfer,
+  validateTsTransfer,
+  windowHasBox,
 } from '@/src/utils/downloadIntegrity';
 
 const TS_PACKET = 188;
@@ -139,5 +143,57 @@ describe('segment staging contract', () => {
 
   it('drops any stale partial before starting a fresh attempt', () => {
     expect(source).toContain('if (partFile.exists) partFile.delete();');
+  });
+});
+
+describe('Batch15 post-transfer trailer integrity', () => {
+  // A minimal moov box: size=0x18 (24 bytes), type='moov', 16 bytes of body.
+  const moovBox = new Uint8Array(24);
+  new DataView(moovBox.buffer).setUint32(0, 24);
+  moovBox.set([0x6d, 0x6f, 0x6f, 0x76], 4); // 'moov'
+  moovBox.set(Uint8Array.from({ length: 16 }, (_, i) => i), 8);
+
+  it('windowHasBox finds a moov box in a window', () => {
+    expect(windowHasBox(moovBox, 'moov')).toBe(true);
+    expect(windowHasBox(moovBox, 'mdat')).toBe(false);
+    expect(windowHasBox(new Uint8Array(4), 'moov')).toBe(false);
+  });
+
+  it('needsMoovTrailerCheck targets only MP4-family extensions', () => {
+    expect(needsMoovTrailerCheck('mp4')).toBe(true);
+    expect(needsMoovTrailerCheck('M4V')).toBe(true);
+    expect(needsMoovTrailerCheck('mov')).toBe(true);
+    expect(needsMoovTrailerCheck('.m4a')).toBe(true);
+    expect(needsMoovTrailerCheck('ts')).toBe(false);
+    expect(needsMoovTrailerCheck('mkv')).toBe(false);
+  });
+
+  it('accepts a fast-start MP4 (moov at head) even with a neutral tail', () => {
+    const head = new Uint8Array(8192);
+    head.set(moovBox, 100);
+    const tail = new Uint8Array(16384); // media tail, no moov
+    expect(validateIsoBmffTransfer(head, tail)).toBe(true);
+  });
+
+  it('accepts a progressive MP4 (moov only at tail)', () => {
+    const head = new Uint8Array(8192); // ftyp+mdat only, no moov
+    const tail = new Uint8Array(16384);
+    tail.set(moovBox, 4096);
+    expect(validateIsoBmffTransfer(head, tail)).toBe(true);
+  });
+
+  it('rejects a truncated transfer with no moov in either window', () => {
+    const head = new Uint8Array(8192); // has ftyp-like start only
+    head[4] = 0x66; head[5] = 0x74; head[6] = 0x79; head[7] = 0x70; // 'ftyp'
+    const tail = new Uint8Array(16384); // media bytes, no moov
+    expect(validateIsoBmffTransfer(head, tail)).toBe(false);
+  });
+
+  it('validateTsTransfer accepts packet-aligned and sub-packet ends', () => {
+    expect(validateTsTransfer(new Uint8Array(188), 188 * 1000)).toBe(true);
+    expect(validateTsTransfer(new Uint8Array(10), 188 * 1000 + 10)).toBe(true);
+    // % 188 of any N < 188 is always < 188, so the only rejected case is a
+    // size the caller cannot determine — treated as pass.
+    expect(validateTsTransfer(new Uint8Array(0), 0)).toBe(true);
   });
 });

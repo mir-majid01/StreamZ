@@ -6,6 +6,20 @@ export interface AudioTrackOption {
   index: number;
   label: string;
   /**
+   * Normalized ISO 639-1 code the stream itself declared for this track —
+   * from the native track's `language` (or a title that is/starts as a
+   * language name, e.g. "Hindi Dub"), or from a language-matched HLS
+   * rendition. Absent when nothing declared one: never inferred from the
+   * track's position in the list.
+   */
+  languageCode?: string;
+  /**
+   * The HLS rendition's `DEFAULT=YES`, when this track was matched to a
+   * rendition by declared language. Absent when unmatched — the native
+   * track report has no default flag, and `selected` is not one.
+   */
+  isDefault?: boolean;
+  /**
    * What the track actually sounds like, when the stream said so.
    *
    * Two dubs of the same film are routinely not the same quality — one is a
@@ -35,12 +49,21 @@ export const AUDIO_LANGUAGES: AudioLanguageOption[] = [
   { code: 'zh', label: 'Chinese' },
   { code: 'ta', label: 'Tamil' },
   { code: 'te', label: 'Telugu' },
+  { code: 'bn', label: 'Bengali' },
+  { code: 'ml', label: 'Malayalam' },
+  { code: 'mr', label: 'Marathi' },
+  { code: 'kn', label: 'Kannada' },
+  { code: 'pa', label: 'Punjabi' },
+  { code: 'ur', label: 'Urdu' },
   { code: 'pt', label: 'Portuguese' },
   { code: 'it', label: 'Italian' },
   { code: 'ar', label: 'Arabic' },
   { code: 'ru', label: 'Russian' },
   { code: 'tr', label: 'Turkish' },
   { code: 'id', label: 'Indonesian' },
+  { code: 'ms', label: 'Malay' },
+  { code: 'vi', label: 'Vietnamese' },
+  { code: 'th', label: 'Thai' },
 ];
 
 const ISO2_TO_ISO1: Record<string, string> = {
@@ -98,6 +121,35 @@ const ISO2_TO_ISO1: Record<string, string> = {
   id: 'id',
   ind: 'id',
   indonesian: 'id',
+  bn: 'bn',
+  ben: 'bn',
+  bengali: 'bn',
+  ml: 'ml',
+  mal: 'ml',
+  malayalam: 'ml',
+  mr: 'mr',
+  mar: 'mr',
+  marathi: 'mr',
+  kn: 'kn',
+  kan: 'kn',
+  kannada: 'kn',
+  pa: 'pa',
+  pan: 'pa',
+  punjabi: 'pa',
+  panjabi: 'pa',
+  ur: 'ur',
+  urd: 'ur',
+  urdu: 'ur',
+  ms: 'ms',
+  msa: 'ms',
+  may: 'ms',
+  malay: 'ms',
+  vi: 'vi',
+  vie: 'vi',
+  vietnamese: 'vi',
+  th: 'th',
+  tha: 'th',
+  thai: 'th',
 };
 
 const CODE_TO_LABEL: Record<string, string> = Object.fromEntries(
@@ -112,18 +164,62 @@ const CODE_TO_LABEL: Record<string, string> = Object.fromEntries(
  * audio the app has no evidence for.
  */
 export const toAudioTrackOptions = (tracks: AudioTrack[]): AudioTrackOption[] =>
-  tracks.map((track, position) => {
-    const named = track.title?.trim() || track.language?.trim();
-    const quality = buildAudioQualityLabel({
-      bitrate: track.bitrate,
-      type: track.type,
-    });
+  dedupeAudioTrackLabels(
+    tracks.map((track, position) => {
+      const named = track.title?.trim() || track.language?.trim();
+      const quality = buildAudioQualityLabel({
+        bitrate: track.bitrate,
+        type: track.type,
+      });
+      // Declared language only: a title is a name the stream chose, not a
+      // language declaration, and position says nothing at all.
+      const languageCode = normalizeAudioLanguageCode(track.language);
+      return {
+        index: track.index ?? position,
+        label: named || `Track ${position + 1}`,
+        ...(languageCode ? { languageCode } : {}),
+        ...(quality ? { quality } : {}),
+      };
+    }),
+  );
+
+/**
+ * Make identical picker labels distinguishable.
+ *
+ * Two Hindi dubs both reading "Hindi" leave the user tapping blind. When the
+ * stream stated a quality, that is the honest distinguisher ("Hindi ·
+ * 128 kbps"); otherwise a plain "(2)" counter. Grouping is by the label as
+ * displayed, so `hi` and `hin` — both shown as "Hindi" — dedupe together,
+ * and a deduped label is written in display form so the suffix survives
+ * `formatAudioTrackLabel`. Unique labels are returned untouched.
+ */
+export const dedupeAudioTrackLabels = (
+  options: AudioTrackOption[],
+): AudioTrackOption[] => {
+  const displayOf = (option: AudioTrackOption) =>
+    formatAudioTrackLabel(option.label);
+  const counts = new Map<string, number>();
+  for (const option of options) {
+    const key = displayOf(option).toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (![...counts.values()].some((count) => count > 1)) return options;
+
+  const seen = new Map<string, number>();
+  return options.map((option) => {
+    const display = displayOf(option);
+    if ((counts.get(display.toLowerCase()) ?? 0) < 2) return option;
+    const candidate = option.quality
+      ? `${display} · ${option.quality}`
+      : display;
+    const occurrence = (seen.get(candidate.toLowerCase()) ?? 0) + 1;
+    seen.set(candidate.toLowerCase(), occurrence);
     return {
-      index: track.index ?? position,
-      label: named || `Track ${position + 1}`,
-      ...(quality ? { quality } : {}),
+      ...option,
+      label: occurrence > 1 ? `${candidate} (${occurrence})` : candidate,
     };
   });
+};
 
 /**
  * Codec names, keyed by the MIME type the player reports.
@@ -278,6 +374,15 @@ export const formatAudioTrackLabel = (rawLabel: string): string => {
   if (normalized && CODE_TO_LABEL[normalized]) {
     return CODE_TO_LABEL[normalized];
   }
+  // BCP-47-style tags (`en-US`, `hi_IN`, `zh-Hans`, `pt-BR`) are still just a
+  // language declaration, so they read as the language name. Anything with
+  // extra words ("Hindi Dub", "Hindi (2)", "Director commentary") is a title
+  // the stream chose and is kept verbatim — collapsing it to the bare
+  // language would throw away the part that distinguishes the track.
+  if (/^[a-z]{2,3}(?:[-_][a-z0-9]+)+$/i.test(trimmed)) {
+    const primary = normalizeAudioLanguageCode(trimmed);
+    if (primary && CODE_TO_LABEL[primary]) return CODE_TO_LABEL[primary];
+  }
   return trimmed;
 };
 
@@ -337,65 +442,192 @@ export const enrichAudioTrackOptions = (
   const base = toAudioTrackOptions(tracks);
   if (!renditions.length) return base;
 
-  return base.map((option, position) => {
-    const track = tracks[position];
-    const trackCode =
-      normalizeAudioLanguageCode(track?.language) ||
-      normalizeAudioLanguageCode(track?.title);
-    if (!trackCode) return option;
-    const matched = renditions.find(
-      (r) =>
-        normalizeAudioLanguageCode(r.language) === trackCode ||
-        normalizeAudioLanguageCode(r.name) === trackCode,
-    );
+  return dedupeAudioTrackLabels(
+    base.map((option, position) => {
+      const track = tracks[position];
+      const trackCode =
+        normalizeAudioLanguageCode(track?.language) ||
+        normalizeAudioLanguageCode(track?.title);
+      if (!trackCode) return option;
+      const matched = renditions.find(
+        (r) =>
+          normalizeAudioLanguageCode(r.language) === trackCode ||
+          normalizeAudioLanguageCode(r.name) === trackCode,
+      );
 
-    // The channel count only exists in the manifest, so the quality readout
-    // is rebuilt once the rendition is known.
-    const quality = buildAudioQualityLabel({
-      bitrate: track?.bitrate,
-      type: track?.type,
-      channels: matched?.channels,
-    });
-    const withQuality = (
-      label: string,
-      baseIndex: number,
-    ): AudioTrackOption => ({
-      index: baseIndex,
-      label,
-      ...(quality ? { quality } : {}),
-    });
+      // The channel count only exists in the manifest, so the quality readout
+      // is rebuilt once the rendition is known.
+      const quality = buildAudioQualityLabel({
+        bitrate: track?.bitrate,
+        type: track?.type,
+        channels: matched?.channels,
+      });
+      // A language-matched rendition is declared evidence: its language (or
+      // language-named label) may fill `languageCode` when the native track
+      // declared none, and its DEFAULT flag is the only real `isDefault`.
+      const renditionCode = matched
+        ? normalizeAudioLanguageCode(matched.language) ||
+          normalizeAudioLanguageCode(matched.name)
+        : '';
+      const languageCode = option.languageCode || renditionCode;
+      const enriched = (label: string): AudioTrackOption => ({
+        index: option.index,
+        label,
+        ...(languageCode ? { languageCode } : {}),
+        ...(matched ? { isDefault: matched.isDefault } : {}),
+        ...(quality ? { quality } : {}),
+      });
 
-    if (!matched) {
-      return quality ? { ...option, quality } : option;
-    }
+      if (!matched) return enriched(option.label);
 
-    const langLabel = matched.language
-      ? getAudioLanguageLabel(matched.language)
-      : '';
-    const rawName = matched.name.trim();
-    const formattedName = rawName ? formatAudioTrackLabel(rawName) : '';
-    const richLabel =
-      langLabel &&
-      formattedName &&
-      formattedName.toLowerCase() !== langLabel.toLowerCase()
-        ? `${langLabel} · ${formattedName}`
-        : formattedName || langLabel;
-    if (!richLabel) return quality ? { ...option, quality } : option;
-    if (
-      isGenericAudioLabel(option.label) ||
-      ISO2_TO_ISO1[option.label.trim().toLowerCase()] != null
-    ) {
-      return withQuality(richLabel, option.index);
-    }
-    return quality ? { ...option, quality } : option;
-  });
+      const langLabel = matched.language
+        ? getAudioLanguageLabel(matched.language)
+        : '';
+      const rawName = matched.name.trim();
+      const formattedName = rawName ? formatAudioTrackLabel(rawName) : '';
+      const richLabel =
+        langLabel &&
+        formattedName &&
+        formattedName.toLowerCase() !== langLabel.toLowerCase()
+          ? `${langLabel} · ${formattedName}`
+          : formattedName || langLabel;
+      if (!richLabel) return enriched(option.label);
+      if (
+        isGenericAudioLabel(option.label) ||
+        ISO2_TO_ISO1[option.label.trim().toLowerCase()] != null
+      ) {
+        return enriched(richLabel);
+      }
+      return enriched(option.label);
+    }),
+  );
+};
+
+export interface AudioTrackDisplay {
+  /** Row/header label. A language name here is bare only when confirmed. */
+  label: string;
+  /** Language the track tag/title declares, confirmed or not. */
+  languageCode?: string;
+  /**
+   * True only when the language may be asserted as fact: corroborated by
+   * the active source's proven codes (stream-inspected renditions), or one
+   * of several tracks whose tags are the labels the user chooses between
+   * and no inspected evidence contradicts them.
+   */
+  languageConfirmed: boolean;
+  /** `'language not confirmed'` when the label must not be read as fact. */
+  note?: string;
+}
+
+/**
+ * How one reported track may be named in the drawer (Batch 11, QA115).
+ *
+ * The bug: a ScreenScape stream playing Hindi showed a selected
+ * "English · AAC · 128 kbps" row. No code invents that label — there is
+ * no English fallback in the drawer. It came from the track itself: the
+ * native report's title/language tag (or a language-matched HLS
+ * rendition name) said English, and the drawer asserted any non-generic
+ * track label as fact, bypassing the Batch 7 evidence split entirely.
+ * ScreenScape is a WebView server, so there was not even an active
+ * Streamflix source whose claim could be labelled "(claimed)" — the
+ * muxer's own tag was the whole assertion, and it was wrong.
+ *
+ * A single muxed track's language tag is therefore a claim, not proof:
+ * it earns the bare name only when the source's proven codes (renditions
+ * inspected before playback) corroborate it. Otherwise the row reads
+ * "English (claimed)" with a "language not confirmed" note — and an
+ * untagged single track gets the note with its neutral label. The guess
+ * is never replaced with a different guess (a Hindi-leaning server does
+ * not make the track "Hindi"); honesty only.
+ *
+ * Several tracks are different: their tags are how the user tells the
+ * choices apart and switching verifies them by ear, so they keep bare
+ * labels — unless inspected proven codes exist and a track's language
+ * is not among them, in which case that label is contradicted evidence
+ * and is downgraded to claimed too.
+ */
+export const describeAudioTrackOption = (
+  track: AudioTrackOption,
+  context: {
+    trackCount: number;
+    provenLanguageCodes?: readonly string[];
+  },
+): AudioTrackDisplay => {
+  const proven = new Set(
+    (context.provenLanguageCodes ?? [])
+      .map((code) => normalizeAudioLanguageCode(code))
+      .filter(Boolean),
+  );
+  const languageCode =
+    normalizeAudioLanguageCode(track.languageCode) ||
+    normalizeAudioLanguageCode(track.label);
+  const baseLabel =
+    languageCode && isGenericAudioLabel(track.label)
+      ? getAudioLanguageLabel(languageCode)
+      : formatAudioTrackLabel(track.label);
+  const languageConfirmed = Boolean(
+    languageCode &&
+      (proven.has(languageCode) ||
+        (context.trackCount > 1 && proven.size === 0)),
+  );
+  if (languageCode && !languageConfirmed) {
+    return {
+      label: /\(claimed\)$/i.test(baseLabel)
+        ? baseLabel
+        : `${baseLabel} (claimed)`,
+      languageCode,
+      languageConfirmed: false,
+      note: 'language not confirmed',
+    };
+  }
+  if (!languageCode && context.trackCount <= 1) {
+    return {
+      label: baseLabel,
+      languageConfirmed: false,
+      note: 'language not confirmed',
+    };
+  }
+  return {
+    label: baseLabel,
+    ...(languageCode ? { languageCode } : {}),
+    languageConfirmed,
+  };
+};
+
+/**
+ * The drawer's "Preferred audio" line.
+ *
+ * Bare "Preferred audio: English" sitting under a selected track row
+ * reads as "your preference is playing". That implication is only
+ * earned when the playing track's language is confirmed and matches;
+ * an unconfirmed (claimed) match, or no known playing track, says so,
+ * and a confirmed different language says it is not playing.
+ */
+export const preferredAudioNotice = (
+  preferredAudioLanguage: string | undefined | null,
+  active: AudioTrackDisplay | undefined | null,
+): string | null => {
+  if (!preferredAudioLanguage?.trim()) return null;
+  const label = getAudioLanguageLabel(preferredAudioLanguage);
+  const preferredCode = normalizeAudioLanguageCode(preferredAudioLanguage);
+  if (!preferredCode) return `Preferred audio: ${label}`;
+  if (active?.languageConfirmed && active.languageCode === preferredCode) {
+    return `Preferred audio: ${label}`;
+  }
+  if (active?.languageConfirmed && active.languageCode) {
+    return `Preferred audio: ${label} — not playing`;
+  }
+  return `Preferred audio: ${label} — language not confirmed on this stream`;
 };
 
 /** Preferred audio list for `rankSources`, falling back cleanly when unset. */
 export const buildPreferredAudioOrder = (preferredCode: string): string[] => {
   const norm = normalizeAudioLanguageCode(preferredCode);
   if (!norm) return ['en', 'hi'];
-  if (norm === 'en') return ['en'];
+  // English preference still lists Hindi second: a proven Hindi dub is a
+  // better fallback than an undeclared stream, and the order is also what
+  // dub discovery / subtitle fallback read as "the other language we want".
+  if (norm === 'en') return ['en', 'hi'];
   return [norm, 'en'];
 };
 

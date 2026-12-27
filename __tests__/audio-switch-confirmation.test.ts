@@ -115,13 +115,13 @@ describe('PlayerCore wiring', () => {
   );
 
   it('restarts the deadline on observed progress rather than only counting from the tap', () => {
-    const begin = source.slice(
-      source.indexOf('const beginAudioSwitch = useCallback('),
-      source.indexOf('const evaluateAudioMismatch = useCallback('),
+    const onTracks = source.slice(
+      source.indexOf('const onAudioTracks = useCallback('),
+      source.indexOf('const handleSelectAudio = useCallback('),
     );
-    expect(begin).toContain('shouldExtendAudioSwitchDeadline');
-    expect(begin).toContain("verdict === 'pending'");
-    expect(begin).toContain('progressReports');
+    expect(onTracks).toContain('shouldExtendAudioSwitchDeadline');
+    expect(onTracks).toContain("verdict === 'pending'");
+    expect(onTracks).toContain('progressReports');
   });
 
   it('tracks extensions per switch so a new pick starts with a full budget', () => {

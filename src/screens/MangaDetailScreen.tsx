@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -56,6 +56,8 @@ export const MangaDetailScreen = ({
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [loading, setLoading] = useState(true);
   const [chaptersLoading, setChaptersLoading] = useState(true);
+  const [chaptersError, setChaptersError] = useState(false);
+  const chaptersGenRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [synopsisExpanded, setSynopsisExpanded] = useState(false);
 
@@ -90,6 +92,9 @@ export const MangaDetailScreen = ({
   }, [mangaId, initialManga]);
 
   const loadChapters = useCallback(async () => {
+    // Language/sort/title changes retrigger this; a slow earlier response
+    // must not overwrite the newer list.
+    const generation = ++chaptersGenRef.current;
     setChaptersLoading(true);
     try {
       const res = await fetchMangaChapters(mangaId, {
@@ -99,11 +104,15 @@ export const MangaDetailScreen = ({
         title: manga?.title,
         altTitle: manga?.altTitle,
       });
+      if (generation !== chaptersGenRef.current) return;
+      setChaptersError(false);
       setChapters(res.chapters);
     } catch {
-      setChapters([]);
+      if (generation !== chaptersGenRef.current) return;
+      // Error is not "no chapters": keep any loaded list, offer retry.
+      setChaptersError(true);
     } finally {
-      setChaptersLoading(false);
+      if (generation === chaptersGenRef.current) setChaptersLoading(false);
     }
   }, [mangaId, language, sortOrder, manga?.title, manga?.altTitle]);
 
@@ -635,6 +644,13 @@ export const MangaDetailScreen = ({
             <View style={{ paddingVertical: 32, alignItems: 'center' }}>
               <ActivityIndicator color={BRAND_COLOR.primary} />
             </View>
+          ) : chaptersError ? (
+            <StreamZErrorState
+              title="Could not load chapters"
+              message="Check your connection and try again."
+              actionLabel="Try again"
+              onAction={() => void loadChapters()}
+            />
           ) : (
             <StreamZEmptyState
               title="No readable chapters in this language"

@@ -34,7 +34,7 @@ export interface DeletionRequestDoc {
   email: string;
   reason?: string;
   keepDownloads?: boolean;
-  status: 'pending' | 'completed' | 'cancelled';
+  status: 'pending' | 'processing' | 'completed' | 'cancelled';
   createdAt: number;
   expiresAt: number;
   completedAt?: number | null;
@@ -637,6 +637,18 @@ export async function handleDeleteConfirmPage(
     };
   }
 
+  if (doc.status === 'processing') {
+    return {
+      status: 409,
+      html: renderDeletionHtmlPage({
+        title: 'Deletion In Progress',
+        heading: 'Deletion already in progress',
+        message:
+          'Your account deletion is being processed. Wait a moment, then open this link again to check the result.',
+      }),
+    };
+  }
+
   if (doc.status !== 'pending' || Number(doc.expiresAt ?? 0) < Date.now()) {
     return {
       status: 410,
@@ -661,6 +673,25 @@ export async function handleDeleteConfirmPage(
   };
 }
 
+const DELETE_BATCH_SIZE = 25;
+const SUBCOLLECTION_PAGE_SIZE = 100;
+
+/** Delete docs in bounded batches; any failure propagates so the request can be retried. */
+async function deleteFirestoreDocs(
+  projectId: string,
+  accessToken: string,
+  docPaths: string[],
+  fetchFn: typeof fetch,
+): Promise<void> {
+  for (let i = 0; i < docPaths.length; i += DELETE_BATCH_SIZE) {
+    await Promise.all(
+      docPaths
+        .slice(i, i + DELETE_BATCH_SIZE)
+        .map((docPath) => deleteFirestoreDoc(projectId, accessToken, docPath, fetchFn)),
+    );
+  }
+}
+
 async function deleteCollectionDocsForUid(
   projectId: string,
   accessToken: string,
@@ -682,15 +713,100 @@ async function deleteCollectionDocsForUid(
       },
     },
     fetchFn,
-  ).catch(() => []);
-
-  await Promise.all(
-    rows.map((r) =>
-      deleteFirestoreDoc(projectId, accessToken, `${collectionId}/${r.id}`, fetchFn).catch(
-        () => {},
-      ),
-    ),
   );
+
+  await deleteFirestoreDocs(
+    projectId,
+    accessToken,
+    rows.map((r) => `${collectionId}/${encodeURIComponent(r.id)}`),
+    fetchFn,
+  );
+}
+
+/**
+ * List every doc id in a (sub)collection via Firestore REST pagination.
+ * Ids are collected before any deletion so page tokens stay stable.
+ * `showMissing` also surfaces parent docs that were deleted while their
+ * subcollections remained, so orphaned children are not skipped.
+ */
+async function listFirestoreCollectionDocIds(
+  projectId: string,
+  accessToken: string,
+  collectionPath: string,
+  fetchFn: typeof fetch,
+): Promise<string[]> {
+  const ids: string[] = [];
+  const seenPageTokens = new Set<string>();
+  let pageToken = '';
+  do {
+    const params = new URLSearchParams({
+      pageSize: String(SUBCOLLECTION_PAGE_SIZE),
+      showMissing: 'true',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const res = await fetchFn(
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}` +
+        `/databases/(default)/documents/${collectionPath}?${params.toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (!res.ok) {
+      throw new Error(
+        `Firestore LIST ${collectionPath} failed (${res.status}): ${(await res.text()).slice(0, 250)}`,
+      );
+    }
+    const data = (await res.json()) as {
+      documents?: Array<{ name?: string }>;
+      nextPageToken?: string;
+    };
+    for (const doc of data.documents ?? []) {
+      const id = typeof doc.name === 'string' ? doc.name.split('/').pop() : '';
+      if (id) ids.push(id);
+    }
+    pageToken = typeof data.nextPageToken === 'string' ? data.nextPageToken : '';
+    if (pageToken) {
+      if (seenPageTokens.has(pageToken)) {
+        throw new Error(`Firestore LIST ${collectionPath} returned a repeated page token`);
+      }
+      seenPageTokens.add(pageToken);
+    }
+  } while (pageToken);
+  return ids;
+}
+
+/**
+ * Delete users/{uid}/aiConversations/{convId}/messages/* and then each
+ * conversation doc. Scoped strictly under this uid's document; conversation
+ * docs carry no uid field, so a collection-group query would be unsafe here.
+ */
+async function deleteUserAiConversations(
+  projectId: string,
+  accessToken: string,
+  uid: string,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  const conversationsPath = `users/${encodeURIComponent(uid)}/aiConversations`;
+  const conversationIds = await listFirestoreCollectionDocIds(
+    projectId,
+    accessToken,
+    conversationsPath,
+    fetchFn,
+  );
+  for (const conversationId of conversationIds) {
+    const conversationPath = `${conversationsPath}/${encodeURIComponent(conversationId)}`;
+    const messageIds = await listFirestoreCollectionDocIds(
+      projectId,
+      accessToken,
+      `${conversationPath}/messages`,
+      fetchFn,
+    );
+    await deleteFirestoreDocs(
+      projectId,
+      accessToken,
+      messageIds.map((id) => `${conversationPath}/messages/${encodeURIComponent(id)}`),
+      fetchFn,
+    );
+    await deleteFirestoreDoc(projectId, accessToken, conversationPath, fetchFn);
+  }
 }
 
 async function deleteFirebaseAuthAccount(
@@ -776,6 +892,18 @@ export async function handleDeleteConfirmExecute(
     };
   }
 
+  if (doc.status === 'processing') {
+    return {
+      status: 409,
+      html: renderDeletionHtmlPage({
+        title: 'Deletion In Progress',
+        heading: 'Deletion already in progress',
+        message:
+          'Your account deletion is being processed. Wait a moment, then open the confirmation link again to check the result.',
+      }),
+    };
+  }
+
   if (doc.status !== 'pending' || Number(doc.expiresAt ?? 0) < Date.now()) {
     return {
       status: 410,
@@ -787,11 +915,15 @@ export async function handleDeleteConfirmExecute(
     };
   }
 
+  // Claim the request as 'processing' first. It is only marked 'completed'
+  // after both the Firestore records and the Firebase Auth account are gone,
+  // so a failure below can revert it to 'pending' and the same link can be
+  // retried instead of falsely reporting the account as already deleted.
   const claimed = await patchFirestoreDocPrecondition(
     env.FIREBASE_PROJECT_ID,
     accessToken,
     `${DELETION_COLLECTION}/${tokenHash}`,
-    { status: 'completed', completedAt: Date.now() },
+    { status: 'processing', completedAt: null },
     { updateTime: docMeta.updateTime },
     fetchFn,
   );
@@ -800,43 +932,89 @@ export async function handleDeleteConfirmExecute(
     return {
       status: 409,
       html: renderDeletionHtmlPage({
-        title: 'Already Processed',
-        heading: 'Deletion already confirmed',
-        message: 'Your account deletion request is already processed.',
-        done: true,
+        title: 'Deletion In Progress',
+        heading: 'Deletion already in progress',
+        message:
+          'Your account deletion is already being processed. Wait a moment, then open the confirmation link again to check the result.',
       }),
     };
   }
 
-  // Delete Firebase Auth account + Firestore user records cleanly.
-  const identityToken = await getIdentityToolkitAccessToken(env, fetchFn);
-  await deleteFirebaseAuthAccount(
-    env.FIREBASE_PROJECT_ID,
-    identityToken,
-    doc.uid,
-    fetchFn,
-  );
+  try {
+    // Fetch the Identity Toolkit token up front so a token failure aborts
+    // before anything is deleted.
+    const identityToken = await getIdentityToolkitAccessToken(env, fetchFn);
 
-  await Promise.all([
-    deleteCollectionDocsForUid(env.FIREBASE_PROJECT_ID, accessToken, 'devices', doc.uid, fetchFn),
-    deleteCollectionDocsForUid(
+    // Firestore records first, Auth account last: if anything fails, the
+    // user can still sign in and request a fresh link if this one is lost.
+    // Every step is idempotent, so retrying the same link is safe.
+    await Promise.all([
+      deleteCollectionDocsForUid(env.FIREBASE_PROJECT_ID, accessToken, 'devices', doc.uid, fetchFn),
+      deleteCollectionDocsForUid(
+        env.FIREBASE_PROJECT_ID,
+        accessToken,
+        'userDailyStats',
+        doc.uid,
+        fetchFn,
+      ),
+      deleteCollectionDocsForUid(
+        env.FIREBASE_PROJECT_ID,
+        accessToken,
+        'watchSessions',
+        doc.uid,
+        fetchFn,
+      ),
+    ]);
+    await deleteUserAiConversations(env.FIREBASE_PROJECT_ID, accessToken, doc.uid, fetchFn);
+    await deleteFirestoreDoc(
       env.FIREBASE_PROJECT_ID,
       accessToken,
-      'userDailyStats',
-      doc.uid,
+      `users/${encodeURIComponent(doc.uid)}`,
       fetchFn,
-    ),
-    deleteCollectionDocsForUid(
+    );
+    await deleteFirebaseAuthAccount(env.FIREBASE_PROJECT_ID, identityToken, doc.uid, fetchFn);
+
+    await patchFirestoreDoc(
       env.FIREBASE_PROJECT_ID,
       accessToken,
-      'watchSessions',
-      doc.uid,
+      `${DELETION_COLLECTION}/${tokenHash}`,
+      { status: 'completed', completedAt: Date.now() },
       fetchFn,
-    ),
-    deleteFirestoreDoc(env.FIREBASE_PROJECT_ID, accessToken, `users/${doc.uid}`, fetchFn).catch(
-      () => {},
-    ),
-  ]);
+    );
+  } catch (err) {
+    console.error('[worker] account deletion failed; reverting request to pending:', err);
+    let reverted = true;
+    try {
+      await patchFirestoreDoc(
+        env.FIREBASE_PROJECT_ID,
+        accessToken,
+        `${DELETION_COLLECTION}/${tokenHash}`,
+        {
+          status: 'pending',
+          completedAt: null,
+          // The user confirmed in time; a server-side failure should not
+          // burn the link, so give the retry a fresh confirmation window.
+          expiresAt: Date.now() + TOKEN_TTL_MS,
+        },
+        fetchFn,
+      );
+    } catch (revertErr) {
+      reverted = false;
+      console.error('[worker] failed to revert account deletion request to pending:', revertErr);
+    }
+    return {
+      status: 502,
+      html: renderDeletionHtmlPage({
+        title: 'Deletion Failed',
+        heading: "Deletion didn't finish",
+        message: reverted
+          ? 'Something went wrong while deleting your account, so it has not been marked as deleted. Press the button below to try again with the same link.'
+          : 'Something went wrong while deleting your account. Please try opening the confirmation link again in a moment, or request a new deletion link from StreamZ Settings.',
+        actionToken: reverted ? token : undefined,
+        email: doc.email,
+      }),
+    };
+  }
 
   return {
     status: 200,

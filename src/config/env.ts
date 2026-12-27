@@ -47,15 +47,20 @@ export const TMDB_CONFIG = {
 } as const;
 
 export const WYZIE_SUBS_CONFIG = {
-  BASE_URL: required(
-    readCredential(sealed?.wyzieBaseUrl, process.env.EXPO_PUBLIC_WYZIE_BASE_URL),
-    'EXPO_PUBLIC_WYZIE_BASE_URL',
-  ),
+  // Documented public endpoint (CI already defaults the secret to this):
+  // without the fallback, a build carrying only the API key reported
+  // subtitles unavailable because `new URL('/search')` cannot parse.
+  BASE_URL:
+    readCredential(sealed?.wyzieBaseUrl, process.env.EXPO_PUBLIC_WYZIE_BASE_URL) ||
+    'https://sub.wyzie.io',
   API_KEY: required(
     readCredential(sealed?.wyzieApiKey, process.env.EXPO_PUBLIC_WYZIE_API_KEY),
     'EXPO_PUBLIC_WYZIE_API_KEY',
   ),
   TIMEOUT: 10000,
+  // Cue files are small; a host that has not answered in 6s is hanging
+  // (observed on cache.vdrk.site), and alternates are queued behind it.
+  DOWNLOAD_TIMEOUT: 6000,
 } as const;
 
 // Public sample clip (not a secret). Falls back to the W3C-hosted Sintel

@@ -140,6 +140,13 @@ export const ProviderDetailScreen = ({
   const [tabLoadingMore, setTabLoadingMore] = useState(false);
   const [tabReachedEnd, setTabReachedEnd] = useState(false);
   const tabSeenRef = useRef<Set<string>>(new Set());
+  // Generation identity for tab pagination: `tab:providerId:counter`, with the
+  // counter bumped by the tab effect on every tab/provider/catalog change.
+  // onEndReached captures it before fetching the next page and drops the
+  // result if it no longer matches — a slow page from the previous tab (or
+  // provider) must not append into, mark seen in, or end the current tab.
+  const tabGenerationRef = useRef('');
+  const tabGenerationSeqRef = useRef(0);
 
   const badgeInfo: ProviderBadgeInfo | undefined = useMemo(
     () =>
@@ -331,6 +338,14 @@ export const ProviderDetailScreen = ({
   );
 
   useEffect(() => {
+    // Bump the generation first, even when this tab loads nothing: switching
+    // to Overview (or losing the catalog) still invalidates a page fetch the
+    // previous tab left in flight. Clearing tabLoadingMore here is what lets
+    // the stale fetch's guarded `finally` skip it without leaving the flag
+    // stuck on for the new tab.
+    tabGenerationSeqRef.current += 1;
+    tabGenerationRef.current = `${tab}:${providerId}:${tabGenerationSeqRef.current}`;
+    setTabLoadingMore(false);
     if (tab === 'overview' || !provider?.supportsVideoCatalog || !tmdbProviderId) {
       return;
     }
@@ -358,7 +373,7 @@ export const ProviderDetailScreen = ({
     return () => {
       cancelled = true;
     };
-  }, [tab, provider?.supportsVideoCatalog, tmdbProviderId, fetchTabPage]);
+  }, [tab, providerId, provider?.supportsVideoCatalog, tmdbProviderId, fetchTabPage]);
 
   useEffect(() => {
     if (!provider?.supportsVideoCatalog) return;
@@ -443,10 +458,15 @@ export const ProviderDetailScreen = ({
       return;
     }
     const next = tabPage + 1;
+    // Capture the generation this page belongs to; if the tab/provider
+    // changed while it was in flight, every write below is dropped.
+    const generation = tabGenerationRef.current;
+    const isCurrent = () => tabGenerationRef.current === generation;
     setTabLoadingMore(true);
     setTabPage(next);
     void fetchTabPage(tab, next)
       .then((results) => {
+        if (!isCurrent()) return;
         if (!results.length) {
           setTabReachedEnd(true);
           return;
@@ -459,8 +479,15 @@ export const ProviderDetailScreen = ({
         }
         setTabItems((prev) => [...prev, ...fresh]);
       })
-      .catch(() => setTabReachedEnd(true))
-      .finally(() => setTabLoadingMore(false));
+      .catch(() => {
+        if (isCurrent()) setTabReachedEnd(true);
+      })
+      .finally(() => {
+        // Guarded so a stale page cannot clear the spinner (and re-arm
+        // onEndReached) for a newer generation's in-flight page; the tab
+        // effect already cleared the flag when the generation changed.
+        if (isCurrent()) setTabLoadingMore(false);
+      });
   }, [tab, tabLoading, tabLoadingMore, tabReachedEnd, tabPage, tmdbProviderId, fetchTabPage]);
 
   const overview = useMemo(

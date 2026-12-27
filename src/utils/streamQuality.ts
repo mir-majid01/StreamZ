@@ -215,3 +215,32 @@ export const buildSiblingQualitySources = ({
       };
     });
 };
+
+/**
+ * Initial height cap from measured probe throughput (Batch 13C).
+ * Sweep-b12 ladders run 800/1500/3000/5000 kbps (360/480/720/1080p)
+ * while hosts sustained 2.65–11.7 Mbps: starting ABR at 1080p on a
+ * 2.65 Mbps host guarantees a rebuffer before ABR downshifts. Cap the
+ * starting rung to one the measured speed sustains with ~1.4x headroom;
+ * `null` (unmeasured or fast enough) leaves Auto/ABR untouched. This
+ * only ever lowers the START — the user/ABR can still climb.
+ * Integration: feed `probeStreamUrl(...).throughputKbps` for the mounted
+ * candidate into the mount cap alongside `effectiveTargetHeight`
+ * (take the min of the two caps when both are set).
+ */
+export const initialHeightCapForThroughput = (
+  throughputKbps: number | null | undefined,
+): number | null => {
+  if (
+    throughputKbps == null ||
+    !Number.isFinite(throughputKbps) ||
+    throughputKbps <= 0
+  ) {
+    return null;
+  }
+  if (throughputKbps < 1_200) return 360;
+  if (throughputKbps < 2_500) return 480;
+  if (throughputKbps < 4_500) return 720;
+  return null;
+};
+

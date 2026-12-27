@@ -15,14 +15,12 @@ import {
   CATALOG_REGIONS,
   useCatalogRegion,
 } from '@/src/hooks/useCatalogRegion';
-import { useHomeData } from '@/src/hooks/useHomeData';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
 export const RegionSettingsScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { region, setRegion } = useCatalogRegion();
-  const { refresh } = useHomeData();
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -40,8 +38,9 @@ export const RegionSettingsScreen = () => {
       navigation.goBack();
       return;
     }
+    // HomeDataProvider refetches on region change; calling refresh here
+    // raced it with the old region still in state.
     setRegion(code);
-    refresh();
     navigation.goBack();
   };
 

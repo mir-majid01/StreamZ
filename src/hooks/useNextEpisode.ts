@@ -31,6 +31,12 @@ export interface NextEpisodeResult {
    * resolves, which looks identical to "no next episode exists").
    */
   loading: boolean;
+  /**
+   * True when a season/episode fetch failed. `nextEpisode === null` with
+   * `error: true` means "unknown", NOT a confirmed finale — callers must
+   * not show series-ended or back out on it.
+   */
+  error: boolean;
 }
 
 /**
@@ -44,7 +50,7 @@ export interface NextEpisodeResult {
  * `autoplayNextEnabled`) — this hook does NOT re-derive its own
  * platform/media-type gating, so it never fights the caller's decision
  * about when autoplay-next should run. Pass `false` to no-op (never
- * fetches, always resolves `{ nextEpisode: null, loading: false }`).
+ * fetches, always resolves `{ nextEpisode: null, loading: false, error: false }`).
  */
 export const useNextEpisode = (
   item: MediaItem,
@@ -60,12 +66,14 @@ export const useNextEpisode = (
 
   const [seasons, setSeasons] = useState<Season[]>([]);
   const [seasonsLoaded, setSeasonsLoaded] = useState(false);
+  const [seasonsError, setSeasonsError] = useState(false);
 
   // Season list, fetched once per show.
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     setSeasonsLoaded(false);
+    setSeasonsError(false);
     TMDBService.getTVShowDetails(item.id)
       .then((details: TVShowDetails) => {
         if (cancelled) return;
@@ -74,7 +82,10 @@ export const useNextEpisode = (
         );
       })
       .catch(() => {
-        if (!cancelled) setSeasons([]);
+        if (!cancelled) {
+          setSeasons([]);
+          setSeasonsError(true);
+        }
       })
       .finally(() => {
         if (!cancelled) setSeasonsLoaded(true);
@@ -84,7 +95,11 @@ export const useNextEpisode = (
     };
   }, [enabled, item.id]);
 
-  const { episodes: currentSeasonEpisodes, loading: currentSeasonLoading } =
+  const {
+    episodes: currentSeasonEpisodes,
+    loading: currentSeasonLoading,
+    error: currentSeasonError,
+  } =
     useSeasonEpisodes(item.id, enabled ? season! : null);
 
   // Next season number, if the current season isn't the last one known.
@@ -114,15 +129,19 @@ export const useNextEpisode = (
     seasonsLoaded &&
     nextSeasonNumber != null;
 
-  const { episodes: nextSeasonEpisodes, loading: nextSeasonLoading } =
+  const {
+    episodes: nextSeasonEpisodes,
+    loading: nextSeasonLoading,
+    error: nextSeasonError,
+  } =
     useSeasonEpisodes(item.id, needsNextSeasonFetch ? nextSeasonNumber : null);
 
   return useMemo<NextEpisodeResult>(() => {
-    if (!enabled) return { nextEpisode: null, loading: false };
+    if (!enabled) return { nextEpisode: null, loading: false, error: false };
 
     // Current season's episode list hasn't landed yet — we can't even tell
     // whether `episode + 1` exists in it. Don't guess.
-    if (currentSeasonLoading) return { nextEpisode: null, loading: true };
+    if (currentSeasonLoading) return { nextEpisode: null, loading: true, error: false };
 
     const sameSeasonNext = currentSeasonEpisodes.find(
       (e) => e.episode_number === episode! + 1,
@@ -130,36 +149,46 @@ export const useNextEpisode = (
     if (sameSeasonNext) {
       // Exists in TMDB but not aired yet — treat as nothing playable next.
       if (!isAiredEpisode(sameSeasonNext)) {
-        return { nextEpisode: null, loading: false };
+        return { nextEpisode: null, loading: false, error: false };
       }
       return {
         nextEpisode: { season: season!, episode: sameSeasonNext },
         loading: false,
+        error: false,
       };
+    }
+
+    // A failed fetch is "unknown", never a confirmed finale. (Checked
+    // after the same-season hit above so a season-list failure cannot
+    // block an already-known next episode.)
+    if (currentSeasonError || seasonsError) {
+      return { nextEpisode: null, loading: false, error: true };
     }
 
     // No next episode in this season. Need the season list to know if
     // there's a next season at all.
-    if (!seasonsLoaded) return { nextEpisode: null, loading: true };
+    if (!seasonsLoaded) return { nextEpisode: null, loading: true, error: false };
 
     if (nextSeasonNumber == null) {
       // Confirmed: this was the last episode of the last known season.
-      return { nextEpisode: null, loading: false };
+      return { nextEpisode: null, loading: false, error: false };
     }
 
-    if (nextSeasonLoading) return { nextEpisode: null, loading: true };
+    if (nextSeasonLoading) return { nextEpisode: null, loading: true, error: false };
+    if (nextSeasonError) return { nextEpisode: null, loading: false, error: true };
 
     const firstOfNext =
       nextSeasonEpisodes.find((e) => e.episode_number === 1) ??
       nextSeasonEpisodes[0];
 
     if (!firstOfNext || !isAiredEpisode(firstOfNext)) {
-      return { nextEpisode: null, loading: false };
+      return { nextEpisode: null, loading: false, error: false };
     }
 
     return {
       nextEpisode: { season: nextSeasonNumber, episode: firstOfNext },
       loading: false,
+      error: false,
     };
   }, [
     enabled,
@@ -171,5 +200,8 @@ export const useNextEpisode = (
     nextSeasonNumber,
     nextSeasonLoading,
     nextSeasonEpisodes,
+    currentSeasonError,
+    seasonsError,
+    nextSeasonError,
   ]);
 };

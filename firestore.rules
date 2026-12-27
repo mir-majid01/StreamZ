@@ -1522,6 +1522,43 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // The service-wide availability notice. Publicly readable for the same reason the release
+    // policy is: the block has to reach a device that has not signed in yet, so `config/app`
+    // (signed-in only) cannot carry it. `list` stays closed so the collection is not a feed, and
+    // the shape is validated because a notice decides whether every phone may open at all — a
+    // half-written record must be refused at the write rather than parsed into a lockout, which
+    // is why `enabled` is required to be a real boolean and an end before a start is rejected.
+    match /maintenancePolicy/{docId} {
+      allow get: if docId == 'latest';
+      allow list: if false;
+
+      allow create, update: if isAdmin()
+        && docId == 'latest'
+        && request.resource.data.keys().hasOnly([
+          'enabled', 'message', 'startsAt', 'endsAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasAll(['enabled', 'message'])
+        && request.resource.data.enabled is bool
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 1
+        && request.resource.data.message.size() <= 500
+        && isValidOptionalEpochMs(request.resource.data, 'startsAt')
+        && isValidOptionalEpochMs(request.resource.data, 'endsAt')
+        && isValidOptionalEpochMs(request.resource.data, 'updatedAt')
+        && (
+          !('startsAt' in request.resource.data)
+          || !('endsAt' in request.resource.data)
+          || request.resource.data.startsAt == null
+          || request.resource.data.endsAt == null
+          || request.resource.data.endsAt > request.resource.data.startsAt
+        );
+
+      // Clearing the notice is what lifts the block; an absent document reads as 'missing',
+      // which never blocks. Deleting it is therefore a legitimate admin action, not a bypass,
+      // because only an admin can do it.
+      allow delete: if isAdmin();
+    }
+
     // ------------------------------------------------------------------ config + audit
 
     match /config/{docId} {

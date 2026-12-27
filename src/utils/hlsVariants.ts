@@ -86,16 +86,26 @@ export interface HlsMasterInfo {
    * (`FetchHlsMasterInfoOptions.classifyFromChildren`).
    */
   playlistType: HlsPlaylistType;
+  /**
+   * Sum of `#EXTINF` durations of the (median) child media playlist, or of
+   * the media playlist itself when the URI served one directly. Null when
+   * not probed/unknown. Used to corroborate truncated-stream verdicts.
+   */
+  playlistDurationSeconds: number | null;
 }
 
 /**
  * Score a variant for decode/quality preference. Higher is better.
  *
  * Design principles:
- *   * Do NOT assume AVC is always preferable to HEVC — a 1080p HEVC Main10
- *     rendition can be a better choice than a 480p AVC Baseline rendition.
- *   * Account for HDR / Dolby Vision presence (bonus, since they require
- *     specific decoder support but offer higher fidelity).
+ *   * Resolution band dominates: a 1080p HEVC rendition still beats a 480p
+ *     AVC one. Codec adjustments only reorder WITHIN a band.
+ *   * Within a band, prefer what cheap Android boxes and mid-range phones
+ *     actually decode: AVC over HEVC, and AAC (`mp4a`) audio over
+ *     AC-3/E-AC-3/DTS. Dolby Vision and HEVC Main10 (10-bit) used to earn
+ *     BONUSES here; on hardware without those decoders that steered ABR
+ *     pinning at renditions that error or fall back to software decode, so
+ *     they are now gated with penalties instead.
  *   * Account for codec profile hints from the codec string where parseable
  *     (e.g. avc1.640028 = AVC High; hev1.2.4.L153 = HEVC Main10).
  *   * Use resolution and bitrate as the dominant tiebreakers — these correlate
@@ -122,15 +132,20 @@ export const variantScore = (variant: Variant): number => {
   // Scale down so a small bitrate difference never overrides a resolution band.
   score += Math.round(variant.bandwidth / 20_000);
 
-  // --- Codec family (no AVC > HEVC assumption) ---
+  // --- Codec family (decodeability within the resolution band) ---
   const isAvc = /avc1|avc3/.test(c);
   const isHevc = /hev1|hvc1/.test(c);
   const isDolbyVision = /dvh1|dvhe|dvav/.test(c);
 
-  if (isDolbyVision) score += 200; // HDR container, worth preferring when decodeable
-  else if (isHevc) score += 100;   // HEVC is efficient at high resolutions
+  if (isDolbyVision) score -= 150; // DV decoders are rare; do not steer pins at it
   else if (isAvc) score += 100;    // AVC is widely decodeable
+  else if (isHevc) score += 25;    // HEVC: efficient, but decoder support varies
   // Unknown codecs get no codec bonus — fall through to resolution/bitrate.
+
+  // --- Audio codec: AAC everywhere, surround codecs are the failure mode ---
+  if (/mp4a/.test(c)) score += 60;
+  else if (/ac-3|ec-3/.test(c)) score -= 40;
+  else if (/dtsc|dtse|dtsh|dtsl/.test(c)) score -= 60;
 
   // --- Codec profile hints from the codec string ---
   // AVC: avc1.PPPLLLL where PPP is hex profile (64=High, 4d=Main, 42=Baseline)
@@ -142,10 +157,12 @@ export const variantScore = (variant: Variant): number => {
     else if (profile >= 0x4d) score += 25; // Main profile
     // Baseline and below get no bonus
   }
-  const hevcProfileMatch = c.match(/hev1\.([0-9]+)\./);
+  const hevcProfileMatch = c.match(/(?:hev1|hvc1)\.([0-9]+)\./);
   if (hevcProfileMatch) {
     const profile = parseInt(hevcProfileMatch[1], 10);
-    if (profile >= 2) score += 75; // Main10 / 10-bit — better for HDR content
+    // Main10 / 10-bit needs a 10-bit decoder path many devices lack; gate
+    // it below 8-bit HEVC instead of bonusing the HDR fidelity.
+    if (profile >= 2) score -= 40;
     else if (profile === 1) score += 25; // Main profile
   }
 
@@ -363,6 +380,7 @@ export const parseMasterPlaylistFull = (
     variants,
     audioRenditions,
     playlistType: classifyPlaylistType(text),
+    playlistDurationSeconds: null,
   };
 };
 
@@ -515,8 +533,8 @@ const classifyFromChildPlaylists = async ({
   preferredVariantUri?: string;
   timeoutMs: number;
   reuseCached: boolean;
-}): Promise<HlsPlaylistType> => {
-  if (!variants.length) return 'UNKNOWN';
+}): Promise<{ type: HlsPlaylistType; totalDurationSeconds: number | null }> => {
+  if (!variants.length) return { type: 'UNKNOWN', totalDurationSeconds: null };
 
   const preferred = preferredVariantUri
     ? variants.find((variant) => variant.uri === preferredVariantUri)
@@ -534,16 +552,28 @@ const classifyFromChildPlaylists = async ({
         // A child that could not be parsed into segments is not evidence.
         usable: media.segments.length > 0,
         type: media.playlistType,
+        totalDuration: media.totalDuration,
       };
     }),
   );
 
-  if (results.some((result) => !result.usable)) return 'UNKNOWN';
+  if (results.some((result) => !result.usable)) {
+    return { type: 'UNKNOWN', totalDurationSeconds: null };
+  }
 
   const types = new Set(results.map((result) => result.type));
-  if (types.size !== 1) return 'UNKNOWN';
+  if (types.size !== 1) return { type: 'UNKNOWN', totalDurationSeconds: null };
   const [only] = Array.from(types);
-  return only;
+  // Median child duration: renditions of one title sum to ~the same total;
+  // median ignores a single truncated/odd rendition.
+  const durations = results
+    .map((r) => r.totalDuration)
+    .filter((d) => Number.isFinite(d) && d > 0)
+    .sort((a, b) => a - b);
+  const totalDurationSeconds = durations.length
+    ? durations[Math.floor(durations.length / 2)]
+    : null;
+  return { type: only, totalDurationSeconds };
 };
 
 export const fetchHlsMasterInfo = async (
@@ -558,6 +588,7 @@ export const fetchHlsMasterInfo = async (
     variants: [],
     audioRenditions: [],
     playlistType: 'UNKNOWN',
+    playlistDurationSeconds: null,
   };
   try {
     const text = await fetchPlaylistText(
@@ -573,26 +604,33 @@ export const fetchHlsMasterInfo = async (
     const masterInfo = parseMasterPlaylistFull(trimmed, masterUri);
 
     let playlistType: HlsPlaylistType = 'UNKNOWN';
+    let playlistDurationSeconds: number | null = null;
     if (!masterInfo.isMaster) {
       // The URI served a media playlist directly — its own markers decide.
       playlistType = masterInfo.playlistType;
+      const media = parseMediaPlaylist(trimmed, masterUri);
+      playlistDurationSeconds =
+        media.totalDuration > 0 ? media.totalDuration : null;
     } else if (options.classifyFromChildren) {
       // A master playlist is never classified from its own text: the markers
       // live on the child media playlists, and a failed child fetch must not
       // silently fall back to master metadata.
-      playlistType = await classifyFromChildPlaylists({
+      const classified = await classifyFromChildPlaylists({
         variants: masterInfo.variants,
         headers,
         preferredVariantUri: options.preferredVariantUri,
         timeoutMs,
         reuseCached: options.reuseCached === true,
       });
+      playlistType = classified.type;
+      playlistDurationSeconds = classified.totalDurationSeconds;
     }
 
     return {
       ok: true,
       ...masterInfo,
       playlistType,
+      playlistDurationSeconds,
     };
   } catch {
     return empty;
@@ -867,19 +905,38 @@ export const fetchMediaPlaylist = async (
  * using). Reuses a cached response when one is available, so pinning a
  * quality after the manifest was probed costs no extra request.
  */
+export interface HlsPlaylistClassification {
+  type: HlsPlaylistType;
+  totalDurationSeconds: number | null;
+}
+
+export const fetchHlsPlaylistClassification = async (
+  childUri: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = PLAYLIST_PROBE_TIMEOUT_MS,
+  options: { reuseCached?: boolean } = {},
+): Promise<HlsPlaylistClassification> => {
+  const media = await fetchMediaPlaylist(childUri, headers, {
+    reuseCached: options.reuseCached === true,
+    timeoutMs,
+  });
+  if (!media.segments.length) {
+    return { type: 'UNKNOWN', totalDurationSeconds: null };
+  }
+  return {
+    type: media.playlistType,
+    totalDurationSeconds: media.totalDuration > 0 ? media.totalDuration : null,
+  };
+};
+
 export const fetchHlsPlaylistType = async (
   childUri: string,
   headers?: Record<string, string>,
   timeoutMs: number = PLAYLIST_PROBE_TIMEOUT_MS,
   options: { reuseCached?: boolean } = {},
-): Promise<HlsPlaylistType> => {
-  const media = await fetchMediaPlaylist(childUri, headers, {
-    reuseCached: options.reuseCached === true,
-    timeoutMs,
-  });
-  if (!media.segments.length) return 'UNKNOWN';
-  return media.playlistType;
-};
+): Promise<HlsPlaylistType> =>
+  (await fetchHlsPlaylistClassification(childUri, headers, timeoutMs, options))
+    .type;
 
 /** Drop every cached playlist response (tests + explicit refreshes). */
 export const clearPlaylistCache = (): void => {

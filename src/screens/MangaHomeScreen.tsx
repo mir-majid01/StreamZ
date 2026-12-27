@@ -23,6 +23,7 @@ import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { useMangaLibrary } from '@/src/hooks/useMangaLibrary';
 import {
   browseManga,
+  clearMangaServiceCache,
   MANGA_CATEGORIES,
   searchManga,
   type MangaCategoryId,
@@ -70,6 +71,9 @@ export const MangaHomeScreen = ({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const generationRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const [appendError, setAppendError] = useState(false);
 
   const loadPage = useCallback(
     async (
@@ -88,15 +92,26 @@ export const MangaHomeScreen = ({
       else if (opts.isRefresh) setRefreshing(true);
       else setLoading(true);
       setError(null);
+      setAppendError(false);
+      if (opts.isRefresh) clearMangaServiceCache();
+
+      const generation = ++generationRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
       try {
         const res = debouncedQuery.trim()
-          ? await searchManga(debouncedQuery.trim(), targetPage, 20)
-          : await browseManga({
-              category: category === 'saved' ? 'popular' : category,
-              page: targetPage,
-              limit: 20,
-            });
+          ? await searchManga(debouncedQuery.trim(), targetPage, 20, controller.signal)
+          : await browseManga(
+              {
+                category: category === 'saved' ? 'popular' : category,
+                page: targetPage,
+                limit: 20,
+              },
+              controller.signal,
+            );
+        if (generation !== generationRef.current) return;
 
         if (opts.append) {
           const fresh = res.items.filter((m) => !seenIdsRef.current.has(m.id));
@@ -109,17 +124,23 @@ export const MangaHomeScreen = ({
         setPage(targetPage);
         setHasMore(res.hasMore);
       } catch (err) {
-        if (!opts.append) {
+        if (generation !== generationRef.current) return;
+        if (opts.append) {
+          // Transient append failure: keep hasMore so the footer retry works.
+          setAppendError(true);
+        } else {
           setError(
             err instanceof Error ? err.message : 'Unable to load manga catalog.',
           );
           setItems([]);
+          setHasMore(false);
         }
-        setHasMore(false);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
-        setLoadingMore(false);
+        if (generation === generationRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+          setLoadingMore(false);
+        }
       }
     },
     [category, debouncedQuery],
@@ -558,7 +579,15 @@ export const MangaHomeScreen = ({
             />
           )}
           ListFooterComponent={
-            loadingMore ? (
+            appendError ? (
+              <View style={{ paddingVertical: SPACE.lg, alignItems: 'center' }}>
+                <Focusable onPress={() => void loadPage(page + 1, { append: true })}>
+                  <Text style={{ color: BRAND_COLOR.primary, fontFamily: FONT.bodyMedium }}>
+                    Could not load more — tap to retry
+                  </Text>
+                </Focusable>
+              </View>
+            ) : loadingMore ? (
               <View style={{ paddingVertical: SPACE.lg, alignItems: 'center' }}>
                 <ActivityIndicator color={BRAND_COLOR.primary} />
               </View>

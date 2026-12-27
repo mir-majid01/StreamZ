@@ -82,9 +82,12 @@ export const DeleteAccountModal = ({
         void finalizeDeletedAccountLocally({ uid, deleteDownloads });
         return;
       }
-      if (res.status === 'pending') {
+      if (res.status === 'pending' || res.status === 'processing') {
         setStep('sent');
         if (res.email) setSentEmail(res.email);
+        if (res.status === 'processing') {
+          setStatusMessage('Deletion is in progress. This can take a moment.');
+        }
       } else {
         setStep('confirm');
       }
@@ -148,6 +151,10 @@ export const DeleteAccountModal = ({
       if (res.status === 'expired') {
         setStep('confirm');
         setError('Your confirmation link expired. You can request a new email below.');
+        return;
+      }
+      if (res.status === 'processing') {
+        setError('Deletion is in progress. Wait a moment and check again.');
         return;
       }
       if (res.status === 'cancelled') {

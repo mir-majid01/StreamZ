@@ -9,6 +9,7 @@
  */
 import type { AudioTrack } from 'react-native-video';
 import {
+  AUDIO_LANGUAGES,
   audioTracksNotice,
   buildAudioQualityLabel,
   buildPreferredAudioOrder,
@@ -40,7 +41,7 @@ describe('toAudioTrackOptions', () => {
     ]);
     expect(options).toEqual([
       { index: 0, label: 'Director commentary' },
-      { index: 1, label: 'hi' },
+      { index: 1, label: 'hi', languageCode: 'hi' },
     ]);
   });
 
@@ -160,8 +161,8 @@ describe('preferred audio language matching', () => {
     expect(findPreferredAudioTrackIndex(dualAudio, '')).toBeNull();
   });
 
-  it('prioritizes English first when preferred is en and avoids keeping Hindi ahead of English', () => {
-    expect(buildPreferredAudioOrder('en')).toEqual(['en']);
+  it('prioritizes English first when preferred is en, Hindi second', () => {
+    expect(buildPreferredAudioOrder('en')).toEqual(['en', 'hi']);
     expect(buildPreferredAudioOrder('hi')).toEqual(['hi', 'en']);
     expect(buildPreferredAudioOrder('')).toEqual(['en', 'hi']);
   });
@@ -180,7 +181,7 @@ describe('preferred audio language matching', () => {
     ]);
     expect(enriched).toEqual([
       { index: 2, label: 'Track 1' },
-      { index: 5, label: 'Hindi · Hindi Dub' },
+      { index: 5, label: 'Hindi · Hindi Dub', languageCode: 'hi', isDefault: false },
     ]);
   });
 });
@@ -295,3 +296,97 @@ describe('enrichAudioTrackOptions adds HLS channels to the quality readout', () 
   });
 });
 
+
+describe('Batch5 dub languages', () => {
+  it('normalizes bn/ml/mr/kn/pa/ur and ms/vi/th from codes and names', () => {
+    for (const [raw, code] of [
+      ['bn', 'bn'], ['ben', 'bn'], ['Bengali', 'bn'], ['bn-IN', 'bn'],
+      ['ml', 'ml'], ['mal', 'ml'], ['Malayalam', 'ml'],
+      ['mr', 'mr'], ['mar', 'mr'], ['Marathi', 'mr'],
+      ['kn', 'kn'], ['kan', 'kn'], ['Kannada', 'kn'],
+      ['pa', 'pa'], ['pan', 'pa'], ['Punjabi', 'pa'],
+      ['ur', 'ur'], ['urd', 'ur'], ['Urdu', 'ur'],
+      ['ms', 'ms'], ['msa', 'ms'], ['Malay', 'ms'],
+      ['vi', 'vi'], ['vie', 'vi'], ['Vietnamese', 'vi'],
+      ['th', 'th'], ['tha', 'th'], ['Thai', 'th'],
+    ] as const) {
+      expect(normalizeAudioLanguageCode(raw)).toBe(code);
+    }
+  });
+
+  it('offers the new languages in AUDIO_LANGUAGES with Hindi near the top', () => {
+    const codes = AUDIO_LANGUAGES.map((l) => l.code);
+    for (const code of ['bn', 'ml', 'mr', 'kn', 'pa', 'ur', 'ms', 'vi', 'th']) {
+      expect(codes).toContain(code);
+    }
+    expect(codes[1]).toBe('hi');
+    expect(AUDIO_LANGUAGES.find((l) => l.code === 'bn')?.label).toBe('Bengali');
+    expect(AUDIO_LANGUAGES.find((l) => l.code === 'ml')?.label).toBe('Malayalam');
+  });
+
+  it('formats BCP-47 tags as language names but keeps real titles intact', () => {
+    expect(formatAudioTrackLabel('en-US')).toBe('English');
+    expect(formatAudioTrackLabel('hin')).toBe('Hindi');
+    expect(formatAudioTrackLabel('hi-IN')).toBe('Hindi');
+    expect(formatAudioTrackLabel('bn')).toBe('Bengali');
+    expect(formatAudioTrackLabel('Hindi Dub')).toBe('Hindi Dub');
+    expect(formatAudioTrackLabel('Hindi (2)')).toBe('Hindi (2)');
+    expect(formatAudioTrackLabel('Hindi · 128 kbps')).toBe('Hindi · 128 kbps');
+  });
+
+  it('populates languageCode only from a declared track language', () => {
+    const options = toAudioTrackOptions([
+      track({ index: 0, language: 'ben' }),
+      track({ index: 1, language: 'ml-IN' }),
+      // A title is not a language declaration, and position proves nothing.
+      track({ index: 2, title: 'Hindi Dub', language: 'und' }),
+      track({ index: 3 }),
+    ]);
+    expect(options.map((o) => o.languageCode)).toEqual([
+      'bn',
+      'ml',
+      undefined,
+      undefined,
+    ]);
+    expect(options.every((o) => o.isDefault === undefined)).toBe(true);
+  });
+
+  it('dedupes identical labels with quality, then a counter', () => {
+    const byQuality = toAudioTrackOptions([
+      track({ index: 0, language: 'hi', bitrate: 128_000 }),
+      track({ index: 1, language: 'hin', bitrate: 640_000 }),
+    ]);
+    expect(byQuality.map((o) => o.label)).toEqual([
+      'Hindi · 128 kbps',
+      'Hindi · 640 kbps',
+    ]);
+
+    const identical = toAudioTrackOptions([
+      track({ index: 0, language: 'hi' }),
+      track({ index: 1, language: 'hi' }),
+      track({ index: 2, language: 'en' }),
+    ]);
+    expect(identical.map((o) => o.label)).toEqual([
+      'Hindi',
+      'Hindi (2)',
+      'en',
+    ]);
+  });
+
+  it('enrich fills languageCode/isDefault from a language-matched rendition', () => {
+    const enriched = enrichAudioTrackOptions(
+      [track({ index: 0, title: 'Track 1', language: 'und' })],
+      // No match by declared language: still nothing invented.
+      [{ groupId: 'aud', name: 'Hindi', language: 'hi', uri: 'https://x/hi.m3u8', isDefault: true, autoselect: true }],
+    );
+    expect(enriched[0].languageCode).toBeUndefined();
+    expect(enriched[0].isDefault).toBeUndefined();
+
+    const matched = enrichAudioTrackOptions(
+      [track({ index: 0, title: 'Bengali', language: 'und' })],
+      [{ groupId: 'aud', name: 'Bengali', language: 'bn', uri: 'https://x/bn.m3u8', isDefault: true, autoselect: true, channels: '2' }],
+    );
+    expect(matched[0].languageCode).toBe('bn');
+    expect(matched[0].isDefault).toBe(true);
+  });
+});

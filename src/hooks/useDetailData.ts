@@ -194,6 +194,8 @@ interface SeasonEpisodesState {
   season: number | null;
   episodes: Episode[];
   loading: boolean;
+  /** True when the fetch failed — distinct from a season with no episodes. */
+  error: boolean;
 }
 
 /**
@@ -215,9 +217,10 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
         season: seasonNumber,
         episodes: cached.episodes ?? [],
         loading: false,
+        error: false,
       };
     }
-    return { tvId: null, season: null, episodes: [], loading: false };
+    return { tvId: null, season: null, episodes: [], loading: false, error: false };
   });
 
   useEffect(() => {
@@ -225,7 +228,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
       setState((prev) =>
         prev.season === null && prev.tvId === null && !prev.loading
           ? prev
-          : { tvId: null, season: null, episodes: [], loading: false },
+          : { tvId: null, season: null, episodes: [], loading: false, error: false },
       );
       return;
     }
@@ -243,6 +246,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
               season: seasonNumber,
               episodes: cached.episodes ?? [],
               loading: false,
+              error: false,
             },
       );
       return;
@@ -252,7 +256,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
     setState((prev) =>
       prev.tvId === tvId && prev.season === seasonNumber
         ? prev
-        : { tvId, season: seasonNumber, episodes: [], loading: true },
+        : { tvId, season: seasonNumber, episodes: [], loading: true, error: false },
     );
 
     TMDBService.getSeasonDetails(tvId, seasonNumber)
@@ -263,6 +267,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
           season: seasonNumber,
           episodes: data.episodes ?? [],
           loading: false,
+          error: false,
         });
       })
       .catch(() => {
@@ -272,6 +277,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
           season: seasonNumber,
           episodes: [],
           loading: false,
+          error: true,
         });
       });
 
@@ -281,7 +287,7 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
   }, [tvId, seasonNumber]);
 
   if (seasonNumber == null) {
-    return { episodes: [], loading: false };
+    return { episodes: [], loading: false, error: false };
   }
 
   // A cached season is served during the very render that switches to it, so
@@ -289,12 +295,13 @@ export const useSeasonEpisodes = (tvId: number, seasonNumber: number | null) => 
   // down the episode list.
   const cached = TMDBService.getCachedSeasonDetails(tvId, seasonNumber);
   if (cached) {
-    return { episodes: cached.episodes ?? [], loading: false };
+    return { episodes: cached.episodes ?? [], loading: false, error: false };
   }
 
   const matches = state.tvId === tvId && state.season === seasonNumber;
   return {
     episodes: matches ? state.episodes : [],
     loading: !matches || state.loading,
+    error: matches ? state.error : false,
   };
 };

@@ -18,7 +18,8 @@ import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 export const VideoQualitySettingsScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { preference, setPreference } = useVideoQuality();
+  const { preference, setPreference, dataSaver, setDataSaver } =
+    useVideoQuality();
 
   return (
     <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
@@ -74,6 +75,27 @@ export const VideoQualitySettingsScreen = () => {
               );
             })}
           </VStack>
+
+          <Focusable
+            onPress={() => setDataSaver(!dataSaver)}
+            className={`rounded-md px-4 py-4 ${dataSaver ? 'bg-primary/20' : 'bg-card'}`}
+            focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          >
+            <HStack className="items-center justify-between">
+              <VStack className="flex-1 pr-3">
+                <Text className="font-semibold text-foreground">
+                  Data saver
+                </Text>
+                <Text size="xs" className="text-muted-foreground">
+                  Cap new streams at 480p. Applies at playback start; a manual
+                  quality pick in the player overrides it.
+                </Text>
+              </VStack>
+              <Text size="xs" className="text-primary">
+                {dataSaver ? 'On' : 'Off'}
+              </Text>
+            </HStack>
+          </Focusable>
         </VStack>
       </ScrollView>
     </Box>

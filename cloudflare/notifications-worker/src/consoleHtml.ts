@@ -396,6 +396,48 @@ export function renderConsoleHtml(projectId: string): string {
     </div>
 
     <div class="card">
+      <h2>8. Maintenance Mode</h2>
+      <p class="hint">
+        Publishes to Firestore <strong>maintenancePolicy/latest</strong>, which every device —
+        signed in or not — reads before it may open. When <strong>Enabled</strong>, every route
+        is blocked and devices are pushed to the maintenance screen. Only an admin can write it,
+        and enabling it also broadcasts to <strong>streamz-users</strong> so the block lands
+        immediately.
+      </p>
+      <div class="row">
+        <label>
+          Maintenance Switch
+          <select id="mpEnabled">
+            <option value="false">Disabled (app open)</option>
+            <option value="true">Enabled (all devices blocked)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Message to Users
+          <textarea id="mpMessage" rows="4" placeholder="StreamZ is being updated and will be back shortly. Thanks for your patience."></textarea>
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Starts At (epoch ms, optional)
+          <input id="mpStartsAt" type="number" placeholder="Leave empty for immediate" autocomplete="off" />
+        </label>
+        <label>
+          Ends At (epoch ms, optional)
+          <input id="mpEndsAt" type="number" placeholder="Leave empty for open-ended" autocomplete="off" />
+        </label>
+      </div>
+      <div class="actions">
+        <button id="mpSaveBtn" type="button">Save Maintenance Policy</button>
+        <button id="mpRefreshBtn" type="button" class="secondary">Refresh Policy</button>
+      </div>
+      <div id="mpOut" class="status"></div>
+      <div id="mpStats" class="grid-stats"></div>
+    </div>
+
+    <div class="card">
       <h2>7. Telegram Growth Bot</h2>
       <p class="hint">
         Schedules channel posts, answers opt-in <strong>/start</strong> messages with official download links, and tracks campaign attribution. Publishing stays off until <strong>TELEGRAM_PUBLISHING_ENABLED</strong> is true in the Worker and the switch below is on. The bot never sends unsolicited DMs.
@@ -1276,6 +1318,51 @@ export function renderConsoleHtml(projectId: string): string {
             show(rpOut, true, 'Loaded current releasePolicy/latest.');
           } catch (e) {
             show(rpOut, false, e.message);
+          }
+        });
+      };
+
+      async function loadMaintenancePolicyOverview() {
+        const res = await callApi('/maintenance/admin', 'GET');
+        const p = res.policy || {};
+        renderStatCards(mpStats, [
+          ['Enabled', String(p.enabled === true)],
+          ['Message', p.message || '—'],
+          ['Starts At', p.startsAt ? new Date(p.startsAt).toISOString() : 'immediate'],
+          ['Ends At', p.endsAt ? new Date(p.endsAt).toISOString() : 'open-ended'],
+          ['Updated', p.updatedAt ? new Date(p.updatedAt).toISOString() : 'never'],
+        ]);
+      }
+
+      const mpRefreshBtn = document.getElementById('mpRefreshBtn');
+      mpRefreshBtn.onclick = function () {
+        withBusy(mpRefreshBtn, 'Loading…', async function () {
+          try {
+            await loadMaintenancePolicyOverview();
+            setLockedState(true, 'Unlocked');
+            show(mpOut, true, 'Loaded current maintenancePolicy/latest.');
+          } catch (e) {
+            show(mpOut, false, e.message);
+          }
+        });
+      };
+
+      const mpSaveBtn = document.getElementById('mpSaveBtn');
+      mpSaveBtn.onclick = function () {
+        withBusy(mpSaveBtn, 'Saving…', async function () {
+          try {
+            const startsAtRaw = document.getElementById('mpStartsAt').value.trim();
+            const endsAtRaw = document.getElementById('mpEndsAt').value.trim();
+            await callApi('/maintenance/admin', 'POST', {
+              enabled: document.getElementById('mpEnabled').value === 'true',
+              message: document.getElementById('mpMessage').value.trim(),
+              startsAt: startsAtRaw ? parseInt(startsAtRaw, 10) : null,
+              endsAt: endsAtRaw ? parseInt(endsAtRaw, 10) : null,
+            });
+            await loadMaintenancePolicyOverview();
+            show(mpOut, true, 'Maintenance policy saved.');
+          } catch (e) {
+            show(mpOut, false, e.message);
           }
         });
       };

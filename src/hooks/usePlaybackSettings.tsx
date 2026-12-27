@@ -14,6 +14,12 @@ import {
   MAX_FORWARD_BUFFER_SECONDS,
   MIN_FORWARD_BUFFER_SECONDS,
 } from '@/src/utils/deviceRecommendations';
+import {
+  DEFAULT_OFFLINE_PLAYBACK_MODE,
+  OFFLINE_PLAYBACK_STORAGE_KEY,
+  parseOfflinePlaybackMode,
+  type OfflinePlaybackMode,
+} from '@/src/utils/offlinePlayback';
 
 const STORAGE_KEY = 'flick.playbackSettings';
 // Sentinel stored instead of a number to mean "follow the recommendation".
@@ -30,6 +36,9 @@ interface PlaybackSettingsContextValue {
   effectiveForwardBufferSeconds: number;
   /** Pass `null` to reset to "Auto" (follow the recommendation). */
   setForwardBufferSeconds: (next: number | null) => void;
+  /** Preference for whether completed downloads take precedence over streaming. */
+  offlineMode: OfflinePlaybackMode;
+  setOfflineMode: (next: OfflinePlaybackMode) => void;
 }
 
 // `Device.totalMemory` is a plain synchronous constant (not a promise), so it
@@ -44,6 +53,8 @@ const PlaybackSettingsContext = createContext<PlaybackSettingsContextValue>({
   forwardBufferSeconds: null,
   effectiveForwardBufferSeconds: recommendedForwardBufferSeconds,
   setForwardBufferSeconds: () => {},
+  offlineMode: DEFAULT_OFFLINE_PLAYBACK_MODE,
+  setOfflineMode: () => {},
 });
 
 const clamp = (value: number): number =>
@@ -62,6 +73,9 @@ export const PlaybackSettingsProvider = ({
   const [forwardBufferSeconds, setForwardBufferSecondsState] = useState<
     number | null
   >(null);
+  const [offlineMode, setOfflineModeState] = useState<OfflinePlaybackMode>(
+    DEFAULT_OFFLINE_PLAYBACK_MODE,
+  );
 
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY)
@@ -71,6 +85,12 @@ export const PlaybackSettingsProvider = ({
         if (Number.isFinite(parsed)) {
           setForwardBufferSecondsState(clamp(parsed));
         }
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(OFFLINE_PLAYBACK_STORAGE_KEY)
+      .then((raw) => {
+        setOfflineModeState(parseOfflinePlaybackMode(raw));
       })
       .catch(() => {});
   }, []);
@@ -84,6 +104,11 @@ export const PlaybackSettingsProvider = ({
     ).catch(() => {});
   }, []);
 
+  const setOfflineMode = useCallback((next: OfflinePlaybackMode) => {
+    setOfflineModeState(next);
+    AsyncStorage.setItem(OFFLINE_PLAYBACK_STORAGE_KEY, next).catch(() => {});
+  }, []);
+
   const value = useMemo<PlaybackSettingsContextValue>(
     () => ({
       deviceTotalMemory,
@@ -92,8 +117,15 @@ export const PlaybackSettingsProvider = ({
       effectiveForwardBufferSeconds:
         forwardBufferSeconds ?? recommendedForwardBufferSeconds,
       setForwardBufferSeconds,
+      offlineMode,
+      setOfflineMode,
     }),
-    [forwardBufferSeconds, setForwardBufferSeconds],
+    [
+      forwardBufferSeconds,
+      setForwardBufferSeconds,
+      offlineMode,
+      setOfflineMode,
+    ],
   );
 
   return (

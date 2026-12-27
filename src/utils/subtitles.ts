@@ -36,11 +36,50 @@ const parseAssTimestamp = (raw: string): number => {
   return hours * 3600 + minutes * 60 + seconds;
 };
 
-const stripTags = (text: string): string =>
+/**
+ * Decode the HTML entities subtitle sites leave in cue text — without this
+ * the viewer reads literal `&amp;#39;`-style fragments instead of dialogue.
+ */
+const decodeHtmlEntities = (text: string): string =>
   text
-    .replace(/<[^>]+>/g, '')
-    .replace(/\{[^}]*\}/g, '')
-    .trim();
+    .replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (m, hex, dec, name) => {
+      if (hex) return String.fromCodePoint(parseInt(hex, 16));
+      if (dec) return String.fromCodePoint(parseInt(dec, 10));
+      const entity = HTML_ENTITIES[name.toLowerCase()];
+      return entity ?? m;
+    });
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  hellip: '…',
+  mdash: '—',
+  ndash: '–',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201C',
+  rdquo: '\u201D',
+  eacute: '\u00E9',
+  egrave: '\u00E8',
+  agrave: '\u00E0',
+  ccedil: '\u00E7',
+  uuml: '\u00FC',
+  ouml: '\u00F6',
+  auml: '\u00E4',
+  szlig: '\u00DF',
+  ntilde: '\u00F1',
+};
+
+export const stripTags = (text: string): string =>
+  decodeHtmlEntities(
+    text
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{[^}]*\}/g, ''),
+  ).trim();
 
 const hasAssMarkers = (text: string): boolean =>
   /(?:^|\n)\s*\[(?:Script Info|V4\+? Styles|Events)\]/i.test(text) ||
@@ -84,52 +123,93 @@ const splitAssFields = (line: string, fieldCount: number): string[] => {
   return fields;
 };
 
+/**
+ * Plain caption text from an ASS Dialogue `Text` field.
+ *
+ * Override blocks (`{...}`) are dropped, and so is everything between a
+ * drawing-mode tag (`\p1`, `\p2`, …) and the `\p0` that ends it: that
+ * payload is vector drawing commands (`m 0 0 l 100 0 …`) for signs and
+ * shapes, not words. Stripping only the braces — the old behaviour — left
+ * the commands on screen as caption text. `\pbo` (baseline offset) is not
+ * drawing mode, hence the required digit.
+ */
+const assTextToPlain = (rawText: string): string => {
+  let drawing = false;
+  let out = '';
+  let i = 0;
+  while (i < rawText.length) {
+    if (rawText[i] === '{') {
+      const close = rawText.indexOf('}', i);
+      if (close < 0) break; // unterminated override block: drop the rest
+      const block = rawText.slice(i + 1, close);
+      for (const match of block.matchAll(/\\p(\d+)/g)) {
+        drawing = Number(match[1]) > 0;
+      }
+      i = close + 1;
+      continue;
+    }
+    const nextBrace = rawText.indexOf('{', i);
+    const end = nextBrace < 0 ? rawText.length : nextBrace;
+    if (!drawing) out += rawText.slice(i, end);
+    i = end;
+  }
+  return stripTags(
+    out
+      .replace(/\\N/gi, '\n')
+      .replace(/\\h/gi, ' ')
+      .replace(/[^\S\n]+/g, ' '),
+  );
+};
+
 const parseAssText = (normalized: string): SubtitleCue[] => {
   const cues: SubtitleCue[] = [];
-  let inEvents = false;
+  // Default ASS event layout, used when the file has no usable Format line.
   let fieldIndex: Record<string, number> = {
-    Start: 1,
-    End: 2,
-    Text: 9,
+    start: 1,
+    end: 2,
+    text: 9,
   };
   let fieldCount = 10;
 
   for (const rawLine of normalized.split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
-    const section = line.match(/^\[(.+)\]$/);
-    if (section) {
-      inEvents = section[1].trim().toLowerCase() === 'events';
-      continue;
-    }
-    if (!inEvents) continue;
+    if (/^\[.+\]$/.test(line)) continue;
     if (/^Format:/i.test(line)) {
       const names = line
         .slice(line.indexOf(':') + 1)
         .split(',')
-        .map((name) => name.trim());
-      fieldIndex = {};
-      names.forEach((name, index) => {
-        fieldIndex[name] = index;
-      });
-      fieldCount = names.length;
+        .map((name) => name.trim().toLowerCase());
+      // Only an events Format names Start/End/Text. The styles section has
+      // its own `Format: Name, Fontname, …` line; honouring that one would
+      // clobber the event layout. Field names are matched case-insensitively
+      // because real-world files write `start`, `START`, etc.
+      if (
+        names.includes('start') &&
+        names.includes('end') &&
+        names.includes('text')
+      ) {
+        fieldIndex = {};
+        names.forEach((name, index) => {
+          fieldIndex[name] = index;
+        });
+        fieldCount = names.length;
+      }
       continue;
     }
+    // Accept Dialogue lines even without an `[Events]` header — some
+    // exporters omit it, and a `Dialogue:` line means an event wherever it
+    // appears. Gating on the section silently dropped every cue in such
+    // files.
     if (!/^Dialogue:/i.test(line)) continue;
     const fields = splitAssFields(
       line.slice(line.indexOf(':') + 1).trimStart(),
       fieldCount,
     );
-    const start = parseAssTimestamp(fields[fieldIndex.Start] ?? '');
-    const end = parseAssTimestamp(fields[fieldIndex.End] ?? '');
+    const start = parseAssTimestamp(fields[fieldIndex.start] ?? '');
+    const end = parseAssTimestamp(fields[fieldIndex.end] ?? '');
     if (!(end > start)) continue;
-    const rawText = fields[fieldIndex.Text] ?? '';
-    const text = stripTags(
-      rawText
-        .replace(/\\N/gi, '\n')
-        .replace(/\\h/gi, ' ')
-        .replace(/\{[\s\S]*?\}/g, ''),
-    );
+    const text = assTextToPlain(fields[fieldIndex.text] ?? '');
     if (!text) continue;
     cues.push({ start, end, text });
   }
@@ -238,7 +318,21 @@ export const decodeSubtitleBytes = (bytes: Uint8Array): string => {
     bytes[2] === 0xbf
       ? 3
       : 0;
-  return decodeUtf8Bytes(bytes, start);
+  const utf8 = decodeUtf8Bytes(bytes, start);
+  // Legacy SRT files are often Latin-1/CP1252. A mis-decoded byte shows up
+  // as U+FFFD; re-reading those bytes as Latin-1 recovers the accented
+  // characters instead of rendering "�" in every second line of dialogue.
+  if (utf8.includes('\uFFFD')) {
+    let latin = '';
+    for (let i = start; i < bytes.length; i += 1) latin += String.fromCharCode(bytes[i]);
+    // Keep the UTF-8 reading when it has no replacement chars outside the
+    // few the Latin-1 reading would corrupt — prefer whichever decodes
+    // cleaner. (If both are dirty, UTF-8 wins: it is the more common form.)
+    const latinDirty = (latin.match(/\uFFFD/g) ?? []).length;
+    const utf8Dirty = (utf8.match(/\uFFFD/g) ?? []).length;
+    if (latinDirty < utf8Dirty) return latin;
+  }
+  return utf8;
 };
 
 /** Convert SRT/VTT/ASS text into a WebVTT document for native sidecars. */
@@ -247,8 +341,8 @@ export const toWebVtt = (raw: string): string => {
   if (/^WEBVTT(?:[\s\t]|$)/i.test(normalized)) return normalized;
   const cues = parseSubtitleText(normalized);
   if (cues.length > 0) return cuesToWebVtt(cues);
-  // An ASS/SSA file that parsed to nothing is malformed (no `[Events]`
-  // section, a `Format:` line whose field order we could not honour, timings
+  // An ASS/SSA file that parsed to nothing is malformed (a `Format:` line
+  // whose field order we could not honour, timings
   // that never increase). Wrapping its raw body in a WEBVTT header — the old
   // fallback — hands ExoPlayer `Dialogue: 0,0:00:01.00,...` lines as caption
   // text, so the viewer sees control data instead of subtitles. Emit an empty

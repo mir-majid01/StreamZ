@@ -50,7 +50,13 @@ export type GateDecision =
   | 'ready'
   | 'offlineCached'
   | 'needsServerContact'
-  | 'blocked';
+  | 'blocked'
+  /**
+   * A published service notice is in force. It outranks every other answer — sign-in state,
+   * subscription state, and offline grace — because it is a statement about the service, not
+   * about this account, and there is deliberately no path around it.
+   */
+  | 'maintenance';
 
 /**
  * Which document an expiry was read from. The key and the account expire independently — the

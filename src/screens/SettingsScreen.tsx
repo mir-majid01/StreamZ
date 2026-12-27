@@ -44,6 +44,7 @@ import {
   Trash2,
   User as UserIcon,
   Users,
+  WifiOff,
 } from 'lucide-react-native';
 import {
   Toast,
@@ -92,6 +93,10 @@ import { installedReleaseVersion } from '@/src/utils/appVersion';
 import { expiryLabel, timeLeftLabel } from '@/src/utils/subscriptionTerms';
 import { loadActivationKey, maskKey } from '@/src/firebase/subscriptions/savedKey';
 import { usePlaybackSettings } from '@/src/hooks/usePlaybackSettings';
+import {
+  cycleOfflinePlaybackMode,
+  getOfflinePlaybackOption,
+} from '@/src/utils/offlinePlayback';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import { PARTY_DISPLAY_NAME_MAX } from '@/src/party/displayName';
 import { formatMemoryGb } from '@/src/utils/deviceRecommendations';
@@ -126,8 +131,14 @@ export const SettingsScreen = () => {
   const { entries: watchHistory } = useWatchHistory();
   const { items: myList } = useMyList();
   const { jobs: downloadJobs } = useDownloads();
-  const { forwardBufferSeconds, effectiveForwardBufferSeconds, deviceTotalMemory } =
-    usePlaybackSettings();
+  const {
+    forwardBufferSeconds,
+    effectiveForwardBufferSeconds,
+    deviceTotalMemory,
+    offlineMode,
+    setOfflineMode,
+  } = usePlaybackSettings();
+  const offlineOption = getOfflinePlaybackOption(offlineMode);
   const { settings: audioSettings } = useAudioSettings();
   const { settings: subtitleSettings } = useSubtitleSettings();
   const { preference: videoQuality } = useVideoQuality();
@@ -498,6 +509,13 @@ export const SettingsScreen = () => {
             title="Buffering"
             value={`${effectiveForwardBufferSeconds}s${forwardBufferSeconds == null ? ' · Auto' : ''} · ${formatMemoryGb(deviceTotalMemory)} RAM`}
             onPress={() => navigation.navigate('PlaybackPerformance')}
+          />
+          <Row
+            icon={offlineMode === 'downloads-only' ? WifiOff : Download}
+            title="Offline playback"
+            value={`${offlineOption.label} · ${offlineOption.shortDescription}`}
+            chevron={false}
+            onPress={() => setOfflineMode(cycleOfflinePlaybackMode(offlineMode))}
           />
         </Group>
 

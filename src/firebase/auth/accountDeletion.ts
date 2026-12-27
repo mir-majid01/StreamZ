@@ -28,7 +28,14 @@ export type DeletionRequestOutcome =
 
 export type DeletionStatusOutcome = {
   deleted: boolean;
-  status: 'none' | 'pending' | 'completed' | 'cancelled' | 'expired' | 'unknown';
+  status:
+    | 'none'
+    | 'pending'
+    | 'processing'
+    | 'completed'
+    | 'cancelled'
+    | 'expired'
+    | 'unknown';
   email?: string;
   expiresAt?: number;
 };
@@ -178,6 +185,7 @@ export async function checkAccountDeletionStatus(
     };
     const st =
       data.status === 'pending' ||
+      data.status === 'processing' ||
       data.status === 'completed' ||
       data.status === 'cancelled' ||
       data.status === 'expired' ||

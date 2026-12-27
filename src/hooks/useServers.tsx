@@ -73,6 +73,8 @@ export interface PlaybackServer {
    * `resolver` is `flixquest`. Used as `?provider=` on stream-movie/tv.
    */
   scraperProviderId?: string;
+  /** FlixQuest provider `content` tag (e.g. "anime"); drives anime ordering. */
+  scraperContent?: string;
 }
 
 export interface AddServerOptions {
@@ -212,7 +214,57 @@ const EXTRA_BUILTIN_WEBVIEW_SERVERS: readonly PlaybackServer[] = [
     tvUrlPattern: '{url}/v2/embed/tv/{tmdbId}/{season}/{episode}?autoPlay=true',
     scraperTimeoutSeconds: 20,
   },
+  // Batch 14 census replacements (live-probed 2026-12-22): the JSON API
+  // extractors this pool lost (MeowTV, Videasy, Vidzee, Hexa, VidLink API)
+  // are dead or Cloudflare-blocked, so the WebView embed pool carries the
+  // replacement coverage instead. Each of these answered 200 with real
+  // player markup for both movie and TV paths at census time.
+  {
+    id: 'vidsrc-sh',
+    name: 'VidSrc',
+    url: 'https://vidsrc.sh',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
+  {
+    id: 'vidsrc-pm',
+    name: 'VidSrc PM',
+    url: 'https://vidsrc.pm',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
+  {
+    id: '2embed',
+    name: '2Embed',
+    url: 'https://2embed.cc',
+    builtIn: true,
+    movieUrlPattern: '{url}/embed/movie/{tmdbId}',
+    tvUrlPattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraperTimeoutSeconds: 20,
+  },
 ];
+
+/**
+ * Local URL-pattern corrections for remote built-ins whose pattern is
+ * missing/wrong upstream (Batch 12A). CineSrc's remote entry has no
+ * pattern, so TV fell back to `{url}/tv/{tmdbId}/{season}/{episode}`
+ * which 404s for every show (verified live: Breaking Bad and Ninja
+ * Boy Rantaro S1E1 both 404; movie pattern 200). CineSrc expects
+ * season/episode as query params — that form returns 200.
+ */
+const LOCAL_PATTERN_OVERRIDES: Record<
+  string,
+  Partial<Pick<PlaybackServer, 'movieUrlPattern' | 'tvUrlPattern'>>
+> = {
+  cinesrc: {
+    tvUrlPattern:
+      '{url}/tv/{tmdbId}?season={season}&episode={episode}&autoplay=true',
+  },
+};
 
 const WEBVIEW_PRIORITY_ORDER = new Map<string, number>([
   ['vidlink', 0],
@@ -222,6 +274,10 @@ const WEBVIEW_PRIORITY_ORDER = new Map<string, number>([
   ['vixsrc', 4],
   ['vidsrc-cc', 5],
   ['rive', 6],
+  // Batch 14 census replacements slot in behind the proven five.
+  ['vidsrc-sh', 7],
+  ['vidsrc-pm', 8],
+  ['2embed', 9],
 ]);
 
 const withLocalResolvers = (
@@ -238,7 +294,11 @@ const withLocalResolvers = (
   );
   const existingIds = new Set(remoteWebview.map((s) => s.id));
   const webview = [
-    ...remoteWebview,
+    ...remoteWebview.map((s) =>
+      LOCAL_PATTERN_OVERRIDES[s.id]
+        ? { ...s, ...LOCAL_PATTERN_OVERRIDES[s.id] }
+        : s,
+    ),
     ...EXTRA_BUILTIN_WEBVIEW_SERVERS.filter((s) => !existingIds.has(s.id)),
   ].sort((a, b) => {
     const pa = WEBVIEW_PRIORITY_ORDER.get(a.id) ?? 50;
@@ -379,6 +439,7 @@ export const ServersProvider = ({ children }: { children: ReactNode }) => {
             builtIn: true,
             resolver: 'flixquest' as const,
             scraperProviderId: p.id,
+            scraperContent: p.content,
           })),
         );
       } catch {

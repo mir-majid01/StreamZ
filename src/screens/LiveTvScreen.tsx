@@ -183,24 +183,37 @@ export const LiveTvScreen = () => {
     };
   }, [load]);
 
+  // Precompute lowercase search text once per catalog: rebuilding it for
+  // ~15k channels on every keystroke was the tab's typing jank.
+  const searchIndex = useMemo(() => {
+    const index = new Map<string, string>();
+    for (const channel of channels) {
+      index.set(
+        channel.id,
+        [
+          channel.name,
+          ...channel.eventTitles,
+          channel.nowPlaying ?? '',
+          channel.nextUp ?? '',
+        ]
+          .join(' ')
+          .toLowerCase(),
+      );
+    }
+    return index;
+  }, [channels]);
+  const recentIds = useMemo(() => new Set(recents), [recents]);
+
   const filteredChannels = useMemo(() => {
     const q = query.trim().toLowerCase();
     return channels.filter((channel) => {
       if (scope === 'favorites' && !favorites.has(channel.id)) return false;
-      if (scope === 'recent' && !recents.includes(channel.id)) return false;
+      if (scope === 'recent' && !recentIds.has(channel.id)) return false;
       if (category && !channel.categories.includes(category)) return false;
       if (!q) return true;
-      const haystack = [
-        channel.name,
-        ...channel.eventTitles,
-        channel.nowPlaying ?? '',
-        channel.nextUp ?? '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
+      return (searchIndex.get(channel.id) ?? '').includes(q);
     });
-  }, [channels, scope, favorites, recents, category, query]);
+  }, [channels, scope, favorites, recentIds, category, query, searchIndex]);
 
   const orderedChannels = useMemo(() => {
     if (scope !== 'recent') return filteredChannels;
