@@ -25,6 +25,13 @@ import { useDeviceKind } from '@/src/hooks/useDeviceKind';
 import { getGridColumns, getHorizontalPadding } from '@/src/utils/responsive';
 import { resolveAnimeIdentity } from '@/src/utils/animeIdentity';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
+import {
+  BORDER_COLOR,
+  FONT,
+  HEADER,
+  RADIUS,
+  SURFACE,
+} from '@/src/theme/tokens';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
@@ -228,16 +235,37 @@ export const ViewMoreScreen = ({
 
   return (
     <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
-      <HStack space="md" className="items-center px-4 py-3">
+      <HStack
+        space="md"
+        className="items-center px-4 py-2"
+        style={{ minHeight: HEADER.rowHeight }}
+      >
         <Focusable
+          accessibilityLabel="Go back"
           onPress={() => navigation.goBack()}
-          hitSlop={12}
+          hitSlop={10}
           className="rounded-full"
           focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+          style={{
+            width: 40,
+            height: 40,
+            borderRadius: RADIUS.pill,
+            backgroundColor: SURFACE.low,
+            borderWidth: 1,
+            borderColor: BORDER_COLOR.subtle,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
         >
           <Icon as={ArrowLeft} size="xl" className="text-foreground" />
         </Focusable>
-        <Heading size="xl" bold className="flex-1 text-foreground" numberOfLines={1}>
+        <Heading
+          size="xl"
+          bold
+          className="flex-1 text-foreground"
+          numberOfLines={1}
+          style={{ fontFamily: FONT.displayMedium, letterSpacing: -0.3 }}
+        >
           {title}
         </Heading>
       </HStack>

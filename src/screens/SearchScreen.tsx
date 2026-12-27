@@ -7,7 +7,7 @@ import {
   type ComponentRef,
   type Ref,
 } from 'react';
-import { FlatList, useWindowDimensions } from 'react-native';
+import { FlatList, Text as RNText, useWindowDimensions } from 'react-native';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -40,6 +40,8 @@ import {
   itemClashKey,
   normalizeClashTitle,
 } from '@/src/utils/titleDisambiguation';
+import { FONT, RADIUS, TEXT_COLOR } from '@/src/theme/tokens';
+import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 import { getTitle, type MediaItem } from '@/src/types';
 import type { RootStackParamList } from '@/src/navigation/types';
 
@@ -340,7 +342,7 @@ export const SearchScreen = () => {
         </Box>
       </HStack>
 
-      <HStack space="sm" className="mb-3">
+      <HStack space="sm" className="mb-3 items-center">
         {(
           [
             ['all', 'All'],
@@ -353,19 +355,31 @@ export const SearchScreen = () => {
             <Focusable
               key={key}
               onPress={() => setMediaFilter(key)}
-              className={`rounded-full px-3.5 py-1.5 border ${
+              className={`border ${
                 active
                   ? 'bg-primary border-primary'
                   : 'bg-card border-border'
               }`}
+              focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+              style={{
+                minHeight: 34,
+                paddingHorizontal: 14,
+                borderRadius: RADIUS.pill,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
             >
-              <Text
-                size="xs"
-                bold
-                className={active ? 'text-white' : 'text-muted-foreground'}
+              <RNText
+                numberOfLines={1}
+                style={{
+                  color: active ? '#FFFFFF' : TEXT_COLOR.secondary,
+                  fontFamily: active ? FONT.bodySemiBold : FONT.bodyMedium,
+                  fontSize: 12,
+                  includeFontPadding: false,
+                }}
               >
                 {label}
-              </Text>
+              </RNText>
             </Focusable>
           );
         })}

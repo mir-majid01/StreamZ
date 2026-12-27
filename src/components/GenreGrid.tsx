@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { FlatList } from 'react-native';
+import { FlatList, Text as RNText } from 'react-native';
 import {
   Baby,
   Clapperboard,
@@ -33,6 +33,7 @@ import type { CategoryQuery } from '@/src/services/categories';
 import type { Genre } from '@/src/types';
 import type { DeviceKind } from '@/src/utils/responsive';
 import { getHorizontalPadding } from '@/src/utils/responsive';
+import { FONT, RADIUS, TEXT_COLOR } from '@/src/theme/tokens';
 import { TV_FOCUS_BORDER_CLASSNAME } from '@/src/utils/tv';
 
 type GenreKind = 'movie' | 'tv';
@@ -161,13 +162,18 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
                   className="text-primary"
                 />
               </Box>
-              <Text
-                size="sm"
-                className="flex-1 text-foreground"
+              <RNText
+                style={{
+                  flex: 1,
+                  color: TEXT_COLOR.primary,
+                  fontFamily: FONT.bodyMedium,
+                  fontSize: 13,
+                  includeFontPadding: false,
+                }}
                 numberOfLines={1}
               >
                 {genre.name}
-              </Text>
+              </RNText>
             </HStack>
           </Focusable>
         ))}
@@ -184,49 +190,69 @@ export const GenreGrid = memo(function GenreGrid({ deviceKind, onSelect }: Genre
         className="mb-3 items-center justify-between"
         style={{ paddingHorizontal: padding }}
       >
-        <Heading size="md" className="text-foreground">
+        <Heading
+          size="md"
+          className="text-foreground"
+          style={{ fontFamily: FONT.displayMedium }}
+        >
           Genres
         </Heading>
-        <HStack space="sm">
+        <HStack space="sm" className="items-center">
           <Focusable
             onPress={() => setKind('movie')}
-            className={`rounded-full px-3 py-1 ${
+            className={
               kind === 'movie'
                 ? 'border border-primary/40 bg-primary/20'
                 : 'border border-border bg-card'
-            }`}
+            }
             focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+            style={{
+              minHeight: 32,
+              paddingHorizontal: 14,
+              borderRadius: RADIUS.pill,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
           >
-            <Text
-              size="sm"
-              className={
-                kind === 'movie'
-                  ? 'font-semibold text-foreground'
-                  : 'text-muted-foreground'
-              }
+            <RNText
+              numberOfLines={1}
+              style={{
+                color: kind === 'movie' ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
+                fontFamily: kind === 'movie' ? FONT.bodySemiBold : FONT.bodyMedium,
+                fontSize: 13,
+                includeFontPadding: false,
+              }}
             >
               Movies
-            </Text>
+            </RNText>
           </Focusable>
           <Focusable
             onPress={() => setKind('tv')}
-            className={`rounded-full px-3 py-1 ${
+            className={
               kind === 'tv'
                 ? 'border border-primary/40 bg-primary/20'
                 : 'border border-border bg-card'
-            }`}
+            }
             focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
+            style={{
+              minHeight: 32,
+              paddingHorizontal: 14,
+              borderRadius: RADIUS.pill,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
           >
-            <Text
-              size="sm"
-              className={
-                kind === 'tv'
-                  ? 'font-semibold text-foreground'
-                  : 'text-muted-foreground'
-              }
+            <RNText
+              numberOfLines={1}
+              style={{
+                color: kind === 'tv' ? TEXT_COLOR.primary : TEXT_COLOR.secondary,
+                fontFamily: kind === 'tv' ? FONT.bodySemiBold : FONT.bodyMedium,
+                fontSize: 13,
+                includeFontPadding: false,
+              }}
             >
               TV
-            </Text>
+            </RNText>
           </Focusable>
         </HStack>
       </HStack>

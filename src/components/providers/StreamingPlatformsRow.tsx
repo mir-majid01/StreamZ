@@ -45,7 +45,7 @@ export const StreamingPlatformsRow = memo(function StreamingPlatformsRow({
 }: StreamingPlatformsRowProps) {
   const padding = getHorizontalPadding(deviceKind);
   const isTv = deviceKind === 'tv';
-  const cardWidth = isTv ? 168 : 136;
+  const cardWidth = isTv ? 168 : 152;
   const cardHeight = isTv ? 98 : 84;
   const logoHeight = isTv ? 40 : 32;
 

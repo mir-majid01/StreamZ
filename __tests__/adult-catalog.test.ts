@@ -688,7 +688,7 @@ describe('Batch 12-C VIP playback candidates + identity + debug log', () => {
         title: 'Some Name The Animation Episode 3',
         expectedRuntimeMinutes: 24,
       }),
-    ).rejects.toThrow(/closely enough|carries this title/);
+    ).rejects.toThrow(/expected ~24m runtime|closely enough|carries this title/);
   });
 
   it('vipDebugLog redacts URLs, query secrets and long hex', async () => {

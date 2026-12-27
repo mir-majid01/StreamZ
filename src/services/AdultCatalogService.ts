@@ -587,6 +587,7 @@ async function fetchEpornerSearchPage(
   page: number,
   perPage: number,
   callerSignal?: AbortSignal,
+  includeLq = false,
 ): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
     query,
@@ -595,7 +596,7 @@ async function fetchEpornerSearchPage(
     thumbsize: 'big',
     order,
     gay: '0',
-    lq: '0',
+    lq: includeLq ? '1' : '0',
     format: 'json',
   });
 
@@ -1215,6 +1216,13 @@ const ADULT_TITLE_STOPWORDS = new Set([
   'subbed', 'english', 'raw', 'hd', 'uncensored', 'censored',
 ]);
 
+const ADULT_FORMAT_NOISE_WORDS = new Set([
+  'animation', 'anime', 'ova', 'oad', 'uncensored', 'censored',
+  'subbed', 'dubbed', 'eng', 'english', 'sub', 'raw', 'hd',
+]);
+
+const JAPANESE_PARTICLES = new Set(['no', 'wa', 'ga', 'ni', 'wo', 'de']);
+
 /**
  * Normalize punctuation, diacritics, and spacing identically on both query
  * titles and candidate video titles so `:` / `-` / `'` / `_` never break
@@ -1229,18 +1237,47 @@ export const normalizeAdultComparisonText = (raw: string): string =>
     .replace(/\s+/g, ' ')
     .trim();
 
+/** True when a title contains ASCII Latin letters usable on English/romaji catalogs. */
+export const isLatinSearchableTitle = (raw: string): boolean =>
+  /[a-z]/i.test(normalizeAdultComparisonText(raw));
+
+/**
+ * Remove release/format suffixes ("The Animation", "OVA", "Uncensored", etc.)
+ * for core phrase and token matching without emptying titles made solely of them.
+ */
+export const stripAdultFormatNoise = (raw: string): string => {
+  const norm = normalizeAdultComparisonText(raw)
+    .replace(/\b(season|episode|part|vol|volume)\s*\d+\b/gi, ' ')
+    .replace(/\b(?:the\s+animation|english\s+sub(?:bed)?|eng\s+sub(?:bed)?)\b/gi, ' ');
+  const kept = norm
+    .split(/\s+/)
+    .filter((w) => w && !ADULT_FORMAT_NOISE_WORDS.has(w));
+  if (kept.length === 0) return normalizeAdultComparisonText(raw);
+  // Trim leading/trailing dangling articles left after stripping format words.
+  return kept
+    .join(' ')
+    .replace(/^(?:the|a|an)\s+|\s+(?:the|a|an|of)$/g, '')
+    .trim();
+};
+
 /**
  * Lightweight romanization canonicalizer for Japanese hentai/anime titles
- * (e.g. "shidou" ~ "shido", "kuroinu" ~ "kuroinu", "tsu" ~ "tu").
+ * (e.g. "shidou" ~ "shido", "tsu" ~ "tu", "shi" ~ "si").
  */
 export const foldRomanization = (raw: string): string =>
   raw
     .replace(/ou|oo|oh/g, 'o')
     .replace(/uu/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/ii/g, 'i')
     .replace(/tsu/g, 'tu')
     .replace(/shi/g, 'si')
     .replace(/chi/g, 'ti')
-    .replace(/fu/g, 'hu');
+    .replace(/fu/g, 'hu')
+    .replace(/jy/g, 'j')
+    .replace(/sy/g, 's')
+    .replace(/ty/g, 't')
+    .replace(/cch/g, 'tch');
 
 export const tokenizeAdultTitle = (title: string): string[] =>
   normalizeAdultComparisonText(title)
@@ -1253,6 +1290,18 @@ export const tokenizeAdultTitle = (title: string): string[] =>
       return true;
     });
 
+/**
+ * Core matching tokens for hentai/anime title lookup: strips format noise
+ * ("The Animation", "OVA", etc.) and drops Japanese particles ("no", "wa",
+ * "ni", "wo", ...) when at least two content words remain.
+ */
+export const coreAdultTitleTokens = (title: string): string[] => {
+  const base = tokenizeAdultTitle(stripAdultFormatNoise(title));
+  const fallback = base.length > 0 ? base : tokenizeAdultTitle(title);
+  const withoutParticles = fallback.filter((w) => !JAPANESE_PARTICLES.has(w));
+  return withoutParticles.length >= 2 ? withoutParticles : fallback;
+};
+
 export interface AdultTitleMatch {
   streams: ResolvedAdultStreams;
   matchedTitle: string;
@@ -1262,6 +1311,7 @@ export interface AdultTitleMatch {
 }
 
 const ADULT_TITLE_MIN_OVERLAP = 0.6;
+const COMPACT_PHRASE_MIN_LEN = 6;
 
 /**
  * Strip the player/Detail label suffixes from a catalog title so the
@@ -1277,18 +1327,19 @@ export const stripEpisodeLabelSuffix = (title: string): string =>
 
 export const stripSubtitleSuffix = (title: string): string =>
   title
-    .split(/\s*(?::|\s-\s)\s*/)[0]
+    .split(/\s*(?::|\s-\s|[~〜])\s*/)[0]
     .replace(/\s*[[(](?:[^\])]*)[\])]$/g, '')
     .trim();
 
 export interface AdultTitleCandidateScore {
   item: AdultVideoItem;
   overlap: number;
-  /** The hit's normalized title contains the full work title as a contiguous phrase. */
+  /** The hit's normalized title contains the work title as a contiguous (or compact) phrase. */
   phraseMatch: boolean;
   durationPenalty: number;
   refused: boolean;
   episodeBoost: number;
+  prefixMatched: boolean;
 }
 
 const matchesEpisodeMarker = (title: string, episode?: number | null): boolean => {
@@ -1299,12 +1350,144 @@ const matchesEpisodeMarker = (title: string, episode?: number | null): boolean =
   return rx.test(title);
 };
 
+interface EvaluatedScores {
+  accepted: AdultTitleCandidateScore[];
+  durationRejected: AdultTitleCandidateScore[];
+}
+
+const evaluateAdultTitleScores = (
+  items: readonly AdultVideoItem[],
+  tokens: readonly string[],
+  expectedSec: number | null,
+  normalizedTitle: string,
+  opts?: { episode?: number | null },
+): EvaluatedScores => {
+  const coreTokens = coreAdultTitleTokens(normalizedTitle);
+  const effectiveTokens = coreTokens.length > 0 ? coreTokens : tokens;
+  const foldedEffectiveTokens = effectiveTokens.map(foldRomanization);
+  const rawQueryTokens = new Set(tokens);
+  const foldedRawTokens = new Set(tokens.map(foldRomanization));
+
+  const normQuery = normalizeAdultComparisonText(normalizedTitle);
+  const foldedQuery = foldRomanization(normQuery);
+  const coreNorm = stripAdultFormatNoise(normalizedTitle);
+  const foldedCoreNorm = foldRomanization(coreNorm);
+  const compactCoreQuery = foldedCoreNorm.replace(/\s+/g, '');
+
+  const accepted: AdultTitleCandidateScore[] = [];
+  const durationRejected: AdultTitleCandidateScore[] = [];
+
+  for (const item of items) {
+    const hitTitle = normalizeAdultComparisonText(item.title || '');
+    const foldedHitTitle = foldRomanization(hitTitle);
+
+    const hitTokensArr = tokenizeAdultTitle(item.title || '');
+    const hitTokens = new Set(hitTokensArr);
+    const foldedHitTokens = new Set(hitTokensArr.map(foldRomanization));
+
+    let rawHits = 0;
+    for (const t of rawQueryTokens) {
+      if (hitTokens.has(t) || foldedHitTokens.has(foldRomanization(t))) rawHits += 1;
+    }
+    let rawFoldedHits = 0;
+    for (const t of foldedRawTokens) {
+      if (foldedHitTokens.has(t)) rawFoldedHits += 1;
+    }
+    const rawOverlap = rawQueryTokens.size
+      ? Math.max(rawHits / rawQueryTokens.size, rawFoldedHits / foldedRawTokens.size)
+      : 0;
+
+    let coreHits = 0;
+    for (let i = 0; i < effectiveTokens.length; i += 1) {
+      const t = effectiveTokens[i];
+      const ft = foldedEffectiveTokens[i];
+      if (hitTokens.has(t) || foldedHitTokens.has(ft)) coreHits += 1;
+    }
+    const coreOverlap = effectiveTokens.length ? coreHits / effectiveTokens.length : 0;
+
+    const hitWordsFolded = hitTitle
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(foldRomanization);
+    const fullCompactQuery = foldedQuery.replace(/\s+/g, '');
+    const spansCompactMatch = (target: string): boolean => {
+      if (target.length < COMPACT_PHRASE_MIN_LEN) return false;
+      for (let i = 0; i < hitWordsFolded.length; i += 1) {
+        let joined = '';
+        for (let j = i; j < Math.min(hitWordsFolded.length, i + 5); j += 1) {
+          joined += hitWordsFolded[j];
+          if (joined === target) return true;
+          if (joined.length > target.length) break;
+        }
+      }
+      return false;
+    };
+    const compactPhraseMatch =
+      spansCompactMatch(compactCoreQuery) ||
+      spansCompactMatch(fullCompactQuery);
+    const phraseMatch =
+      compactPhraseMatch ||
+      (normQuery.length > 0 && hitTitle.includes(normQuery)) ||
+      (foldedQuery.length > 2 && foldedHitTitle.includes(foldedQuery)) ||
+      (coreNorm.length > 2 && hitTitle.includes(coreNorm)) ||
+      (foldedCoreNorm.length > 2 && foldedHitTitle.includes(foldedCoreNorm));
+
+    const overlap = compactPhraseMatch ? 1 : Math.max(rawOverlap, coreOverlap);
+    const prefixMatched =
+      effectiveTokens.length >= 2 &&
+      (hitTokens.has(effectiveTokens[0]) ||
+        foldedHitTokens.has(foldedEffectiveTokens[0])) &&
+      (hitTokens.has(effectiveTokens[1]) ||
+        foldedHitTokens.has(foldedEffectiveTokens[1]));
+
+    let durationPenalty = 0;
+    let refused = false;
+    if (expectedSec != null && item.durationSec > 0) {
+      if (
+        item.durationSec < expectedSec * 0.5 ||
+        item.durationSec > expectedSec * 2.0
+      ) {
+        refused = true;
+      } else {
+        durationPenalty = Math.abs(item.durationSec - expectedSec) / expectedSec;
+      }
+    }
+
+    const episodeBoost = matchesEpisodeMarker(item.title || '', opts?.episode) ? 1 : 0;
+    const entry: AdultTitleCandidateScore = {
+      item,
+      overlap,
+      phraseMatch,
+      durationPenalty,
+      refused,
+      episodeBoost,
+      prefixMatched,
+    };
+
+    if (overlap >= ADULT_TITLE_MIN_OVERLAP) {
+      if (refused) durationRejected.push(entry);
+      else accepted.push(entry);
+    }
+  }
+
+  accepted.sort(
+    (a, b) =>
+      (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
+      b.episodeBoost - a.episodeBoost ||
+      b.overlap - a.overlap ||
+      a.durationPenalty - b.durationPenalty ||
+      b.item.views - a.item.views,
+  );
+  return { accepted, durationRejected };
+};
+
 /**
  * Pure scoring for by-title adult resolution. Refusal rules:
  *  - token overlap below {@link ADULT_TITLE_MIN_OVERLAP};
  *  - with a known expected runtime, duration outside [0.5×, 2.0×];
  *  - with a known expected runtime and no phrase match anywhere, caller
- *    requires full token overlap so generic English titles cannot match spam.
+ *    requires full token overlap for short titles (≤3 tokens) or ≥75% overlap
+ *    with the first two distinctive tokens matching for longer titles.
  */
 export const scoreAdultTitleCandidates = (
   items: readonly AdultVideoItem[],
@@ -1312,61 +1495,12 @@ export const scoreAdultTitleCandidates = (
   expectedSec: number | null,
   normalizedTitle: string,
   opts?: { episode?: number | null },
-): AdultTitleCandidateScore[] => {
-  const queryTokens = new Set(tokens);
-  const foldedQueryTokens = new Set(tokens.map(foldRomanization));
-  const normQuery = normalizeAdultComparisonText(normalizedTitle);
-  const foldedQuery = foldRomanization(normQuery);
-  return items
-    .map((item) => {
-      const hitTitle = normalizeAdultComparisonText(item.title || '');
-      const hitTokensArr = tokenizeAdultTitle(item.title || '');
-      const hitTokens = new Set(hitTokensArr);
-      const foldedHitTokens = new Set(hitTokensArr.map(foldRomanization));
-      let hits = 0;
-      for (const t of queryTokens) {
-        if (hitTokens.has(t) || foldedHitTokens.has(foldRomanization(t))) hits += 1;
-      }
-      let foldedHits = 0;
-      for (const t of foldedQueryTokens) {
-        if (foldedHitTokens.has(t)) foldedHits += 1;
-      }
-      const overlap = queryTokens.size
-        ? Math.max(hits / queryTokens.size, foldedHits / foldedQueryTokens.size)
-        : 0;
-      const phraseMatch =
-        (normQuery.length > 0 && hitTitle.includes(normQuery)) ||
-        (foldedQuery.length > 2 && foldRomanization(hitTitle).includes(foldedQuery));
-      let durationPenalty = 0;
-      let refused = false;
-      if (expectedSec != null && item.durationSec > 0) {
-        if (
-          item.durationSec < expectedSec * 0.5 ||
-          item.durationSec > expectedSec * 2.0
-        ) {
-          refused = true;
-        } else {
-          durationPenalty =
-            Math.abs(item.durationSec - expectedSec) / expectedSec;
-        }
-      }
-      const episodeBoost = matchesEpisodeMarker(item.title || '', opts?.episode) ? 1 : 0;
-      return { item, overlap, phraseMatch, durationPenalty, refused, episodeBoost };
-    })
-    .filter((c) => c.overlap >= ADULT_TITLE_MIN_OVERLAP && !c.refused)
-    .sort(
-      (a, b) =>
-        (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
-        b.episodeBoost - a.episodeBoost ||
-        b.overlap - a.overlap ||
-        a.durationPenalty - b.durationPenalty ||
-        b.item.views - a.item.views,
-    );
-};
+): AdultTitleCandidateScore[] =>
+  evaluateAdultTitleScores(items, tokens, expectedSec, normalizedTitle, opts).accepted;
 
 export async function resolveAdultVideoByTitle(options: {
   title: string;
-  /** Additional localized / romaji / synonym titles (e.g. from TMDB/AniList). */
+  /** Additional localized / romaji / synonym titles (e.g. from AniList/TMDB). */
   altTitles?: readonly string[];
   originalTitle?: string | null;
   year?: string | number | null;
@@ -1377,34 +1511,52 @@ export async function resolveAdultVideoByTitle(options: {
 }): Promise<AdultTitleMatch> {
   const rawNames = [
     options.title,
-    options.originalTitle ?? '',
     ...(options.altTitles ?? []),
+    options.originalTitle ?? '',
   ];
-  const candidateNames: string[] = [];
+
+  // Prioritize Latin/romaji candidates ahead of non-Latin (kanji/Cyrillic/Hangul)
+  // titles so localized TMDB metadata never crowds out AniList romaji names.
+  const latinCandidates: string[] = [];
+  const otherCandidates: string[] = [];
   const seenNames = new Set<string>();
+  const pushCandidate = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    const norm = normalizeAdultComparisonText(clean);
+    if (!norm || seenNames.has(norm)) return;
+    seenNames.add(norm);
+    if (isLatinSearchableTitle(clean)) latinCandidates.push(clean);
+    else otherCandidates.push(clean);
+  };
+
   for (const raw of rawNames) {
     const base = stripEpisodeLabelSuffix(raw || '');
     if (!base) continue;
-    const norm = normalizeAdultComparisonText(base);
-    if (!norm || seenNames.has(norm)) continue;
-    seenNames.add(norm);
-    candidateNames.push(base);
+    pushCandidate(base);
     const shortBase = stripSubtitleSuffix(base);
-    const shortNorm = normalizeAdultComparisonText(shortBase);
-    if (shortBase && shortNorm && !seenNames.has(shortNorm)) {
-      seenNames.add(shortNorm);
-      candidateNames.push(shortBase);
+    if (shortBase) pushCandidate(shortBase);
+    const coreBase = stripAdultFormatNoise(shortBase || base);
+    if (coreBase && coreBase !== normalizeAdultComparisonText(base)) {
+      pushCandidate(coreBase);
     }
-    if (candidateNames.length >= 6) break;
   }
+  const candidateNames = [...latinCandidates, ...otherCandidates].slice(0, 12);
 
   const nameTokenSets = candidateNames
-    .map((name) => ({
-      name,
-      normalized: normalizeAdultComparisonText(name),
-      tokens: tokenizeAdultTitle(name),
-    }))
-    .filter((entry) => entry.tokens.length > 0);
+    .map((name) => {
+      const normalized = normalizeAdultComparisonText(name);
+      const tokens = tokenizeAdultTitle(name);
+      const coreTokens = coreAdultTitleTokens(name);
+      return {
+        name,
+        normalized,
+        tokens,
+        coreTokens: coreTokens.length > 0 ? coreTokens : tokens,
+        isLatin: isLatinSearchableTitle(name),
+      };
+    })
+    .filter((entry) => entry.coreTokens.length > 0);
 
   if (nameTokenSets.length === 0) {
     throw new Error('This title has no searchable words.');
@@ -1430,18 +1582,29 @@ export async function resolveAdultVideoByTitle(options: {
 
   const evaluateCandidates = (candidates: AdultVideoItem[]) => {
     const bestById = new Map<string, AdultTitleCandidateScore>();
+    const durationRejectedById = new Map<string, AdultTitleCandidateScore>();
+
     for (const entry of nameTokenSets) {
-      const scored = scoreAdultTitleCandidates(
+      const { accepted: scored, durationRejected } = evaluateAdultTitleScores(
         candidates,
         entry.tokens,
         expectedSec,
         entry.normalized,
         { episode: options.episode },
       );
-      const requireFullOverlap =
+      for (const dr of durationRejected) {
+        if (!durationRejectedById.has(dr.item.id)) {
+          durationRejectedById.set(dr.item.id, dr);
+        }
+      }
+      const requireStrict =
         expectedSec != null && !scored.some((c) => c.phraseMatch);
-      const filtered = requireFullOverlap
-        ? scored.filter((c) => c.overlap >= 0.999)
+      const filtered = requireStrict
+        ? scored.filter((c) =>
+            entry.coreTokens.length >= 4
+              ? c.overlap >= 0.75 && c.prefixMatched
+              : c.overlap >= 0.999,
+          )
         : scored;
       for (const hit of filtered) {
         const prev = bestById.get(hit.item.id);
@@ -1456,7 +1619,8 @@ export async function resolveAdultVideoByTitle(options: {
         }
       }
     }
-    return Array.from(bestById.values()).sort(
+
+    const accepted = Array.from(bestById.values()).sort(
       (a, b) =>
         (b.phraseMatch ? 1 : 0) - (a.phraseMatch ? 1 : 0) ||
         b.episodeBoost - a.episodeBoost ||
@@ -1464,12 +1628,17 @@ export async function resolveAdultVideoByTitle(options: {
         a.durationPenalty - b.durationPenalty ||
         b.item.views - a.item.views,
     );
+    return {
+      accepted,
+      durationRejected: Array.from(durationRejectedById.values()),
+    };
   };
 
-  const primary = nameTokenSets[0];
-  const fullQuery = primary.tokens.join(' ');
+  const primary = nameTokenSets.find((e) => e.isLatin) ?? nameTokenSets[0];
+  const fullQuery = primary.coreTokens.join(' ');
   const errorReasons: string[] = [];
   let anyFulfilled = false;
+  let queriesTried = 1;
 
   const trackSettled = (res: PromiseSettledResult<AdultVideoSearchResult>[]): AdultVideoItem[] => {
     const out: AdultVideoItem[] = [];
@@ -1494,50 +1663,95 @@ export async function resolveAdultVideoByTitle(options: {
   ];
   const primaryPages = await Promise.allSettled(initialCalls);
   let items = dedupeItems(trackSettled(primaryPages));
-  let accepted = evaluateCandidates(items);
+  let evaluation = evaluateCandidates(items);
 
-  // Build ordered fallback queries: shorter core tokens (2–3 words), episode-specific
-  // query, and alternate TMDB/AniList romaji names.
+  // Ordered fallback queries: short 3-token core first, then distinct Latin
+  // alt/romaji titles (never wasted on CJK strings), then 2-token core and episode form.
   const fallbackQueries: string[] = [];
+  const latinAltQueries: string[] = [];
   const seenQueries = new Set<string>([fullQuery]);
-  const pushQuery = (q: string) => {
+  const pushQuery = (target: string[], q: string) => {
     const clean = q.trim();
     if (!clean || seenQueries.has(clean)) return;
     seenQueries.add(clean);
-    fallbackQueries.push(clean);
+    target.push(clean);
   };
-  if (primary.tokens.length > 3) {
-    pushQuery(primary.tokens.slice(0, 3).join(' '));
-  }
-  if (options.episode != null && options.episode > 0) {
-    pushQuery(`${primary.tokens.slice(0, 3).join(' ')} episode ${Math.floor(options.episode)}`);
-  }
-  for (const alt of nameTokenSets.slice(1, 4)) {
-    pushQuery(alt.tokens.join(' '));
-    if (alt.tokens.length > 3) pushQuery(alt.tokens.slice(0, 3).join(' '));
-  }
-  if (primary.tokens.length > 2) {
-    pushQuery(primary.tokens.slice(0, 2).join(' '));
+
+  const primaryShort3 =
+    primary.coreTokens.length > 3 ? primary.coreTokens.slice(0, 3).join(' ') : '';
+  if (primaryShort3) pushQuery(fallbackQueries, primaryShort3);
+
+  for (const alt of nameTokenSets) {
+    if (alt === primary || !alt.isLatin) continue;
+    const altFull = alt.coreTokens.join(' ');
+    const before = latinAltQueries.length;
+    pushQuery(latinAltQueries, altFull);
+    if (latinAltQueries.length > before) fallbackQueries.push(altFull);
+    if (alt.coreTokens.length > 3) {
+      const altShort = alt.coreTokens.slice(0, 3).join(' ');
+      const beforeShort = latinAltQueries.length;
+      pushQuery(latinAltQueries, altShort);
+      if (latinAltQueries.length > beforeShort) fallbackQueries.push(altShort);
+    }
   }
 
-  for (const fq of fallbackQueries.slice(0, 4)) {
-    if (accepted.length > 0) break;
+  if (primary.coreTokens.length > 2) {
+    pushQuery(fallbackQueries, primary.coreTokens.slice(0, 2).join(' '));
+  }
+  if (options.episode != null && options.episode > 0) {
+    pushQuery(
+      fallbackQueries,
+      `${primary.coreTokens.slice(0, 3).join(' ')} episode ${Math.floor(options.episode)}`,
+    );
+  }
+
+  for (const fq of fallbackQueries.slice(0, 6)) {
+    if (evaluation.accepted.length > 0) break;
+    queriesTried += 1;
     const res = await Promise.allSettled([
       fetchEpornerSearchPage(fq, 'most-popular', 1, 20),
     ]);
     items = dedupeItems([...items, ...trackSettled(res)]);
-    accepted = evaluateCandidates(items);
+    evaluation = evaluateCandidates(items);
   }
 
-  // RedTube fallback tries the full query and the first short/alt query.
-  const rtQueries = [fullQuery, ...fallbackQueries.slice(0, 2)];
-  for (const rtq of rtQueries) {
-    if (accepted.length > 0) break;
+  // RedTube fallback searches the primary query, distinct Latin romaji aliases,
+  // and the shortened primary query (never pure CJK when Latin exists).
+  const rtQueries: string[] = [];
+  const rtSeen = new Set<string>();
+  const pushRt = (q: string) => {
+    const clean = q.trim();
+    if (!clean || rtSeen.has(clean)) return;
+    rtSeen.add(clean);
+    rtQueries.push(clean);
+  };
+  pushRt(fullQuery);
+  for (const altQ of latinAltQueries.slice(0, 2)) pushRt(altQ);
+  if (primaryShort3) pushRt(primaryShort3);
+
+  for (const rtq of rtQueries.slice(0, 4)) {
+    if (evaluation.accepted.length > 0) break;
+    queriesTried += 1;
     const res = await Promise.allSettled([
       fetchRedTubeSearchPage(rtq, 'most-popular', 1),
     ]);
     items = dedupeItems([...items, ...trackSettled(res)]);
-    accepted = evaluateCandidates(items);
+    evaluation = evaluateCandidates(items);
+  }
+
+  // Final bounded Eporner pass allowing older 360p/480p OVAs (`lq=1`) when strict HD
+  // searches produced zero accepted matches.
+  if (evaluation.accepted.length === 0) {
+    const lqQueries = [fullQuery, ...latinAltQueries.slice(0, 1)];
+    for (const lqq of lqQueries) {
+      if (evaluation.accepted.length > 0) break;
+      queriesTried += 1;
+      const res = await Promise.allSettled([
+        fetchEpornerSearchPage(lqq, 'most-popular', 1, 20, undefined, true),
+      ]);
+      items = dedupeItems([...items, ...trackSettled(res)]);
+      evaluation = evaluateCandidates(items);
+    }
   }
 
   if (items.length === 0) {
@@ -1546,12 +1760,27 @@ export async function resolveAdultVideoByTitle(options: {
     }
     throw new Error('No 18+ source carries this title.');
   }
-  if (accepted.length === 0) {
-    throw new Error('No 18+ source matches this title closely enough.');
+  if (evaluation.accepted.length === 0) {
+    if (expectedSec != null && evaluation.durationRejected.length > 0) {
+      const closest = evaluation.durationRejected.reduce((best, cur) =>
+        Math.abs(cur.item.durationSec - expectedSec) <
+        Math.abs(best.item.durationSec - expectedSec)
+          ? cur
+          : best,
+      );
+      const expectedMin = Math.max(1, Math.round(expectedSec / 60));
+      const closestMin = Math.max(1, Math.round(closest.item.durationSec / 60));
+      throw new Error(
+        `Found ${evaluation.durationRejected.length} matching 18+ result(s), but none matched the expected ~${expectedMin}m runtime (closest: ${closestMin}m).`,
+      );
+    }
+    throw new Error(
+      `No 18+ source matches this title closely enough (checked ${items.length} result(s) across ${queriesTried} search(es)).`,
+    );
   }
 
   let lastError: unknown = null;
-  for (const candidate of accepted.slice(0, 5)) {
+  for (const candidate of evaluation.accepted.slice(0, 5)) {
     try {
       const streams = await resolveAdultVideoStreams(candidate.item.id, {
         expectedDurationSec: candidate.item.durationSec,

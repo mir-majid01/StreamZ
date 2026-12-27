@@ -11,6 +11,7 @@ import {
   Share,
   StyleSheet,
   Switch,
+  Text as RNText,
   TextInput,
   useWindowDimensions,
   View,
@@ -92,6 +93,7 @@ import {
   type VipSectionLoadGuard,
   type VipSourceOrigin,
 } from '@/src/services/VipExtraSourcesService';
+import { FONT, RADIUS } from '@/src/theme/tokens';
 import { formatVipBytes, formatVipViews } from '@/src/utils/vipMedia';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
@@ -895,9 +897,9 @@ export const AdultVaultScreen = ({
     ],
   );
 
-  // Compact single-line chip strip above Explore grid: active filter pills +
-  // quick category chips + Browse All / Filters entry point. Full sort, duration,
-  // quality, provider, and 25-category picker live cleanly inside the Filters sheet.
+  // Compact single-line chip strip above Explore grid: pinned All (N) button +
+  // active filter pills + quick category chips, all at uniform 34dp height and
+  // pill radius with full-bleed horizontal scrolling (no hard 16px inset clip).
   const feedHeader = useMemo(() => {
     const sortLabel =
       sortOrder !== 'latest'
@@ -917,8 +919,22 @@ export const AdultVaultScreen = ({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0 }}
           contentContainerStyle={styles.compactStripRow}
         >
+          <Pressable
+            onPress={() => setAllCategoriesOpen(true)}
+            style={styles.allCatsBtn}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel={`Open filters and all ${ADULT_CATEGORIES.length} categories`}
+          >
+            <Grid size={13} color="#FF4D58" />
+            <RNText numberOfLines={1} style={styles.allCatsText}>
+              All ({ADULT_CATEGORIES.length})
+            </RNText>
+          </Pressable>
+
           {selectedProvider ? (
             <Pressable
               onPress={() => setSelectedProvider(null)}
@@ -926,9 +942,9 @@ export const AdultVaultScreen = ({
               accessibilityLabel={`Clear studio filter ${selectedProvider.label}`}
               style={styles.activeFilterPill}
             >
-              <Text size="xs" bold className="text-white">
+              <RNText numberOfLines={1} style={styles.pillTextActive}>
                 {selectedProvider.label}
-              </Text>
+              </RNText>
               <X size={12} color="#FFFFFF" />
             </Pressable>
           ) : null}
@@ -938,9 +954,9 @@ export const AdultVaultScreen = ({
               accessibilityRole="button"
               style={styles.activeFilterPill}
             >
-              <Text size="xs" bold className="text-white">
+              <RNText numberOfLines={1} style={styles.pillTextActive}>
                 {sortLabel}
-              </Text>
+              </RNText>
               <X size={12} color="#FFFFFF" />
             </Pressable>
           ) : null}
@@ -950,9 +966,9 @@ export const AdultVaultScreen = ({
               accessibilityRole="button"
               style={styles.activeFilterPill}
             >
-              <Text size="xs" bold className="text-white">
+              <RNText numberOfLines={1} style={styles.pillTextActive}>
                 {durLabel}
-              </Text>
+              </RNText>
               <X size={12} color="#FFFFFF" />
             </Pressable>
           ) : null}
@@ -962,9 +978,9 @@ export const AdultVaultScreen = ({
               accessibilityRole="button"
               style={styles.activeFilterPill}
             >
-              <Text size="xs" bold className="text-white">
+              <RNText numberOfLines={1} style={styles.pillTextActive}>
                 {qualLabel}
-              </Text>
+              </RNText>
               <X size={12} color="#FFFFFF" />
             </Pressable>
           ) : null}
@@ -980,9 +996,12 @@ export const AdultVaultScreen = ({
                 accessibilityState={{ selected: active }}
                 style={[styles.catChip, active && styles.catChipActive]}
               >
-                <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                <RNText
+                  numberOfLines={1}
+                  style={active ? styles.pillTextActive : styles.pillText}
+                >
                   {cat.label}
-                </Text>
+                </RNText>
               </Pressable>
             );
           })}
@@ -992,24 +1011,11 @@ export const AdultVaultScreen = ({
               onPress={() => setAllCategoriesOpen(true)}
               style={[styles.catChip, styles.catChipActive]}
             >
-              <Text size="xs" bold className="text-white">
+              <RNText numberOfLines={1} style={styles.pillTextActive}>
                 {selectedCategory.label}
-              </Text>
+              </RNText>
             </Pressable>
           ) : null}
-
-          <Pressable
-            onPress={() => setAllCategoriesOpen(true)}
-            style={styles.allCatsBtn}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel={`Open filters and all ${ADULT_CATEGORIES.length} categories`}
-          >
-            <Grid size={12} color="#E50914" />
-            <Text size="2xs" bold style={{ color: '#E50914' }}>
-              All ({ADULT_CATEGORIES.length})
-            </Text>
-          </Pressable>
         </ScrollView>
       </View>
     );
@@ -1136,53 +1142,63 @@ export const AdultVaultScreen = ({
   }
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top + 6 }]}>
-      <HStack className="items-center justify-between px-4 pb-2">
-        <HStack space="sm" className="items-center" style={{ flex: 1 }}>
-          <Pressable onPress={() => navigation.goBack()} hitSlop={10} style={styles.backBtn}>
-            <ArrowLeft size={19} color="#FFFFFF" />
-          </Pressable>
-          <HStack space="xs" className="items-center" style={{ flex: 1 }}>
-            <Text size="lg" bold className="text-white" numberOfLines={1}>
-              VIP Vault
-            </Text>
-            <View style={styles.badge}>
-              <Text size="2xs" bold style={{ color: '#E50914' }}>
-                VIP
-              </Text>
+    <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={styles.headerBar}>
+        <HStack className="items-center justify-between" style={{ gap: 10 }}>
+          <HStack className="items-center" style={{ flex: 1, minWidth: 0, gap: 10 }}>
+            <Pressable
+              onPress={() => navigation.goBack()}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Go back"
+              style={styles.headerIconBtn}
+            >
+              <ArrowLeft size={19} color="#FFFFFF" />
+            </Pressable>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <HStack className="items-center" style={{ gap: 6 }}>
+                <RNText numberOfLines={1} style={styles.headerTitle}>
+                  VIP Vault
+                </RNText>
+                <View style={styles.badge}>
+                  <RNText numberOfLines={1} style={styles.badgeText}>
+                    VIP
+                  </RNText>
+                </View>
+              </HStack>
+              {expiresAt ? (
+                <RNText numberOfLines={1} style={styles.headerSubtitle}>
+                  Expires {new Date(expiresAt).toLocaleDateString()}
+                </RNText>
+              ) : null}
             </View>
-            {expiresAt ? (
-              <Text size="2xs" numberOfLines={1} style={{ color: '#6B7280', marginLeft: 4 }}>
-                · Exp {new Date(expiresAt).toLocaleDateString()}
-              </Text>
-            ) : null}
+          </HStack>
+
+          <HStack className="items-center" style={{ gap: 8 }}>
+            <Pressable
+              onPress={() => setTermsOpen(true)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="VIP privacy and terms"
+              style={styles.headerIconBtn}
+            >
+              <ShieldCheck size={17} color="#34D399" />
+            </Pressable>
+            <Pressable
+              onPress={() => setSettingsOpen(true)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="VIP vault settings"
+              style={styles.headerIconBtn}
+            >
+              <Settings size={17} color="#E5E7EB" />
+            </Pressable>
           </HStack>
         </HStack>
+      </View>
 
-        <HStack space="xs" className="items-center">
-          <Pressable
-            onPress={() => setTermsOpen(true)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="VIP privacy and terms"
-            style={styles.topRightIconBtn}
-          >
-            <ShieldCheck size={15} color="#34D399" />
-          </Pressable>
-          <Pressable
-            onPress={() => setSettingsOpen(true)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="VIP vault settings"
-            style={styles.topRightIconBtn}
-          >
-            <Settings size={15} color="#E5E7EB" />
-          </Pressable>
-        </HStack>
-      </HStack>
-
-      <HStack space="xs" className="items-center px-4" style={{ marginBottom: 4 }}>
-        <View style={[styles.searchWrap, { flex: 1, marginHorizontal: 0, marginTop: 0 }]}>
+      <HStack className="items-center px-4" style={{ gap: 8, marginTop: 10, marginBottom: 4 }}>
+        <View style={[styles.searchWrap, { flex: 1, marginHorizontal: 0 }]}>
           <Search size={15} color="#9CA3AF" />
           <TextInput
             value={query}
@@ -1201,6 +1217,8 @@ export const AdultVaultScreen = ({
               onPress={() => void handleRefreshActiveSection()}
               disabled={activeRefreshing}
               hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Refresh feed"
               style={styles.searchRefreshBtn}
             >
               <RefreshCw size={15} color={activeRefreshing ? '#9CA3AF' : '#E50914'} />
@@ -1221,9 +1239,9 @@ export const AdultVaultScreen = ({
             <SlidersHorizontal size={16} color={activeFilterCount > 0 ? '#FFFFFF' : '#E5E7EB'} />
             {activeFilterCount > 0 ? (
               <View style={styles.filterCountBadge}>
-                <Text size="2xs" bold className="text-white">
+                <RNText numberOfLines={1} style={styles.filterCountText}>
                   {activeFilterCount}
-                </Text>
+                </RNText>
               </View>
             ) : null}
           </Pressable>
@@ -1233,8 +1251,8 @@ export const AdultVaultScreen = ({
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        style={{ maxHeight: 48 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 8, gap: 8, alignItems: 'center' }}
+        style={styles.tabStrip}
+        contentContainerStyle={styles.tabStripRow}
       >
         {(
           [
@@ -1256,11 +1274,16 @@ export const AdultVaultScreen = ({
                   ? () => void openHentaiCatalog()
                   : () => setTab(key)
               }
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
               style={[styles.tabPill, active && styles.tabPillActive]}
             >
-              <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#9CA3AF' }}>
+              <RNText
+                numberOfLines={1}
+                style={active ? styles.pillTextActive : styles.tabPillText}
+              >
                 {label}
-              </Text>
+              </RNText>
             </Pressable>
           );
         })}
@@ -1279,29 +1302,24 @@ export const AdultVaultScreen = ({
 
       {tab === 'videos' ? (
         <View style={{ flex: 1 }}>
+          {feedHeader}
           {loadingVideos && displayedVideos.length === 0 ? (
-            <View style={{ flex: 1 }}>
-              {feedHeader}
-              <View style={styles.centered}>
-                <ActivityIndicator color="#E50914" size="large" />
-              </View>
+            <View style={styles.centered}>
+              <ActivityIndicator color="#E50914" size="large" />
             </View>
           ) : error && displayedVideos.length === 0 ? (
-            <View style={{ flex: 1 }}>
-              {feedHeader}
-              <View style={styles.centered}>
-                <Text size="sm" style={{ color: '#FCA5A5', textAlign: 'center' }}>
-                  {error}
-                </Text>
-                <Pressable
-                  onPress={() => retryExplore()}
-                  style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
-                >
-                  <Text size="xs" bold className="text-white">
-                    Retry
-                  </Text>
-                </Pressable>
-              </View>
+            <View style={styles.centered}>
+              <Text size="sm" style={{ color: '#FCA5A5', textAlign: 'center' }}>
+                {error}
+              </Text>
+              <Pressable
+                onPress={() => retryExplore()}
+                style={[styles.tabPill, styles.tabPillActive, { marginTop: 12 }]}
+              >
+                <RNText numberOfLines={1} style={styles.pillTextActive}>
+                  Retry
+                </RNText>
+              </Pressable>
             </View>
           ) : (
             <FlatList
@@ -1310,32 +1328,29 @@ export const AdultVaultScreen = ({
               keyExtractor={(item) => item.id}
               numColumns={cols}
               ListHeaderComponent={
-                <>
-                  {feedHeader}
-                  {error ? (
-                    <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
-                      <Text size="xs" style={{ color: '#FCA5A5', flex: 1 }}>
-                        {error}
-                      </Text>
-                      <Pressable
-                        onPress={() => retryExplore()}
-                        hitSlop={8}
-                        style={[styles.tabPill, styles.tabPillActive]}
-                      >
-                        <Text size="xs" bold className="text-white">
-                          Retry
-                        </Text>
-                      </Pressable>
-                    </View>
-                  ) : loadingVideos ? (
-                    <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
-                      <ActivityIndicator color="#E50914" size="small" />
-                      <Text size="xs" style={{ color: '#9CA3AF', flex: 1 }}>
-                        Loading catalog…
-                      </Text>
-                    </View>
-                  ) : null}
-                </>
+                error ? (
+                  <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
+                    <Text size="xs" style={{ color: '#FCA5A5', flex: 1 }}>
+                      {error}
+                    </Text>
+                    <Pressable
+                      onPress={() => retryExplore()}
+                      hitSlop={8}
+                      style={[styles.tabPill, styles.tabPillActive]}
+                    >
+                      <RNText numberOfLines={1} style={styles.pillTextActive}>
+                        Retry
+                      </RNText>
+                    </Pressable>
+                  </View>
+                ) : loadingVideos ? (
+                  <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
+                    <ActivityIndicator color="#E50914" size="small" />
+                    <Text size="xs" style={{ color: '#9CA3AF', flex: 1 }}>
+                      Loading catalog…
+                    </Text>
+                  </View>
+                ) : null
               }
               refreshControl={
                 <RefreshControl
@@ -1740,28 +1755,45 @@ export const AdultVaultScreen = ({
         animationType="slide"
         onRequestClose={() => setAllCategoriesOpen(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: '86%', width: '100%', maxWidth: 520 }]}>
+        <View style={styles.sheetBackdrop}>
+          <Pressable
+            style={styles.sheetDismissArea}
+            onPress={() => setAllCategoriesOpen(false)}
+            accessibilityLabel="Close filters"
+          />
+          <View
+            style={[
+              styles.sheetCard,
+              { paddingBottom: Math.max(insets.bottom, 16) },
+            ]}
+          >
+            <View style={styles.sheetHandle} />
             <HStack className="items-center justify-between mb-3">
-              <HStack space="xs" className="items-center">
+              <HStack className="items-center" style={{ gap: 8 }}>
                 <SlidersHorizontal size={16} color="#E50914" />
-                <Text size="md" bold className="text-white">
+                <RNText style={styles.sheetTitle}>
                   Filters & Sort
-                </Text>
+                </RNText>
                 {activeFilterCount > 0 ? (
                   <View style={styles.badge}>
-                    <Text size="2xs" bold style={{ color: '#E50914' }}>
+                    <RNText numberOfLines={1} style={styles.badgeText}>
                       {activeFilterCount} active
-                    </Text>
+                    </RNText>
                   </View>
                 ) : null}
               </HStack>
-              <Pressable onPress={() => setAllCategoriesOpen(false)} hitSlop={10}>
-                <X size={20} color="#9CA3AF" />
+              <Pressable
+                onPress={() => setAllCategoriesOpen(false)}
+                hitSlop={10}
+                style={styles.sheetCloseBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Close filters"
+              >
+                <X size={18} color="#D1D5DB" />
               </Pressable>
             </HStack>
 
-            <View style={[styles.searchWrap, { marginHorizontal: 0, marginBottom: 12, height: 38 }]}>
+            <View style={[styles.searchWrap, { marginHorizontal: 0, marginBottom: 14, height: 40 }]}>
               <Search size={14} color="#9CA3AF" />
               <TextInput
                 value={filterSearch}
@@ -1779,9 +1811,9 @@ export const AdultVaultScreen = ({
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Text size="2xs" bold style={styles.sectionLabel}>
+              <RNText style={styles.sectionLabel}>
                 SORT BY
-              </Text>
+              </RNText>
               <View style={styles.catGrid}>
                 {ADULT_SORT_OPTIONS.map((opt) => {
                   const active = sortOrder === opt.id;
@@ -1791,17 +1823,17 @@ export const AdultVaultScreen = ({
                       onPress={() => setSortOrder(opt.id)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
-                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
                         {opt.label}
-                      </Text>
+                      </RNText>
                     </Pressable>
                   );
                 })}
               </View>
 
-              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+              <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 DURATION
-              </Text>
+              </RNText>
               <View style={styles.catGrid}>
                 {ADULT_DURATION_OPTIONS.map((opt) => {
                   const active = durationFilter === opt.id;
@@ -1811,17 +1843,17 @@ export const AdultVaultScreen = ({
                       onPress={() => setDurationFilter(opt.id)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
-                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
                         {opt.label}
-                      </Text>
+                      </RNText>
                     </Pressable>
                   );
                 })}
               </View>
 
-              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+              <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 QUALITY
-              </Text>
+              </RNText>
               <View style={styles.catGrid}>
                 {ADULT_QUALITY_OPTIONS.map((opt) => {
                   const active = qualityFilter === opt.id;
@@ -1831,25 +1863,25 @@ export const AdultVaultScreen = ({
                       onPress={() => setQualityFilter(opt.id)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
-                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#D1D5DB' }}>
+                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
                         {opt.label}
-                      </Text>
+                      </RNText>
                     </Pressable>
                   );
                 })}
               </View>
 
-              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+              <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 STUDIOS & PROVIDERS ({ADULT_PROVIDERS.length})
-              </Text>
+              </RNText>
               <View style={styles.catGrid}>
                 <Pressable
                   onPress={() => setSelectedProvider(null)}
                   style={[styles.catGridPill, !selectedProvider && styles.catChipActive]}
                 >
-                  <Text size="xs" bold style={{ color: !selectedProvider ? '#FFFFFF' : '#D1D5DB' }}>
+                  <RNText numberOfLines={1} style={!selectedProvider ? styles.pillTextActive : styles.pillText}>
                     All Studios
-                  </Text>
+                  </RNText>
                 </Pressable>
                 {ADULT_PROVIDERS.filter((p) => {
                   const f = filterSearch.trim().toLowerCase();
@@ -1862,17 +1894,17 @@ export const AdultVaultScreen = ({
                       onPress={() => setSelectedProvider(active ? null : provider)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
-                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#E5E7EB' }}>
+                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
                         {provider.label}
-                      </Text>
+                      </RNText>
                     </Pressable>
                   );
                 })}
               </View>
 
-              <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 14 }]}>
+              <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 CATEGORIES ({ADULT_CATEGORIES.length})
-              </Text>
+              </RNText>
               <View style={[styles.catGrid, { paddingBottom: 12 }]}>
                 {ADULT_CATEGORIES.filter((c) => {
                   const f = filterSearch.trim().toLowerCase();
@@ -1885,31 +1917,31 @@ export const AdultVaultScreen = ({
                       onPress={() => setSelectedCategory(cat)}
                       style={[styles.catGridPill, active && styles.catChipActive]}
                     >
-                      <Text size="xs" bold style={{ color: active ? '#FFFFFF' : '#E5E7EB' }}>
+                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
                         {cat.label}
-                      </Text>
+                      </RNText>
                     </Pressable>
                   );
                 })}
               </View>
             </ScrollView>
 
-            <HStack space="sm" className="mt-3 pt-3" style={{ borderTopWidth: 1, borderTopColor: '#23232D' }}>
+            <HStack className="mt-3 pt-3" style={{ gap: 10, borderTopWidth: 1, borderTopColor: '#23232D' }}>
               <Pressable
                 onPress={clearExploreFilters}
-                style={[styles.tabPill, { flex: 1, alignItems: 'center' }]}
+                style={[styles.sheetFooterBtn, { backgroundColor: '#1C1C26', borderColor: '#2D2D3C' }]}
               >
-                <Text size="xs" bold style={{ color: '#D1D5DB' }}>
+                <RNText numberOfLines={1} style={styles.pillText}>
                   Reset
-                </Text>
+                </RNText>
               </Pressable>
               <Pressable
                 onPress={() => setAllCategoriesOpen(false)}
-                style={[styles.tabPill, styles.tabPillActive, { flex: 1, alignItems: 'center' }]}
+                style={[styles.sheetFooterBtn, { backgroundColor: '#E50914', borderColor: '#E50914' }]}
               >
-                <Text size="xs" bold className="text-white">
+                <RNText numberOfLines={1} style={styles.pillTextActive}>
                   Apply
-                </Text>
+                </RNText>
               </Pressable>
             </HStack>
           </View>
@@ -2116,38 +2148,115 @@ export const AdultVaultScreen = ({
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0A0A0D' },
   centered: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
-  backBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  headerBar: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1B1B24',
+  },
+  headerIconBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  headerTitle: {
+    color: '#FFFFFF',
+    fontFamily: FONT.displayMedium,
+    fontSize: 20,
+    letterSpacing: -0.3,
+    includeFontPadding: false,
+  },
+  headerSubtitle: {
+    color: '#8B909A',
+    fontFamily: FONT.body,
+    fontSize: 11,
+    marginTop: 1,
+    includeFontPadding: false,
   },
   badge: {
     backgroundColor: 'rgba(229,9,20,0.16)',
     borderColor: 'rgba(229,9,20,0.45)',
     borderWidth: 1,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeText: {
+    color: '#FF4D58',
+    fontFamily: FONT.bodySemiBold,
+    fontSize: 10,
+    letterSpacing: 0.4,
+    includeFontPadding: false,
+  },
+  tabStrip: {
+    flexGrow: 0,
+    borderBottomWidth: 1,
+    borderBottomColor: '#191922',
+  },
+  tabStripRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    gap: 8,
+    alignItems: 'center',
+  },
+  tabPill: {
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: RADIUS.pill,
+    backgroundColor: '#16161D',
+    borderWidth: 1,
+    borderColor: '#262632',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabPillActive: {
+    backgroundColor: '#E50914',
+    borderColor: '#E50914',
+  },
+  tabPillText: {
+    color: '#B4B9C4',
+    fontFamily: FONT.bodyMedium,
+    fontSize: 12,
+    includeFontPadding: false,
+  },
+  pillText: {
+    color: '#D1D5DB',
+    fontFamily: FONT.bodyMedium,
+    fontSize: 12,
+    includeFontPadding: false,
+  },
+  pillTextActive: {
+    color: '#FFFFFF',
+    fontFamily: FONT.bodySemiBold,
+    fontSize: 12,
+    includeFontPadding: false,
   },
   compactStripWrap: {
-    paddingTop: 2,
+    paddingTop: 10,
     paddingBottom: 10,
   },
   compactStripRow: {
+    paddingHorizontal: 16,
     gap: 8,
     alignItems: 'center',
-    paddingRight: 8,
   },
   activeFilterPill: {
+    height: 34,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    borderRadius: RADIUS.pill,
     backgroundColor: '#E50914',
     borderWidth: 1,
     borderColor: '#E50914',
@@ -2163,20 +2272,28 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   filterActionBtnActive: {
-    backgroundColor: 'rgba(229,9,20,0.22)',
+    backgroundColor: 'rgba(229,9,20,0.2)',
     borderColor: '#E50914',
   },
   filterCountBadge: {
     position: 'absolute',
     top: -4,
     right: -4,
-    minWidth: 16,
-    height: 16,
-    borderRadius: 8,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
     backgroundColor: '#E50914',
+    borderWidth: 1.5,
+    borderColor: '#0A0A0D',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,
+  },
+  filterCountText: {
+    color: '#FFFFFF',
+    fontFamily: FONT.bodySemiBold,
+    fontSize: 10,
+    includeFontPadding: false,
   },
   settingsRowCard: {
     paddingHorizontal: 12,
@@ -2198,94 +2315,61 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#262632',
     borderRadius: 12,
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     height: 42,
   },
   searchRefreshBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     backgroundColor: 'rgba(229,9,20,0.12)',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  topRightIconBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 6,
   },
   searchInput: {
     flex: 1,
     color: '#FFFFFF',
+    fontFamily: FONT.body,
     fontSize: 13,
-  },
-  tabPill: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
-    backgroundColor: '#16161D',
-    borderWidth: 1,
-    borderColor: '#262632',
-  },
-  tabPillActive: {
-    backgroundColor: '#E50914',
-    borderColor: '#E50914',
-  },
-  feedHeaderWrap: {
-    marginTop: 4,
-    marginBottom: 14,
-    gap: 14,
-  },
-  sectionBlock: {
-    backgroundColor: '#121218',
-    borderRadius: 14,
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderColor: '#21212B',
+    paddingVertical: 0,
+    includeFontPadding: false,
   },
   sectionLabel: {
     color: '#9CA3AF',
-    letterSpacing: 1,
+    fontFamily: FONT.bodySemiBold,
+    fontSize: 11,
+    letterSpacing: 0.8,
     marginBottom: 8,
+    includeFontPadding: false,
   },
   allCatsBtn: {
+    height: 34,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    borderRadius: RADIUS.pill,
     backgroundColor: 'rgba(229,9,20,0.12)',
-  },
-  spaciousChipRow: {
-    gap: 10,
-    paddingRight: 8,
-    alignItems: 'center',
-  },
-  sortChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: '#1A1A23',
     borderWidth: 1,
-    borderColor: '#2A2A37',
+    borderColor: 'rgba(229,9,20,0.4)',
   },
-  sortChipActive: {
-    backgroundColor: '#272734',
-    borderColor: '#E50914',
+  allCatsText: {
+    color: '#FF4D58',
+    fontFamily: FONT.bodySemiBold,
+    fontSize: 12,
+    includeFontPadding: false,
   },
   catChip: {
+    height: 34,
     paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
-    backgroundColor: '#1B1B24',
+    borderRadius: RADIUS.pill,
+    backgroundColor: '#181822',
     borderWidth: 1,
-    borderColor: '#2E2E3C',
+    borderColor: '#2A2A38',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   catChipActive: {
     backgroundColor: '#E50914',
@@ -2294,21 +2378,70 @@ const styles = StyleSheet.create({
   catGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
-    paddingBottom: 8,
-  },
-  catGroupGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8,
+    paddingBottom: 6,
   },
   catGridPill: {
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 10,
+    minHeight: 34,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
     backgroundColor: '#1E1E28',
     borderWidth: 1,
     borderColor: '#2E2E3C',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.7)',
+    justifyContent: 'flex-end',
+  },
+  sheetDismissArea: {
+    flex: 1,
+  },
+  sheetCard: {
+    width: '100%',
+    maxHeight: '84%',
+    backgroundColor: '#14141C',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: '#272734',
+  },
+  sheetHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#3A3A4A',
+    alignSelf: 'center',
+    marginBottom: 14,
+  },
+  sheetTitle: {
+    color: '#FFFFFF',
+    fontFamily: FONT.displayMedium,
+    fontSize: 17,
+    includeFontPadding: false,
+  },
+  sheetCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetFooterBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   videoCard: {
     backgroundColor: '#14141A',
@@ -2383,17 +2516,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(251,191,36,0.65)',
   },
-  favBtn: {
-    width: 26,
-    height: 26,
-    borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  favBtnActive: {
-    backgroundColor: 'rgba(251,191,36,0.18)',
-  },
   loadMoreBtn: {
     marginTop: 8,
     marginBottom: 16,
@@ -2463,28 +2585,6 @@ const styles = StyleSheet.create({
     marginTop: 14,
     alignItems: 'center',
     paddingVertical: 8,
-  },
-  sectionBar: {
-    marginHorizontal: 16,
-    marginBottom: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 12,
-    backgroundColor: '#13131A',
-    borderWidth: 1,
-    borderColor: '#23232D',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  refreshBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 999,
-    backgroundColor: '#E50914',
   },
   sourcePanel: {
     marginTop: 4,

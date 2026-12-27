@@ -555,17 +555,24 @@ export const DetailScreen = ({
                   : undefined;
             const [tmdbAltsRes, aniListRes] = await Promise.allSettled([
               TMDBService.getAlternativeTitles(movie ? 'movie' : 'tv', item.id),
-              fetchAnimeTitleAliases({ title: workTitle, year }),
+              fetchAnimeTitleAliases({
+                title: workTitle,
+                originalTitle,
+                year,
+                preferAdult: true,
+              }),
             ]);
+            // Prioritize AniList official romaji/English aliases ahead of TMDB alt
+            // titles (TMDB often leads with localized CJK/Cyrillic strings).
             const altTitles = [
-              ...(tmdbAltsRes.status === 'fulfilled' ? tmdbAltsRes.value : []),
               ...(aniListRes.status === 'fulfilled' ? aniListRes.value.aliases : []),
+              ...(tmdbAltsRes.status === 'fulfilled' ? tmdbAltsRes.value : []),
             ];
             const runtimeMinutes =
               tmdbRuntime ??
               (aniListRes.status === 'fulfilled' ? aniListRes.value.durationMinutes : null);
             const match = await resolveAdultVideoByTitle({
-              title: opts?.label ?? workTitle,
+              title: workTitle,
               originalTitle,
               altTitles,
               year,
