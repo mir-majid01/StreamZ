@@ -272,3 +272,38 @@ git push origin jarvis-qa-2   # Push to remote
 - Plan to **squash-merge** PR #3 (~363 MiB of deleted APK/zip blobs in earlier branch history).
 
 
+
+---
+
+# Batch21 — Header/category UI glitches and Hentai 18+ alias/matching audit
+
+**Tests:** 2021/2021 passing (140 suites) · app `tsc --noEmit` clean
+
+## 1. UI, Header, Tab & Category Glitches
+
+| Screen / Component | Root cause | Fix |
+|--------------------|------------|-----|
+| `BrowseChips.tsx` (confirmed in `frame_046`–`frame_048`) | `"Anime"` clipped permanently to `"Anim"` inside its pill because gluestack `font-body` is undefined in `global.css`, falling back to Android/OxygenOS system metrics without `fontFamily`/`numberOfLines` | Switched to `RNText` with explicit loaded `FONT.bodySemiBold`/`FONT.bodyMedium`, `includeFontPadding: false`, `numberOfLines={1}`, and uniform `minHeight: 36` pill geometry |
+| `GenreGrid.tsx` & `SearchScreen.tsx` | Toggle/filter pills and tile labels used undefined `font-body` class and undersized/inconsistent padding | Explicit loaded Inter fonts, `includeFontPadding: false`, `numberOfLines={1}`, uniform `minHeight: 32` (`GenreGrid` Movies/TV) and `minHeight: 34` (`SearchScreen` All/Movies/TV & Serials), `FONT.displayMedium` on `Genres` heading |
+| `StreamingPlatformsRow.tsx` | `cardWidth = 136` clipped `"Prime Video"` mid-word next to `"OTT"` badge (`frame_046`) | Widened mobile card width `136 → 152` |
+| `ViewMoreScreen.tsx` | Bare back arrow differed from `ExplorePlatformsScreen` / `MangaHomeScreen` | Upgraded to 40dp circular `SURFACE.low` back button, `HEADER.rowHeight`, and `FONT.displayMedium` title |
+| `AdultVaultScreen.tsx` | (a) Tab `ScrollView` had `maxHeight: 48` while pills + padding totaled 50–52px (vertical clipping); (b) Header jammed `VIP Vault` + badge + `· Exp <date>` onto one row with double `marginLeft: 6` gap and mismatched 32dp/36dp buttons; (c) `feedHeader` rendered at `0px` padding during loading/error vs inside `FlatList` `paddingHorizontal: 16` when loaded (16px jump + hard horizontal clip); (d) `All (25)`, `activeFilterPill`, and `catChip` had three different heights/radii and `All (25)` was buried off-screen; (e) cramped centered Filters modal + dead styles + Android `TextInput` vertical offset | Removed `maxHeight: 48` (`flexGrow: 0`), unified all tabs & strip pills to `height: 34` / `borderRadius: 999` / explicit Inter fonts, pinned `All (N)` first in the full-bleed strip, rendered `feedHeader` once above loading/error/`FlatList`, rebuilt header with uniform `38dp` buttons and subtitle expiry line, added border ring on `filterCountBadge`, fixed `searchInput` `paddingVertical: 0`, converted Filters & Sort modal to a bottom sheet with safe-area padding, and removed unused dead styles |
+
+## 2. Hentai 18+ `"No 18+ source matches this title closely enough."` Audit
+
+| Issue | Root cause | Fix |
+|-------|------------|-----|
+| AniList romaji aliases dropped before search/scoring | `DetailScreen.tsx` put TMDB alt titles (often CJK/Cyrillic/Hangul) ahead of AniList aliases; `AdultCatalogService.ts` put kanji `originalTitle` in slot 2 and hard-capped `candidateNames` at 6 | `DetailScreen.tsx`: AniList aliases first + `originalTitle` & `preferAdult: true` passed to `fetchAnimeTitleAliases` + clean `workTitle` passed as `title`. `AdultCatalogService.ts`: Latin/romaji candidates prioritized first (cap 12); non-Latin trailing |
+| AniList returned SFW homonyms or missed English titles | `AnimeAliasService.ts` queried `perPage: 3` with no `isAdult` field and no `originalTitle` fallback | Upgraded to `perPage: 5` with `isAdult`, weighted scoring (year ±1/±2 + `preferAdult`), fallback query on `originalTitle`, and Latin-first alias dedupe |
+| Format noise & Japanese particles broke matching | `"The Animation"`, `"OVA"`, `"Uncensored"`, `~...~`, and particles (`no`/`wa`/`ni`/`wo`) broke `phraseMatch` and dropped overlap below `requireFullOverlap` (`>= 0.999`) | Added `stripAdultFormatNoise`, `coreAdultTitleTokens`, `~`/`〜` split in `stripSubtitleSuffix`, expanded safe `foldRomanization` digraphs, preserved public `tokenizeAdultTitle` contract |
+| Split/joined romaji failed without false-positive risk | `"Kuroinu"` vs `"Kuro Inu"` and `"Boku no Pico"` vs `"Bokuno Pico"` missed whitespace-split token overlap | Added exact 1..5 adjacent hit-token span compact matching (`length >= 6`), verified `"Overflow"` does NOT false-match `"Buffer Overflowing"` |
+| RedTube & Eporner fallback starved of aliases and older OVAs | `fallbackQueries` burned slots on episode suffix/CJK strings; RedTube only tried `[fullQuery, ...fallbackQueries.slice(0, 2)]`; Eporner only searched `lq=0` | Prioritized short 3-token core + distinct Latin romaji aliases in both Eporner (`slice(0, 6)`) and RedTube (`slice(0, 4)`); added bounded `lq=1` Eporner fallback only after strict `lq=0` yields zero accepted matches; long distinctive titles (`>= 4` core tokens) accept `>= 0.75` overlap with first 2 core tokens matching |
+| Opaque refusal error hid cause | All rejections threw `"No 18+ source matches this title closely enough."` | Explicitly distinguishes runtime mismatch (`"Found N matching 18+ result(s), but none matched the expected ~Xm runtime (closest: Ym)."`), low title overlap (with result/search counts), zero results, and network failure |
+
+**New / updated tests:** `__tests__/batch21-ui-hentai-audit.test.ts` (new); updated compilation refusal regex in `__tests__/adult-catalog.test.ts`.
+
+**Honest limitations / remaining:**
+- Native Android rendering cannot be visually screenshotted on this Linux VM; if any visual glitch remains after installing Batch 21 CI APK, a fresh screenshot/recording of that exact screen is needed.
+- TMDB's `animeHentai` discovery list is independent of Eporner/RedTube catalogs; titles that are not hosted on Eporner or RedTube under English/romaji names cannot play without a source carrying them (no unauthorized explicit tube scraper sites added).
+- Batch 14 `[0.5×, 2.0×]` runtime guard is intentionally preserved so clips and multi-hour compilations never masquerade as single episodes.
+- Worker AI changes deploy automatically via GitHub Actions once PR #3 merges. Plan to **squash-merge** PR #3 (~363 MiB old APK blobs in earlier history).
