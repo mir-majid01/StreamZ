@@ -108,6 +108,9 @@ export type RootStackParamList = {
     /** When set, PlayerScreen plays a downloaded local source and skips the
      * WebViewScraper entirely (see DownloadService.getLocalSource). */
     localSourceId?: string;
+    /** Explicit local-file flag for offline downloads launched outside
+     * `DownloadService` (e.g. VIP offline vault files). */
+    isLocalDownload?: boolean;
     /** When true, playback stays isolated from Watch History, Continue Watching, and resume. */
     privateVault?: boolean;
     /** When true, this item came from the anime or VIP hentai catalog and

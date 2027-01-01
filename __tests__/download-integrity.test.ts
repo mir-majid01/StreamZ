@@ -131,9 +131,11 @@ describe('segment staging contract', () => {
       source.indexOf('private async downloadOneSegment('),
     );
     expect(single).toContain('await File.downloadFileAsync(url, partFile, {');
-    expect(single).toContain('partFile.move(destFile);');
-    expect(single).toContain("await assertPlausibleDownload(partFile, 'file');");
+    expect(single).toContain('await validateMediaFileWithHandle(partFile, {');
+    expect(single).toContain('await promoteValidatedPartFile(partFile, destFile);');
+    expect(single).toContain("await assertPlausibleDownload(partFile, 'file', controller.signal);");
     expect(single).not.toMatch(/downloadFileAsync\(url, destFile/);
+    expect(source).not.toContain('await destFile.bytes()');
   });
 
   it('re-validates files left behind by resume instead of trusting size', () => {
@@ -189,11 +191,16 @@ describe('Batch15 post-transfer trailer integrity', () => {
     expect(validateIsoBmffTransfer(head, tail)).toBe(false);
   });
 
-  it('validateTsTransfer accepts packet-aligned and sub-packet ends', () => {
-    expect(validateTsTransfer(new Uint8Array(188), 188 * 1000)).toBe(true);
-    expect(validateTsTransfer(new Uint8Array(10), 188 * 1000 + 10)).toBe(true);
-    // % 188 of any N < 188 is always < 188, so the only rejected case is a
-    // size the caller cannot determine — treated as pass.
-    expect(validateTsTransfer(new Uint8Array(0), 0)).toBe(true);
+  it('validateTsTransfer requires packet-aligned length and 0x47 sync bytes', () => {
+    const valid = mpegTsBody(8);
+    expect(validateTsTransfer(valid, 188 * 1000)).toBe(true);
+    // Mid-packet truncation must fail even when leading sync bytes exist.
+    expect(validateTsTransfer(valid, 188 * 1000 + 10)).toBe(false);
+    // Exact 188-byte multiple of non-TS garbage must fail.
+    expect(validateTsTransfer(new Uint8Array(188 * 8).fill(0xaa), 188 * 8)).toBe(false);
+    // Empty/unknown-size data must fail; 4+ sync-aligned packets pass even if totalSize is unknown.
+    expect(validateTsTransfer(new Uint8Array(0), 0)).toBe(false);
+    expect(validateTsTransfer(new Uint8Array(188 * 4).fill(0xaa), 0)).toBe(false);
+    expect(validateTsTransfer(mpegTsBody(4), 0)).toBe(true);
   });
 });

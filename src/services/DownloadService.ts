@@ -43,17 +43,18 @@ import {
 import { serveLocalHls, stopLocalHlsServer } from './LocalDownloadServer';
 import {
   isCompleteMediaSegment,
-  isPlausibleDownload,
   looksLikeErrorBody,
-  needsMoovTrailerCheck,
-  validateIsoBmffTransfer,
   type DownloadedKind,
 } from '@/src/utils/downloadIntegrity';
+import {
+  promoteValidatedPartFile,
+  readBoundedFileHead,
+  validateMediaFileWithHandle,
+} from '@/src/utils/mediaFileValidation';
 import { WyzieService } from './WyzieService';
 import {
   downloadSourceFingerprint,
   extForUrl,
-  sniffContainerExt,
 } from '@/src/utils/downloadSource';
 
 // ---------------------------------------------------------------------------
@@ -230,11 +231,15 @@ const inferKind = (url: string): 'hls' | 'file' => {
 const assertPlausibleDownload = async (
   destFile: File,
   kind: DownloadedKind,
+  signal?: AbortSignal,
 ): Promise<void> => {
-  const bytes = await destFile.bytes();
-  if (isPlausibleDownload(bytes, kind)) return;
+  // Bounded head read (max 8 KB) + total file size: never pull a multi-GB
+  // movie file into JS RAM via destFile.bytes().
+  const { head, fileSize } = await readBoundedFileHead(destFile, 8192, signal);
+  const minBytes = kind === 'sidecar' ? 16 : kind === 'file' ? 1024 : 32;
+  if (fileSize >= minBytes && !looksLikeErrorBody(head)) return;
   throw new Error(
-    `Downloaded ${kind} looks like an error page (${bytes.length} bytes)`,
+    `Downloaded ${kind} looks like an error page (${fileSize} bytes)`,
   );
 };
 
@@ -941,15 +946,13 @@ class DownloadServiceImpl {
     }
     const destUri = `${job.localDir}/video.${ext}`;
     const destFile = new File(destUri);
-    // Same staging rule as segments: a failed transfer must never leave a
-    // partial body at the final path, where a resume would trust it.
+    // Stage into `.part` only — never delete an existing valid `destFile`
+    // before the new transfer completes and passes strict validation.
     const partFile = new File(`${destUri}.part`);
-    for (const f of [destFile, partFile]) {
-      try {
-        if (f.exists) f.delete();
-      } catch {
-        /* noop */
-      }
+    try {
+      if (partFile.exists) partFile.delete();
+    } catch {
+      /* noop */
     }
 
     let lastError = '';
@@ -996,76 +999,22 @@ class DownloadServiceImpl {
             },
           });
         }
-        await assertPlausibleDownload(partFile, 'file');
-        // Container sniff on a bounded head read: an error page or wrong
-        // content must not complete as a movie. (assertPlausibleDownload
-        // reads the whole file; head slice keeps this cheap.)
-        let sniffed: string | null = null;
-        try {
-          const head = new Uint8Array(
-            await partFile.slice(0, 8192).arrayBuffer(),
-          );
-          sniffed = sniffContainerExt(head);
-          if (!sniffed) {
-            throw new Error('Downloaded file is not a recognised media container');
-          }
-          if (Platform.OS === 'ios' && IOS_UNSUPPORTED_EXTS.has(sniffed)) {
-            throw new Error(
-              `${sniffed.toUpperCase()} cannot be played offline on iOS`,
-            );
-          }
-        } catch (e) {
-          if (e instanceof Error && /container|iOS/.test(e.message)) throw e;
-          // Slice unsupported on this platform build: size checks below
-          // still apply; do not fail a good download for a probe error.
+        await assertPlausibleDownload(partFile, 'file', controller.signal);
+        // Bounded seekable container + trailer validation (P0-B: DEF-03,
+        // DEF-37): walks top-level ISO-BMFF box headers (32-bit, 64-bit
+        // largesize, size === 0) and verifies MPEG-TS 0x47 sync bytes at
+        // 188-byte intervals without fixed-window heuristics or whole-file
+        // RAM reads. FileHandle always closes in `finally`.
+        await validateMediaFileWithHandle(partFile, {
+          minBytes: 1024,
+          reportedTotal,
+          signal: controller.signal,
+          rejectIosUnsupported: Platform.OS === 'ios',
+        });
+        if (this.cancelled.has(id)) {
+          throw new Error('Download cancelled');
         }
-        // Batch15: trailer integrity on bounded head+tail windows — a body cut
-        // before the moov atom passes the head sniff and the size floor, then
-        // fails (or plays corruption) in the offline player. Never read the
-        // whole file here: a 2 GB movie cannot go through JS memory.
-        try {
-          if (sniffed && needsMoovTrailerCheck(sniffed)) {
-            const size = partFile.size ?? 0;
-            const head = new Uint8Array(
-              await partFile.slice(0, Math.min(8192, size)).arrayBuffer(),
-            );
-            const tail = new Uint8Array(
-              await partFile.slice(Math.max(0, size - 16384), size).arrayBuffer(),
-            );
-            if (!validateIsoBmffTransfer(head, tail)) {
-              throw new Error(
-                `Incomplete download (missing video header/trailer)`,
-              );
-            }
-          }
-        } catch (e) {
-          if (
-            e instanceof Error &&
-            /Incomplete download \(missing/.test(e.message)
-          ) {
-            throw e;
-          }
-          // slice unsupported on this platform: the reportedTotal check below
-          // still catches the common truncation case.
-        }
-        // Server told us how big the file is; anything smaller is a
-        // truncated transfer (the old 95% rule waved through a missing
-        // trailing moov). Larger stays allowed (gzip-encoded bodies).
-        if (
-          reportedTotal > 0 &&
-          partFile.size != null &&
-          partFile.size < reportedTotal
-        ) {
-          throw new Error(
-            `Incomplete download (${partFile.size} of ${reportedTotal} bytes)`,
-          );
-        }
-        try {
-          if (destFile.exists) destFile.delete();
-        } catch {
-          /* noop */
-        }
-        partFile.move(destFile);
+        await promoteValidatedPartFile(partFile, destFile);
         this.updateJob(id, {
           status: 'completed',
           completedSegments: 1,

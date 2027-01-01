@@ -277,6 +277,7 @@ export const VipDetailScreen = ({
         title: entry.title,
         videoUrl: entry.localUri,
         directPlayback: true,
+        isLocalDownload: true,
         privateVault: true,
       });
       return;

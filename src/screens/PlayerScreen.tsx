@@ -309,6 +309,7 @@ export const PlayerScreen = ({
     episode: initialEpisode,
     resumeFrom,
     localSourceId,
+    isLocalDownload: routeIsLocalDownload = false,
     privateVault = false,
     isAnime: routeIsAnime,
     absoluteEpisode: routeAbsoluteEpisode,
@@ -5471,7 +5472,7 @@ export const PlayerScreen = ({
         onManualAudioLanguageChange={handleManualAudioLanguageChange}
         switchingSourceLabel={switchingSourceLabel}
         localSubtitles={localSubtitles}
-        isLocalDownload={playingDownloaded}
+        isLocalDownload={playingDownloaded || routeIsLocalDownload}
         onPlayRecommendation={handlePlayRecommendation}
       />
       {webviewScrapers}
