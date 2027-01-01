@@ -17,6 +17,25 @@ export type VipDetailParams =
   | { source: 'download'; download: VipDownloadEntry }
   | { source: 'extra'; item: VipExtraItem };
 
+export type DirectPlaybackIdentity = {
+  itemId: number;
+  mediaType: 'movie' | 'tv';
+  season?: number | null;
+  episode?: number | null;
+};
+
+export type DirectPlaybackFallback = {
+  url: string;
+  label: string;
+  /** Container hint preserved from the resolver (`hls` or `mp4`). */
+  kind?: 'hls' | 'mp4';
+  /** Canonical item/episode identity pinned when the candidate was resolved. */
+  itemId?: number;
+  mediaType?: 'movie' | 'tv';
+  season?: number | null;
+  episode?: number | null;
+};
+
 export type RootStackParamList = {
   Splash: undefined;
   Login: undefined;
@@ -77,7 +96,11 @@ export type RootStackParamList = {
     /** Ordered failover URLs for direct playback (e.g. VIP HLS -> MP4
      * renditions of the same video), tried when the primary errors or
      * stalls past the startup watchdog. Same headers as `customHeaders`. */
-    directFallbacks?: Array<{ url: string; label: string }>;
+    directFallbacks?: DirectPlaybackFallback[];
+    /** Container hint for the primary `videoUrl` in direct playback. */
+    directPrimaryKind?: 'hls' | 'mp4';
+    /** Canonical item/episode identity pinned when `videoUrl` was resolved. */
+    directPrimaryIdentity?: DirectPlaybackIdentity;
     subtitle?: string;
     season?: number;
     episode?: number;

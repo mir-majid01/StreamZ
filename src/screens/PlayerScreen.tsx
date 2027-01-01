@@ -252,6 +252,45 @@ const IMDB_LOOKUP_BUDGET_MS = 2_500;
 // Instance lives in `listingPrefetch` so DetailScreen dwell-prefetch
 // populates the same cache this screen reads.
 
+const directCandidateMatchesTarget = (
+  candidate: {
+    itemId?: number;
+    mediaType?: 'movie' | 'tv';
+    season?: number | null;
+    episode?: number | null;
+  },
+  target: {
+    itemId: number;
+    mediaType: 'movie' | 'tv';
+    season?: number;
+    episode?: number;
+  },
+  requireExplicitIdentity: boolean,
+): boolean => {
+  const hasAnyIdentity =
+    candidate.itemId != null ||
+    candidate.mediaType != null ||
+    candidate.season !== undefined ||
+    candidate.episode !== undefined;
+  if (requireExplicitIdentity && !hasAnyIdentity) return false;
+  if (!hasAnyIdentity) return true;
+  if (candidate.itemId !== target.itemId) return false;
+  if (candidate.mediaType !== target.mediaType) return false;
+  if (target.mediaType === 'tv') {
+    if (target.season != null && candidate.season !== target.season) {
+      return false;
+    }
+    if (target.episode != null && candidate.episode !== target.episode) {
+      return false;
+    }
+    if (target.season == null && candidate.season != null) return false;
+    if (target.episode == null && candidate.episode != null) return false;
+  } else if (candidate.season != null || candidate.episode != null) {
+    return false;
+  }
+  return true;
+};
+
 export const PlayerScreen = ({
   route,
   navigation,
@@ -263,6 +302,8 @@ export const PlayerScreen = ({
     customHeaders: directCustomHeaders,
     directPlayback = false,
     directFallbacks,
+    directPrimaryKind,
+    directPrimaryIdentity,
     subtitle: initialSubtitle,
     season: initialSeason,
     episode: initialEpisode,
@@ -676,7 +717,7 @@ export const PlayerScreen = ({
    */
   const [expectedRuntimeSettled, setExpectedRuntimeSettled] = useState(false);
   useEffect(() => {
-    if (blockedByOfflineMode) {
+    if (blockedByOfflineMode || privateVault || directPlayback) {
       setExpectedRuntimeMinutes(null);
       setExpectedRuntimeSettled(true);
       return;
@@ -723,7 +764,7 @@ export const PlayerScreen = ({
     return () => {
       cancelled = true;
     };
-  }, [type, item.id, season, episode, blockedByOfflineMode]);
+  }, [type, item.id, season, episode, blockedByOfflineMode, privateVault, directPlayback]);
 
   // Fill the absolute-episode metadata gap when the current target needs
   // one and TMDB's season list cannot compute it. Seasons are fetched in
@@ -732,7 +773,7 @@ export const PlayerScreen = ({
   // the episode gets a real second chance instead of a permanent
   // "No video available".
   useEffect(() => {
-    if (blockedByOfflineMode || playingDownloaded) return;
+    if (blockedByOfflineMode || playingDownloaded || privateVault || directPlayback) return;
     if (type !== 'tv' || isAnime !== true) return;
     if (season == null || episode == null || season < 2) return;
     if (computeAbsoluteEpisode(seasonEpisodeCounts, season, episode) != null) {
@@ -803,6 +844,8 @@ export const PlayerScreen = ({
     item.id,
     blockedByOfflineMode,
     playingDownloaded,
+    privateVault,
+    directPlayback,
   ]);
   const [source, setSource] = useState<ReactVideoSource | null>(null);
   /**
@@ -1072,7 +1115,7 @@ export const PlayerScreen = ({
       resolveImdbReadyRef.current = null;
       resolveReady?.();
     };
-    if (blockedByOfflineMode || playingDownloaded) {
+    if (blockedByOfflineMode || playingDownloaded || privateVault || directPlayback) {
       markSettled();
       return;
     }
@@ -1110,7 +1153,7 @@ export const PlayerScreen = ({
       resolveImdbReadyRef.current = null;
       resolveReady?.();
     };
-  }, [item.id, type, blockedByOfflineMode, playingDownloaded]);
+  }, [item.id, type, blockedByOfflineMode, playingDownloaded, privateVault, directPlayback]);
 
   useImmersivePlayerChrome(navigation);
 
@@ -1284,46 +1327,109 @@ export const PlayerScreen = ({
   // or failing over to regular servers for a synthetic VIP item.
   const directCandidates = useMemo(() => {
     if (!directVideoUrl) return [];
+    const initialType: 'movie' | 'tv' =
+      routeItem.media_type === 'tv' ? 'tv' : 'movie';
+    const primaryIdentity = directPrimaryIdentity ?? {
+      itemId: routeItem.id,
+      mediaType: initialType,
+      season: initialSeason ?? null,
+      episode: initialEpisode ?? null,
+    };
     const seen = new Set<string>([directVideoUrl]);
-    const out = [{ url: directVideoUrl, label: 'primary' }];
+    const out: Array<{
+      url: string;
+      label: string;
+      kind?: 'hls' | 'mp4';
+      itemId?: number;
+      mediaType?: 'movie' | 'tv';
+      season?: number | null;
+      episode?: number | null;
+    }> = [
+      {
+        url: directVideoUrl,
+        label: 'primary',
+        kind: directPrimaryKind,
+        ...primaryIdentity,
+      },
+    ];
     for (const fb of directFallbacks ?? []) {
       if (!fb?.url || seen.has(fb.url)) continue;
       seen.add(fb.url);
       out.push(fb);
     }
     return out;
-  }, [directVideoUrl, directFallbacks]);
+  }, [
+    directVideoUrl,
+    directFallbacks,
+    directPrimaryKind,
+    directPrimaryIdentity,
+    routeItem.id,
+    routeItem.media_type,
+    initialSeason,
+    initialEpisode,
+  ]);
   const directCandidateIndexRef = useRef(0);
   const [directRetryNonce, setDirectRetryNonce] = useState(0);
   const mountDirectCandidate = useCallback(
     (index: number) => {
       const candidate = directCandidates[index];
       if (!candidate) return false;
+      const matchesTarget = directCandidateMatchesTarget(
+        candidate,
+        { itemId: item.id, mediaType: type, season, episode },
+        index > 0 && type === 'tv',
+      );
+      if (!matchesTarget) {
+        vipDebugLog('player:direct-identity-mismatch', {
+          index,
+          total: directCandidates.length,
+        });
+        return false;
+      }
       directCandidateIndexRef.current = index;
       resolvedRef.current = false;
+      const kindHint =
+        candidate.kind === 'hls'
+          ? 'hls'
+          : candidate.kind === 'mp4'
+            ? 'file'
+            : null;
+      const sourceType = onDemandSourceType(candidate.url, { kind: kindHint });
       vipDebugLog('player:direct-mount', {
         index,
         total: directCandidates.length,
         label: candidate.label,
         host: vipDebugHost(candidate.url),
-        type: onDemandSourceType(candidate.url) ?? 'progressive',
+        type: sourceType ?? 'progressive',
         headers: directCustomHeaders
           ? Object.keys(directCustomHeaders).join(',')
           : 'none',
       });
       return finish({
         uri: candidate.url,
-        // Type direct playback too: a `.m3u8` pathname needs the HLS hint
-        // (media3 will not sniff it), an extensionless/unknown URL gets the
-        // progressive default instead of a forced `m3u8`.
-        type: onDemandSourceType(candidate.url),
+        // Type direct playback too: a `.m3u8` pathname or preserved resolver
+        // `hls` kind needs the HLS hint (media3 will not sniff it), while an
+        // extensionless/unknown URL gets the progressive default.
+        type: sourceType,
         ...(directCustomHeaders ? { headers: directCustomHeaders } : {}),
       });
     },
-    [directCandidates, directCustomHeaders, finish],
+    [
+      directCandidates,
+      directCustomHeaders,
+      finish,
+      item.id,
+      type,
+      season,
+      episode,
+    ],
   );
 
   useEffect(() => {
+    if (privateVault && !directPlayback && !playingDownloaded) {
+      setNoSource(true);
+      return;
+    }
     if (
       !directPlayback ||
       !directVideoUrl ||
@@ -1333,10 +1439,13 @@ export const PlayerScreen = ({
     ) {
       return;
     }
-    mountDirectCandidate(0);
+    if (!mountDirectCandidate(0)) {
+      setNoSource(true);
+    }
     // directRetryNonce re-arms this after an exhausted chain + Try again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    privateVault,
     directPlayback,
     directVideoUrl,
     directRetryNonce,
@@ -2273,7 +2382,7 @@ export const PlayerScreen = ({
 
   useEffect(() => {
     if (!gateAuthorized) return;
-    if (blockedByOfflineMode || playingDownloaded) return;
+    if (blockedByOfflineMode || playingDownloaded || privateVault || directPlayback) return;
     if (noSource || waitingForHost) return;
     // A pending handoff must resolve even though the previous stream is still
     // mounted on purpose (audit finding A3). Everything else — a committed
@@ -3343,6 +3452,8 @@ export const PlayerScreen = ({
     gateAuthorized,
     blockedByOfflineMode,
     playingDownloaded,
+    privateVault,
+    directPlayback,
     source,
     noSource,
     waitingForHost,
@@ -3617,7 +3728,7 @@ export const PlayerScreen = ({
   // running — including when playback started on a WebView server so Audio
   // settings can still surface real Hindi/English/other dubs.
   useEffect(() => {
-    if (!gateAuthorized || playingDownloaded || !source) {
+    if (!gateAuthorized || playingDownloaded || privateVault || directPlayback || !source) {
       setDubsLoading(false);
       return;
     }
@@ -3754,6 +3865,8 @@ export const PlayerScreen = ({
   }, [
     gateAuthorized,
     playingDownloaded,
+    privateVault,
+    directPlayback,
     source,
     usingStreamflix,
     usingFlixquest,
@@ -3796,7 +3909,9 @@ export const PlayerScreen = ({
         if (nextIndex < directCandidates.length) {
           setEffectiveResumeFrom(resumeFromSeconds);
           setNoSource(false);
-          if (mountDirectCandidate(nextIndex)) return;
+          for (let idx = nextIndex; idx < directCandidates.length; idx += 1) {
+            if (mountDirectCandidate(idx)) return;
+          }
         }
         committedSourceRef.current = null;
         retainedSourceRef.current = null;
@@ -4694,11 +4809,27 @@ export const PlayerScreen = ({
    */
   const handleRetry = useCallback(() => {
     resetResolutionChain();
-    if (directPlayback) {
-      vipDebugLog('player:direct-retry', { total: directCandidates.length });
+    if (directPlayback || privateVault) {
+      const primary = directCandidates[0];
+      const primaryAllowed =
+        directPlayback &&
+        Boolean(primary) &&
+        directCandidateMatchesTarget(
+          primary,
+          { itemId: item.id, mediaType: type, season, episode },
+          type === 'tv',
+        );
+      vipDebugLog('player:direct-retry', {
+        total: directCandidates.length,
+        allowed: primaryAllowed,
+      });
       directCandidateIndexRef.current = 0;
       resolvedRef.current = false;
       setSource(null);
+      if (!primaryAllowed) {
+        setNoSource(true);
+        return;
+      }
       setNoSource(false);
       setDirectRetryNonce((n) => n + 1);
       return;
@@ -4739,7 +4870,12 @@ export const PlayerScreen = ({
     resetTriedStreamflix,
     resetResolutionChain,
     directPlayback,
-    directCandidates.length,
+    privateVault,
+    directCandidates,
+    item.id,
+    type,
+    season,
+    episode,
   ]);
 
   // Switch to a different episode without recreating the whole player screen:
@@ -4747,6 +4883,7 @@ export const PlayerScreen = ({
   // remount `PlayerCore` (via key on season/episode) once the new source lands.
   const handleSelectEpisode = useCallback(
     (nextSeason: number, ep: Episode) => {
+      if (directPlayback || privateVault) return;
       const nextEpisode = ep.episode_number;
       if (season === nextSeason && episode === nextEpisode) return;
       // Next episode starts on the server that last played this series,
@@ -4801,11 +4938,12 @@ export const PlayerScreen = ({
         send({ type: 'episode', season: nextSeason, episode: nextEpisode });
       }
     },
-    [item, season, episode, role, send, resetTriedStreamflix, servers, resetResolutionChain],
+    [item, season, episode, role, send, resetTriedStreamflix, servers, resetResolutionChain, directPlayback, privateVault],
   );
 
   const applyPartyEpisode = useCallback(
     (nextSeason: number, nextEpisode: number) => {
+      if (directPlayback || privateVault) return;
       if (season === nextSeason && episode === nextEpisode) return;
       setSessionServerId(null);
       resetResolutionChain();
@@ -4839,7 +4977,7 @@ export const PlayerScreen = ({
       setSubtitle(`S${nextSeason} E${nextEpisode}`);
       setHandoff(initialHandoff(null));
     },
-    [item, season, episode, resetTriedStreamflix, resetResolutionChain],
+    [item, season, episode, resetTriedStreamflix, resetResolutionChain, directPlayback, privateVault],
   );
 
   const resetPlaybackForParty = useCallback(() => {
@@ -4986,6 +5124,7 @@ export const PlayerScreen = ({
 
   const handlePlayRecommendation = useCallback(
     async (next: MediaItem) => {
+      if (privateVault) return;
       if (isMovie(next)) {
         navigation.replace('Player', {
           item: next,
@@ -5020,7 +5159,7 @@ export const PlayerScreen = ({
         // Leave the current player if we can't resolve an aired episode.
       }
     },
-    [navigation],
+    [navigation, privateVault],
   );
 
   // Smart Play races are explicit state (`raceBatch`): they run while
@@ -5028,7 +5167,12 @@ export const PlayerScreen = ({
   // alongside a retained playing source (seek re-extract / manual
   // switch). Debug and Smart-Play-off keep the single chosen server.
   const webviewBatch =
-    blockedByOfflineMode || playingDownloaded || waitingForHost || noSource
+    blockedByOfflineMode ||
+    playingDownloaded ||
+    privateVault ||
+    directPlayback ||
+    waitingForHost ||
+    noSource
       ? []
       : !smartPlayEnabled || scraperDebugEnabled
         ? usingRestResolver || source
@@ -5047,6 +5191,8 @@ export const PlayerScreen = ({
       !gateAuthorized ||
       blockedByOfflineMode ||
       playingDownloaded ||
+      privateVault ||
+      directPlayback ||
       usingRestResolver ||
       waitingForHost ||
       noSource ||
@@ -5090,6 +5236,8 @@ export const PlayerScreen = ({
     gateAuthorized,
     blockedByOfflineMode,
     playingDownloaded,
+    privateVault,
+    directPlayback,
     usingRestResolver,
     waitingForHost,
     noSource,
@@ -5244,11 +5392,14 @@ export const PlayerScreen = ({
         expectedRuntimeMinutes={expectedRuntimeMinutes}
         expectedRuntimeSettled={expectedRuntimeSettled}
         onTruncatedStream={
-          playingDownloaded || directPlayback
+          playingDownloaded || directPlayback || privateVault
             ? undefined
             : handleTruncatedStream
         }
-        onTruncatedDiagnostics={playingDownloaded || directPlayback ? undefined : (payload) => {
+        onTruncatedDiagnostics={
+          playingDownloaded || directPlayback || privateVault
+            ? undefined
+            : (payload) => {
           // Sanitized diagnostics: expected vs actual runtime, reason.
           // No URLs, keys, or credentials are included.
           if (__DEV__) {
@@ -5268,18 +5419,24 @@ export const PlayerScreen = ({
           skipQualityPinForSourceId === activeStreamflixSourceId
         }
         onPinnedQualityFailed={
-          playingDownloaded || directPlayback
+          playingDownloaded || directPlayback || privateVault
             ? undefined
             : handlePinnedQualityFailed
         }
         onBack={handleBack}
         onLeaveParty={handleLeaveParty}
         onSelectEpisode={
-          type === 'tv' && role !== 'guest' ? handleSelectEpisode : undefined
+          type === 'tv' && role !== 'guest' && !directPlayback && !privateVault
+            ? handleSelectEpisode
+            : undefined
         }
-        onSelectServer={playingDownloaded || directPlayback ? undefined : handleSelectServer}
+        onSelectServer={
+          playingDownloaded || directPlayback || privateVault
+            ? undefined
+            : handleSelectServer
+        }
         streamflixSources={
-          playingDownloaded || directPlayback
+          playingDownloaded || directPlayback || privateVault
             ? []
             : usingRestResolver
               ? streamflixSources
@@ -5287,7 +5444,9 @@ export const PlayerScreen = ({
         }
         activeStreamflixSourceId={activeStreamflixSourceId}
         onSelectStreamflixSource={
-          playingDownloaded || directPlayback ? undefined : handleSelectStreamflixSource
+          playingDownloaded || directPlayback || privateVault
+            ? undefined
+            : handleSelectStreamflixSource
         }
         verifiedDubIds={verifiedDubIds}
         languageProvenDubIds={languageProvenDubIds}
@@ -5508,7 +5667,8 @@ export const PlayerScreen = ({
   // The provider/source rail is developer diagnostics: it only mounts when the
   // resolver debug switch is explicitly on in Settings > Playback. Normal use
   // gets the clean full-screen state below, where no provider name can appear.
-  const devRailVisible = scraperDebugEnabled && !playingDownloaded;
+  const devRailVisible =
+    scraperDebugEnabled && !playingDownloaded && !privateVault && !directPlayback;
   return (
     <Box className="flex-1 bg-black">
       <StatusBar hidden />

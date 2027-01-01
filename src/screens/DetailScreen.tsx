@@ -580,15 +580,37 @@ export const DetailScreen = ({
               episode: targetEpisode,
               expectedRuntimeMinutes: runtimeMinutes,
             });
+            const primaryCandidate = match.streams.playbackCandidates.find(
+              (c) => c.url === match.streams.bestPlaybackUrl,
+            );
+            const candidateIdentity = {
+              itemId: item.id,
+              mediaType: (movie ? 'movie' : 'tv') as 'movie' | 'tv',
+              season: targetSeason,
+              episode: targetEpisode,
+            };
             navigation.navigate('Player', {
               item,
               title: opts?.label ?? getTitle(item),
+              season: targetSeason ?? undefined,
+              episode: targetEpisode ?? undefined,
+              subtitle:
+                targetSeason != null && targetEpisode != null
+                  ? `S${targetSeason} E${targetEpisode}`
+                  : undefined,
               videoUrl: match.streams.bestPlaybackUrl,
               customHeaders: match.streams.headers,
               directPlayback: true,
+              directPrimaryKind: primaryCandidate?.kind,
+              directPrimaryIdentity: candidateIdentity,
               directFallbacks: match.streams.playbackCandidates
                 .filter((c) => c.url !== match.streams.bestPlaybackUrl)
-                .map((c) => ({ url: c.url, label: c.label })),
+                .map((c) => ({
+                  url: c.url,
+                  label: c.label,
+                  kind: c.kind,
+                  ...candidateIdentity,
+                })),
               privateVault: true,
               isAnime: true,
             });
