@@ -49,12 +49,12 @@ import {
   AiServiceError,
   clearPersonalNvidiaApiKey,
   DEFAULT_AI_PREFS,
-  fetchImageAsDataUrl,
   fetchLiveNvidiaModels,
   getAiPreferences,
   getSavedNvidiaApiKey,
   getSharedAiStatus,
   isValidNvidiaKeyFormat,
+  isVisionModel,
   NVIDIA_MODELS,
   saveAiPreferences,
   saveNvidiaApiKey,
@@ -64,6 +64,7 @@ import {
   type ReasoningEffort,
   type ResearchStageEvent,
 } from '@/src/services/MovieAiService';
+import { pickDeviceImageAsDataUrl } from '@/src/utils/aiImagePicker';
 import {
   createAiConversation,
   createMessageId,
@@ -165,13 +166,10 @@ export const AiAssistantScreen = ({
   // Android edge-to-edge keyboard height tracking (adjustResize does not shrink edge-to-edge windows).
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
-  // Attached image state (for native MiniMax M3.1 Flash vision/OCR).
+  // Attached image state (shown only when the selected model supports vision).
   const [attachedImageDataUrl, setAttachedImageDataUrl] = useState<string | null>(null);
   const [attachedImageLabel, setAttachedImageLabel] = useState('');
-  const [imageModalOpen, setImageModalOpen] = useState(false);
-  const [imageUrlDraft, setImageUrlDraft] = useState('');
   const [imageLoading, setImageLoading] = useState(false);
-  const [imageError, setImageError] = useState<string | null>(null);
 
   // Real research stages animation state.
   const [liveStages, setLiveStages] = useState<ResearchStageEvent[]>([]);
@@ -256,10 +254,24 @@ export const AiAssistantScreen = ({
     models.find((m) => m.id === prefs.model)?.label ??
     prefs.model.split('/').pop() ??
     prefs.model;
+  const supportsVision = isVisionModel(prefs.model, models);
+  const supportsVisionRef = useRef(supportsVision);
+  supportsVisionRef.current = supportsVision;
+
+  useEffect(() => {
+    if (!supportsVision) {
+      setAttachedImageDataUrl(null);
+      setAttachedImageLabel('');
+    }
+  }, [supportsVision]);
 
   const updatePrefs = async (patch: Partial<AiPreferences>) => {
     const next = { ...prefs, ...patch };
     setPrefs(next);
+    if (!isVisionModel(next.model, models)) {
+      setAttachedImageDataUrl(null);
+      setAttachedImageLabel('');
+    }
     await saveAiPreferences(next);
   };
 
@@ -469,8 +481,8 @@ export const AiAssistantScreen = ({
 
   const sendPrompt = async (promptText: string) => {
     const clean = promptText.trim();
-    const imgData = attachedImageDataUrl;
-    const imgLabel = attachedImageLabel;
+    const imgData = supportsVision ? attachedImageDataUrl : null;
+    const imgLabel = supportsVision ? attachedImageLabel : '';
     if ((!clean && !imgData) || activeRequestLockRef.current || sending) return;
 
     const effectiveContent =
@@ -601,21 +613,19 @@ export const AiAssistantScreen = ({
     if (conversationId) void deleteAiMessage(conversationId, msgId);
   };
 
-  const handleAttachImageUrl = async () => {
-    setImageError(null);
+  const handlePickDeviceImage = async () => {
+    if (!supportsVisionRef.current || imageLoading) return;
     setImageLoading(true);
     try {
-      const dataUrl = await fetchImageAsDataUrl(imageUrlDraft);
-      setAttachedImageDataUrl(dataUrl);
-      setAttachedImageLabel(
-        imageUrlDraft.startsWith('data:')
-          ? 'Attached image'
-          : imageUrlDraft.trim().split('/').pop()?.slice(0, 32) || 'Attached image',
-      );
-      setImageUrlDraft('');
-      setImageModalOpen(false);
+      const picked = await pickDeviceImageAsDataUrl();
+      if (!picked || !supportsVisionRef.current) return;
+      setAttachedImageDataUrl(picked.dataUrl);
+      setAttachedImageLabel(picked.label);
     } catch (e) {
-      setImageError(e instanceof Error ? e.message : 'Could not load image.');
+      Alert.alert(
+        'Could not attach image',
+        e instanceof Error ? e.message : 'Unable to read the selected image.',
+      );
     } finally {
       setImageLoading(false);
     }
@@ -964,7 +974,7 @@ export const AiAssistantScreen = ({
         </View>
       ) : null}
 
-      {attachedImageDataUrl ? (
+      {supportsVision && attachedImageDataUrl ? (
         <View style={styles.attachPreview}>
           <Image source={{ uri: attachedImageDataUrl }} style={styles.previewThumb} />
           <VStack style={{ flex: 1 }}>
@@ -972,7 +982,7 @@ export const AiAssistantScreen = ({
               {attachedImageLabel || 'Image ready'}
             </Text>
             <Text size="2xs" style={{ color: '#9CA3AF' }}>
-              Analyzed natively via MiniMax vision
+              Analyzed natively via {currentModelLabel}
             </Text>
           </VStack>
           <Pressable
@@ -994,16 +1004,22 @@ export const AiAssistantScreen = ({
           { paddingBottom: keyboardHeight > 0 ? 10 : Math.max(insets.bottom, 10) },
         ]}
       >
-        <Pressable
-          onPress={() => {
-            setImageError(null);
-            setImageModalOpen(true);
-          }}
-          hitSlop={6}
-          style={styles.attachBtn}
-        >
-          <ImagePlus size={19} color={attachedImageDataUrl ? '#E50914' : '#9CA3AF'} />
-        </Pressable>
+        {supportsVision ? (
+          <Pressable
+            onPress={() => void handlePickDeviceImage()}
+            disabled={imageLoading}
+            hitSlop={6}
+            style={styles.attachBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Attach image from device"
+          >
+            {imageLoading ? (
+              <ActivityIndicator size="small" color="#E50914" />
+            ) : (
+              <ImagePlus size={19} color={attachedImageDataUrl ? '#E50914' : '#9CA3AF'} />
+            )}
+          </Pressable>
+        ) : null}
         <TextInput
           value={input}
           onChangeText={setInput}
@@ -1025,10 +1041,10 @@ export const AiAssistantScreen = ({
         ) : (
           <Pressable
             onPress={() => void sendPrompt(input)}
-            disabled={!input.trim() && !attachedImageDataUrl}
+            disabled={!input.trim() && !(supportsVision && attachedImageDataUrl)}
             style={[
               styles.sendBtn,
-              !input.trim() && !attachedImageDataUrl && { opacity: 0.45 },
+              !input.trim() && !(supportsVision && attachedImageDataUrl) && { opacity: 0.45 },
             ]}
           >
             <Send size={17} color="#FFFFFF" />
@@ -1158,7 +1174,25 @@ export const AiAssistantScreen = ({
                       style={[styles.modelOption, active && styles.modelOptionActive]}
                     >
                       <VStack style={{ flex: 1 }}>
-                        <Text size="xs" bold className="text-white">{m.label}</Text>
+                        <HStack space="xs" className="items-center">
+                          <Text size="xs" bold className="text-white">{m.label}</Text>
+                          {m.supportsVision ? (
+                            <View
+                              style={{
+                                paddingHorizontal: 5,
+                                paddingVertical: 1,
+                                borderRadius: 5,
+                                backgroundColor: 'rgba(229,9,20,0.16)',
+                                borderWidth: 1,
+                                borderColor: 'rgba(229,9,20,0.35)',
+                              }}
+                            >
+                              <Text size="2xs" bold style={{ color: '#FCA5A5' }}>
+                                Vision
+                              </Text>
+                            </View>
+                          ) : null}
+                        </HStack>
                         <Text size="2xs" style={{ color: '#9CA3AF' }}>{m.subtitle}</Text>
                       </VStack>
                       {active ? <Check size={15} color="#E50914" /> : null}
@@ -1169,62 +1203,6 @@ export const AiAssistantScreen = ({
             </ScrollView>
           </View>
         </View>
-      </Modal>
-
-      {/* Image URL / Data URL Attachment Modal */}
-      <Modal
-        visible={imageModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setImageModalOpen(false)}
-      >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={styles.modalBackdrop}
-        >
-          <View style={styles.modalCard}>
-            <HStack className="items-center justify-between mb-2">
-              <Text size="md" bold className="text-white">Attach Image / Poster</Text>
-              <Pressable onPress={() => setImageModalOpen(false)} hitSlop={8}>
-                <X size={20} color="#9CA3AF" />
-              </Pressable>
-            </HStack>
-            <Text size="xs" style={{ color: '#9CA3AF', marginBottom: 10 }}>
-              Paste an https:// image URL (JPEG, PNG, or WebP, max 1.5 MB). Analyzed natively by MiniMax M3.1 Flash vision.
-            </Text>
-            <TextInput
-              value={imageUrlDraft}
-              onChangeText={(t) => {
-                setImageUrlDraft(t);
-                setImageError(null);
-              }}
-              placeholder="https://example.com/poster.jpg"
-              placeholderTextColor="#52525B"
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={styles.keyInput}
-            />
-            {imageError ? (
-              <Text size="2xs" style={{ color: '#F87171', marginTop: 6 }}>{imageError}</Text>
-            ) : null}
-            <HStack space="sm" className="mt-4 justify-end">
-              <Pressable onPress={() => setImageModalOpen(false)} style={styles.cancelBtn}>
-                <Text size="xs" bold style={{ color: '#9CA3AF' }}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => void handleAttachImageUrl()}
-                disabled={imageLoading || !imageUrlDraft.trim()}
-                style={[styles.saveBtn, (imageLoading || !imageUrlDraft.trim()) && { opacity: 0.5 }]}
-              >
-                {imageLoading ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Text size="xs" bold className="text-white">Attach</Text>
-                )}
-              </Pressable>
-            </HStack>
-          </View>
-        </KeyboardAvoidingView>
       </Modal>
 
       {/* Personal / Shared API Key Modal */}

@@ -24,7 +24,7 @@ const NVIDIA_ENDPOINT = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const NVIDIA_MODELS_ENDPOINT = 'https://integrate.api.nvidia.com/v1/models';
 
 export const DEFAULT_NVIDIA_MODEL = 'minimaxai/minimax-m3.1-flash';
-const MAX_IMAGE_BYTES = 1_500_000;
+export const MAX_IMAGE_BYTES = 1_500_000;
 const REQUEST_TIMEOUT_MS = 45_000;
 /**
  * Retries for the *connection* to the shared AI endpoint, matching the budget
@@ -104,6 +104,15 @@ export const NVIDIA_MODELS: NvidiaModelOption[] = [
     supportsThinking: true,
   },
 ];
+
+export function isVisionModel(
+  modelId: string,
+  catalog: NvidiaModelOption[] = NVIDIA_MODELS,
+): boolean {
+  const cleanId = modelId.trim();
+  if (!cleanId) return false;
+  return Boolean(catalog.find((m) => m.id === cleanId)?.supportsVision);
+}
 
 export type ResearchStageId =
   | 'understanding'
@@ -777,10 +786,11 @@ export async function streamMovieAi(
       let sources: AiSourceCitation[] = [];
       let researchMatches: MediaItem[] = [];
       let contextBlock = '';
+      const allowVisionImage = isVisionModel(chosenModel);
       if (
         prefs.enableResearch &&
         lastUser &&
-        needsExternalResearch(lastUser.content, Boolean(lastUser.imageDataUrl))
+        needsExternalResearch(lastUser.content, allowVisionImage && Boolean(lastUser.imageDataUrl))
       ) {
         const res = await runClientSideResearch(lastUser.content, signal, callbacks?.onStage);
         sources = res.sources;
@@ -797,7 +807,7 @@ export async function streamMovieAi(
         ...(appContextBlock ? [{ role: 'system', content: appContextBlock }] : []),
         ...(contextBlock ? [{ role: 'system', content: contextBlock }] : []),
         ...history.slice(-12).map((m) =>
-          m.role === 'user' && m.imageDataUrl
+          m.role === 'user' && allowVisionImage && m.imageDataUrl
             ? {
                 role: 'user',
                 content: [
