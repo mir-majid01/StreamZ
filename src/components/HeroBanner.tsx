@@ -106,7 +106,7 @@ export const HeroBanner = memo(function HeroBanner({
             ) : (
               <Focusable
                 onPress={() => onPlay(item)}
-                hasTVPreferredFocus
+                hasTVPreferredFocus={deviceKind === 'tv'}
                 className="w-50 items-center justify-center rounded-md bg-foreground px-6 py-3"
                 focusedClassName={TV_FOCUS_BORDER_CLASSNAME}
               >

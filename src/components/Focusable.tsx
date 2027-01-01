@@ -52,7 +52,7 @@ export const Focusable = forwardRef<
       ref={ref}
       focusable
       disabled={disabled}
-      hasTVPreferredFocus={hasTVPreferredFocus}
+      hasTVPreferredFocus={isTV ? hasTVPreferredFocus : undefined}
       hitSlop={hitSlop}
       accessibilityLabel={accessibilityLabel}
       style={style}
