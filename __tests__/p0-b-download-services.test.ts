@@ -175,6 +175,7 @@ jest.mock('@/src/utils/downloadRetry', () => ({
 const {
   promoteValidatedPartFile,
   readBoundedFileHead,
+  recoverPendingPromotion,
   validateMediaFileWithHandle,
 } = require('@/src/utils/mediaFileValidation') as typeof import('@/src/utils/mediaFileValidation');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -288,6 +289,117 @@ describe('P0-B MOCK — mediaFileValidation handle lifecycle & atomic promotion'
     expectBytesEqual(fsStore.get(dest.uri), VALID_SMALL_MP4);
     expect(fsStore.has(`${dest.uri}.bak`)).toBe(false);
     expect(fsStore.has(part.uri)).toBe(true);
+  });
+
+  it('recovers original valid download when process crashes between dest->.bak and .part->dest', async () => {
+    const dest = new MockFile('file:///mock-docs/crash-mid-swap.mp4');
+    const backup = new MockFile(`${dest.uri}.bak`);
+    const part = new MockFile(`${dest.uri}.part`);
+    // Simulate process kill right after original moved to .bak and before .part promoted.
+    fsStore.set(backup.uri, VALID_SMALL_MP4);
+    fsStore.set(part.uri, VALID_LARGE_MOOV_MP4);
+
+    const status = await recoverPendingPromotion(dest as any);
+    expect(status).toBe('restored');
+    expectBytesEqual(fsStore.get(dest.uri), VALID_SMALL_MP4);
+    expect(fsStore.has(backup.uri)).toBe(false);
+    expect(fsStore.has(part.uri)).toBe(true);
+  });
+
+  it('cleans stale .bak and keeps promoted file when crash happens after .part->dest', async () => {
+    const dest = new MockFile('file:///mock-docs/crash-post-swap.mp4');
+    const backup = new MockFile(`${dest.uri}.bak`);
+    fsStore.set(dest.uri, VALID_LARGE_MOOV_MP4);
+    fsStore.set(backup.uri, VALID_SMALL_MP4);
+
+    const status = await recoverPendingPromotion(dest as any);
+    expect(status).toBe('cleaned_backup');
+    expectBytesEqual(fsStore.get(dest.uri), VALID_LARGE_MOOV_MP4);
+    expect(fsStore.has(backup.uri)).toBe(false);
+  });
+
+  it('DownloadService.hydrate and prepareLocalPlayback recover interrupted .bak promotions after restart', async () => {
+    const svc = DownloadService as any;
+    const jobId = 'p0b-restart-job';
+    const localDir = 'file:///mock-docs/downloads/restart';
+    const destUri = `${localDir}/video.mp4`;
+    const backupUri = `${destUri}.bak`;
+
+    // Crash state persisted: job marked completed, dest moved to .bak, .part left behind.
+    fsStore.set(backupUri, VALID_SMALL_MP4);
+    fsStore.set(`${destUri}.part`, VALID_LARGE_MOOV_MP4);
+    mockStorage.set(
+      'flick.downloads',
+      JSON.stringify([
+        {
+          id: jobId,
+          item: { id: 42, media_type: 'movie', title: 'Restart Movie' },
+          title: 'Restart Movie',
+          qualityLabel: '720p',
+          kind: 'file',
+          sourceUrl: 'https://cdn.example.invalid/restart.mp4',
+          headers: {},
+          localDir,
+          localUri: destUri,
+          status: 'completed',
+          completedSegments: 1,
+          totalSegments: 1,
+          bytesWritten: VALID_SMALL_MP4.length,
+          totalBytes: VALID_SMALL_MP4.length,
+          createdAt: Date.now(),
+        },
+      ]),
+    );
+    svc.hydrated = false;
+    svc.jobs.clear();
+
+    await svc.hydrate();
+    expectBytesEqual(fsStore.get(destUri), VALID_SMALL_MP4);
+    expect(fsStore.has(backupUri)).toBe(false);
+
+    // Also test prepareLocalPlayback recovery directly if crash happens before playback.
+    fsStore.delete(destUri);
+    fsStore.set(backupUri, VALID_SMALL_MP4);
+    const src = await svc.prepareLocalPlayback(jobId);
+    expect(src?.uri).toBe(destUri);
+    expectBytesEqual(fsStore.get(destUri), VALID_SMALL_MP4);
+    expect(fsStore.has(backupUri)).toBe(false);
+  });
+
+  it('VipDownloadService.listVipDownloads recovers interrupted .bak promotion after restart', async () => {
+    const entryUri = 'file:///mock-docs/vip-vault/vip-crash-720p.mp4';
+    const backupUri = `${entryUri}.bak`;
+    fsStore.set(backupUri, VALID_SMALL_MP4);
+    fsStore.set(`${entryUri}.part`, VALID_LARGE_MOOV_MP4);
+    mockStorage.set(
+      'streamz.vipDownloads.v1',
+      JSON.stringify([
+        {
+          id: 'vip-crash',
+          title: 'VIP Crash Test',
+          thumbUrl: '',
+          qualityLabel: '720p',
+          durationLabel: '01:00',
+          localUri: entryUri,
+          sizeBytes: VALID_SMALL_MP4.length,
+          status: 'completed',
+          createdAt: Date.now(),
+        },
+      ]),
+    );
+
+    let items: any[] = [];
+    jest.isolateModules(() => {
+      // Re-require VipDownloadService with empty module cache to simulate restart.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const freshVip = require('@/src/services/VipDownloadService') as typeof import('@/src/services/VipDownloadService');
+      items = freshVip.listVipDownloads() as any;
+    });
+    const resolved = await items;
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0].status).toBe('completed');
+    expectBytesEqual(fsStore.get(entryUri), VALID_SMALL_MP4);
+    expect(fsStore.has(backupUri)).toBe(false);
   });
 });
 

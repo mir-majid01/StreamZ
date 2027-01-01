@@ -184,26 +184,50 @@ export const validateMediaFileWithHandle = async (
 };
 
 /**
+ * Recover from a process kill/crash during `promoteValidatedPartFile`:
+ *   - if `destFile` is missing and `<dest>.bak` exists (crash occurred between
+ *     backing up the original file and moving `.part` into place), restore the
+ *     original valid download back to `destFile`.
+ *   - if both `destFile` and `<dest>.bak` exist (crash occurred after moving
+ *     `.part` into place and before deleting `.bak`), keep `destFile` and
+ *     remove the stale backup.
+ */
+export const recoverPendingPromotion = async (
+  destFile: File,
+): Promise<'restored' | 'cleaned_backup' | 'none'> => {
+  const backupFile = new File(`${destFile.uri}.bak`);
+  if (!backupFile.exists) return 'none';
+
+  if (!destFile.exists) {
+    await backupFile.move(destFile);
+    return 'restored';
+  }
+
+  try {
+    backupFile.delete();
+  } catch {
+    /* best-effort cleanup of stale backup */
+  }
+  return 'cleaned_backup';
+};
+
+/**
  * Promote a validated `.part` file onto `destFile` without risking an existing
  * valid download: when `destFile` already exists, park it at `<dest>.bak`
- * first and restore it if moving `partFile` fails.
+ * first and restore it if moving `partFile` fails. Also recovers any prior
+ * interrupted promotion before starting a new swap.
  */
 export const promoteValidatedPartFile = async (
   partFile: File,
   destFile: File,
 ): Promise<void> => {
+  await recoverPendingPromotion(destFile);
   if (!destFile.exists) {
     await partFile.move(destFile);
     return;
   }
 
   const backupFile = new File(`${destFile.uri}.bak`);
-  try {
-    if (backupFile.exists) backupFile.delete();
-  } catch {
-    /* ignore stale backup cleanup error */
-  }
-
   await destFile.move(backupFile);
   try {
     await partFile.move(destFile);

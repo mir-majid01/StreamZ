@@ -279,6 +279,33 @@ describe('P0-B FIXTURE — DEF-37 MPEG-TS sync validation', () => {
     expect(validateTsTransfer(flipped, flipped.length)).toBe(false);
   });
 
+  it('accepts standard 188-byte MPEG-TS null/padding packets (PID 0x1FFF)', () => {
+    const packets = makeTs(6);
+    // Replace final two packets with ISO/IEC 13818-1 null padding packets (PID 0x1FFF).
+    for (const idx of [4, 5]) {
+      const start = idx * TS_PACKET;
+      packets.fill(0xff, start, start + TS_PACKET);
+      packets[start] = 0x47;
+      packets[start + 1] = 0x1f;
+      packets[start + 2] = 0xff;
+      packets[start + 3] = 0x10;
+    }
+    expect(validateTsTransfer(packets, packets.length)).toBe(true);
+    expect(validateTsTransfer(packets, TS_PACKET * 500)).toBe(true);
+  });
+
+  it('rejects unsupported 192-byte M2TS and 204-byte DVB-RS strides', () => {
+    const makeStride = (stride: number, syncOffset: number, count: number) => {
+      const out = new Uint8Array(stride * count).fill(0x55);
+      for (let i = 0; i < count; i += 1) out[i * stride + syncOffset] = 0x47;
+      return out;
+    };
+    const m2ts = makeStride(192, 4, 8);
+    expect(validateTsTransfer(m2ts, m2ts.length)).toBe(false);
+    const dvbRs = makeStride(204, 0, 8);
+    expect(validateTsTransfer(dvbRs, dvbRs.length)).toBe(false);
+  });
+
   it('rejects empty or non-empty garbage with unknown totalSize === 0', () => {
     expect(validateTsTransfer(new Uint8Array(0), 0)).toBe(false);
     expect(validateTsTransfer(new Uint8Array(TS_PACKET * 4).fill(0xaa), 0)).toBe(false);

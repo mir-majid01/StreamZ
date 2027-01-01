@@ -49,6 +49,7 @@ import {
 import {
   promoteValidatedPartFile,
   readBoundedFileHead,
+  recoverPendingPromotion,
   validateMediaFileWithHandle,
 } from '@/src/utils/mediaFileValidation';
 import { WyzieService } from './WyzieService';
@@ -388,6 +389,13 @@ class DownloadServiceImpl {
           if (!job.completedSegmentIndices) {
             job.completedSegmentIndices = [];
           }
+          if (job.localUri && job.kind !== 'hls') {
+            try {
+              await recoverPendingPromotion(new File(job.localUri));
+            } catch (e) {
+              log('hydrate: backup recovery failed', job.id, e);
+            }
+          }
           this.jobs.set(job.id, job);
         }
       }
@@ -498,6 +506,13 @@ class DownloadServiceImpl {
     if (!base) return null;
     const job = this.jobs.get(id);
     if (!job) return null;
+    if (job.kind !== 'hls' && job.localUri) {
+      try {
+        await recoverPendingPromotion(new File(job.localUri));
+      } catch (e) {
+        log('prepareLocalPlayback: backup recovery failed', id, e);
+      }
+    }
     if (Platform.OS === 'ios' && job.kind === 'hls') {
       try {
         const origin = await serveLocalHls(job.localDir);

@@ -7,6 +7,7 @@ import {
 } from '@/src/utils/rangedDownload';
 import {
   promoteValidatedPartFile,
+  recoverPendingPromotion,
   validateMediaFileWithHandle,
 } from '@/src/utils/mediaFileValidation';
 
@@ -57,6 +58,15 @@ export async function listVipDownloads(): Promise<VipDownloadEntry[]> {
     const raw = await AsyncStorage.getItem(VIP_DOWNLOADS_STORAGE_KEY);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     const list = Array.isArray(parsed) ? (parsed as VipDownloadEntry[]) : [];
+    for (const entry of list) {
+      if (entry?.localUri) {
+        try {
+          await recoverPendingPromotion(new File(entry.localUri));
+        } catch {
+          /* keep .bak intact for a later recovery pass */
+        }
+      }
+    }
     cache = list;
     return list;
   } catch {
@@ -97,6 +107,11 @@ export async function downloadVipVideo(params: {
   const fileName = `${safeId}-${params.qualityLabel.replace(/[^a-zA-Z0-9]/g, '') || 'mp4'}.mp4`;
   const dir = getVipVaultDir();
   const destFile = new File(dir, fileName);
+  try {
+    await recoverPendingPromotion(destFile);
+  } catch {
+    /* let hasExistingValid / promote surface recovery state safely */
+  }
   // Stage transfers into `<dest>.part` and promote only after validation so
   // an aborted, corrupt, or truncated transfer never destroys an existing valid
   // VIP download.
