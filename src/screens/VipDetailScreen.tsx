@@ -31,7 +31,6 @@ import {
   validateVipAccess,
 } from '@/src/firebase/vip/api';
 import {
-  buildAdultPlaybackCandidates,
   fetchAdultVideos,
   resolveAdultVideoStreams,
   type AdultStreamQuality,
@@ -49,13 +48,9 @@ import {
   type VipFavoriteEntry,
 } from '@/src/services/VipFavoritesService';
 import {
-  isDirectVideoUrl,
-  resolveVipExtraItem,
-  type VipExtraItem,
-} from '@/src/services/VipExtraSourcesService';
-import {
   formatVipBytes,
   formatVipViews,
+  isDirectVideoUrl,
   syntheticVipMediaItem,
 } from '@/src/utils/vipMedia';
 import { vipDebugHost, vipDebugLog } from '@/src/utils/vipDebug';
@@ -224,48 +219,24 @@ const VipDetailScreenInner = ({
         pageUrl: s.streamUrl,
       };
     }
-    if (params.source === 'download') {
-      const d = params.download;
-      return {
-        id: d.id,
-        title: d.title,
-        thumbUrl: d.thumbUrl,
-        durationLabel: d.durationLabel,
-        views: undefined as number | undefined,
-        rating: undefined as string | undefined,
-        tags: [] as string[],
-        category: 'Offline Download',
-        description: `Saved privately on this device in ${d.qualityLabel} quality.`,
-        sourceLabel: 'Offline Download',
-        sizeBytes: d.sizeBytes,
-        pageUrl: undefined as string | undefined,
-      };
-    }
-    const item = params.item;
-    const sourceLabel =
-      item.source === 'telegram'
-        ? item.channel
-          ? `Telegram @${item.channel}`
-          : 'Telegram'
-        : 'Terabox';
+    const d = params.download;
     return {
-      id: item.id,
-      title: item.title,
-      thumbUrl: item.thumbUrl,
-      durationLabel: item.durationLabel,
-      views: item.views,
+      id: d.id,
+      title: d.title,
+      thumbUrl: d.thumbUrl,
+      durationLabel: d.durationLabel,
+      views: undefined as number | undefined,
       rating: undefined as string | undefined,
       tags: [] as string[],
-      category: item.category ?? sourceLabel,
-      description: item.description ?? '',
-      sourceLabel,
-      sizeBytes: item.sizeBytes,
-      pageUrl: item.pageUrl,
+      category: 'Offline Download',
+      description: `Saved privately on this device in ${d.qualityLabel} quality.`,
+      sourceLabel: 'Offline Download',
+      sizeBytes: d.sizeBytes,
+      pageUrl: undefined as string | undefined,
     };
   }, [params]);
 
   const catalogVideo = params.source === 'catalog' ? params.video : null;
-  const extraItem = params.source === 'extra' ? params.item : null;
   const streamEntry = params.source === 'stream' ? params.stream : null;
   const downloadParam = params.source === 'download' ? params.download : null;
 
@@ -369,28 +340,16 @@ const VipDetailScreenInner = ({
       let headers: Record<string, string> | undefined;
       let directFallbacks: Array<{ url: string; label: string }> = [];
       vipDebugLog('play:resolve-start', { source: params.source });
-      if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id, {
-          expectedDurationSec: params.video.durationSec,
-        });
-        playbackUrl = resolved.bestPlaybackUrl;
-        headers = resolved.headers;
-        // Same-video failover chain (HLS -> MP4 renditions): the player
-        // must not dead-end on the first URL that errors/stalls.
-        directFallbacks = resolved.playbackCandidates
-          .filter((c) => c.url !== playbackUrl)
-          .map((c) => ({ url: c.url, label: c.label }));
-      } else {
-        const resolved = await resolveVipExtraItem(params.item);
-        playbackUrl = resolved.bestPlaybackUrl;
-        headers = resolved.headers;
-        directFallbacks = buildAdultPlaybackCandidates(
-          resolved.hlsUrl,
-          resolved.mp4Qualities,
-        )
-          .filter((c) => c.url !== playbackUrl)
-          .map((c) => ({ url: c.url, label: c.label }));
-      }
+      const resolved = await resolveAdultVideoStreams(params.video.id, {
+        expectedDurationSec: params.video.durationSec,
+      });
+      playbackUrl = resolved.bestPlaybackUrl;
+      headers = resolved.headers;
+      // Same-video failover chain (HLS -> MP4 renditions): the player
+      // must not dead-end on the first URL that errors/stalls.
+      directFallbacks = resolved.playbackCandidates
+        .filter((c) => c.url !== playbackUrl)
+        .map((c) => ({ url: c.url, label: c.label }));
       vipDebugLog('play:resolve-ok', {
         host: vipDebugHost(playbackUrl),
         fallbacks: directFallbacks.length,
@@ -500,17 +459,12 @@ const VipDetailScreenInner = ({
     try {
       let qualities: AdultStreamQuality[] = [];
       let headers: Record<string, string> = {};
-      if (params.source === 'catalog') {
-        const resolved = await resolveAdultVideoStreams(params.video.id, {
-          expectedDurationSec: params.video.durationSec,
-        });
-        qualities = resolved.mp4Qualities;
-        headers = resolved.headers;
-      } else {
-        const resolved = await resolveVipExtraItem(params.item);
-        qualities = resolved.mp4Qualities;
-        headers = resolved.headers;
-      }
+      if (params.source !== 'catalog') return;
+      const resolved = await resolveAdultVideoStreams(params.video.id, {
+        expectedDurationSec: params.video.durationSec,
+      });
+      qualities = resolved.mp4Qualities;
+      headers = resolved.headers;
       if (!mountedRef.current || !isFocusedRef.current) return;
       if (qualities.length === 0) {
         showNotice('No downloadable MP4 source was found for this item.');

@@ -249,7 +249,7 @@ describe('Batch 19: VIP Vault UI, filters, and clean metadata', () => {
     expect(vault).toContain('Filters & Sort');
     expect(vault).toContain('Vault Settings');
     expect(vault).toContain('maskVipKey(vipKey)');
-    expect(vault).toContain('maskTeraboxSurl(item.surl)');
+    expect(vault).not.toContain('maskTeraboxSurl');
     expect(vault).toContain('data={displayedDownloads}');
     expect(vault).toContain("['hentai', 'Anime 18+']");
     expect(vault).not.toContain('VIP Key: {vipKey}');

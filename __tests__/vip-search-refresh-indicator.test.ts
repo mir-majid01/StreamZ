@@ -111,26 +111,6 @@ jest.mock('@/src/services/VipFavoritesService', () => ({
   subscribeVipFavorites: jest.fn(() => () => {}),
   toggleVipFavorite: jest.fn(async () => undefined),
 }));
-jest.mock('@/src/services/VipExtraSourcesService', () => ({
-  createVipSectionLoadGuard: () => ({ run: async (fn: any) => fn(() => true) }),
-  formatVipDiagnosticsForShare: () => '',
-  formatVipSourceDiagnosticLine: () => '',
-  loadTelegramFeed: jest.fn(async () => ({ items: [], errors: [], diagnostics: null })),
-  loadTeraboxFeed: jest.fn(async () => ({ items: [], errors: [], diagnostics: null })),
-  loadVipExtraSources: jest.fn(async () => ({
-    telegramChannels: [],
-    telegramStored: [],
-    telegramOrigins: {},
-    teraboxLinks: [],
-    teraboxStored: [],
-    teraboxOrigins: {},
-    configDiagnostics: null,
-    configError: null,
-  })),
-  maskTeraboxSurl: () => '',
-  parseTeraboxLink: () => null,
-  vipEmptyStateText: (_t: string, _q: string, d: string) => d,
-}));
 const uiStub = (name: string) => {
   const R = require('react');
   return (props: any) => R.createElement(name, props, props.children);

@@ -98,10 +98,6 @@ jest.mock('@/src/services/VipFavoritesService', () => ({
   }),
   toggleVipFavorite: jest.fn(async () => undefined),
 }));
-jest.mock('@/src/services/VipExtraSourcesService', () => ({
-  isDirectVideoUrl: jest.fn(() => true),
-  resolveVipExtraItem: jest.fn(),
-}));
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { VipDetailScreen } = require('@/src/screens/VipDetailScreen') as {

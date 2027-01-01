@@ -32,3 +32,19 @@ export const formatVipBytes = (bytes: number | undefined): string => {
   if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
   return `${mb.toFixed(1)} MB`;
 };
+
+const VIDEO_EXTENSION_RE = /\.(mp4|mkv|mov|webm|m4v|avi|flv|ts|3gp)(\?|$)/i;
+
+export const isDirectVideoUrl = (url: string | undefined): boolean =>
+  Boolean(url && VIDEO_EXTENSION_RE.test(url));
+
+export const vipEmptyStateText = (
+  kind: 'favorites' | 'downloads',
+  query: string,
+  fallback: string,
+): string => {
+  const q = query.trim();
+  if (!q) return fallback;
+  const label = kind === 'favorites' ? 'favorites' : 'downloads';
+  return `No ${label} matched your search "${q}". Clear the search to see everything.`;
+};

@@ -10,7 +10,6 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
-  Share,
   StyleSheet,
   Switch,
   Text as RNText,
@@ -24,13 +23,11 @@ import {
   ArrowLeft,
   Check,
   Download,
-  Cloud,
   Grid,
   Play,
   Radio,
   RefreshCw,
   Search,
-  Send,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -80,24 +77,9 @@ import {
   toggleVipFavorite,
   type VipFavoriteEntry,
 } from '@/src/services/VipFavoritesService';
-import {
-  createVipSectionLoadGuard,
-  formatVipDiagnosticsForShare,
-  formatVipSourceDiagnosticLine,
-  loadTelegramFeed,
-  loadTeraboxFeed,
-  loadVipExtraSources,
-  maskTeraboxSurl,
-  parseTeraboxLink,
-  vipEmptyStateText,
-  type VipExtraDiagnostics,
-  type VipExtraItem,
-  type VipSectionLoadGuard,
-  type VipSourceOrigin,
-} from '@/src/services/VipExtraSourcesService';
 import { VipProviderCard } from '@/src/components/providers/VipProviderCard';
 import { FONT, RADIUS, TEXT_COLOR } from '@/src/theme/tokens';
-import { formatVipBytes, formatVipViews } from '@/src/utils/vipMedia';
+import { formatVipBytes, formatVipViews, vipEmptyStateText } from '@/src/utils/vipMedia';
 import { FEATURES } from '@/src/config/features';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
@@ -105,8 +87,6 @@ type VaultTab =
   | 'videos'
   | 'favorites'
   | 'streams'
-  | 'telegram'
-  | 'terabox'
   | 'downloads'
   | 'hentai';
 
@@ -118,25 +98,6 @@ const maskVipKey = (key: string): string => {
   if (clean.length <= 5) return '•••••';
   return `••••-${clean.slice(-5)}`;
 };
-
-// Pre-configured Telegram public channels – content loads when Telegram tab opens.
-const DEFAULT_TELEGRAM_CHANNELS = [
-  'hentaivault',
-  'hentai18plus',
-  'animehentai',
-  'hentaimix',
-  'hentai3d',
-  'hentaiuncensored',
-  'hentaicosplay',
-  'hentaiparody',
-  'hentaipov',
-  'hentaiarchive',
-];
-
-// Pre-configured Terabox public share links – content loads when Terabox tab opens.
-const DEFAULT_TERABOX_LINKS = [
-  'https://terabox.com/s/1LNr3tyl5pI5KUM8BecGtyQ',
-];
 
 const isRequestCanceledError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') {
@@ -249,30 +210,11 @@ const AdultVaultScreenInner = ({
   const [streamsRefreshing, setStreamsRefreshing] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
 
-  const [telegramChannels, setTelegramChannels] = useState<string[]>([]);
-  const [telegramStored, setTelegramStored] = useState<string[]>([]);
-  const [telegramItems, setTelegramItems] = useState<VipExtraItem[]>([]);
-  const [telegramErrors, setTelegramErrors] = useState<string[]>([]);
-  const [telegramLoading, setTelegramLoading] = useState(false);
-  const [telegramDiagnostics, setTelegramDiagnostics] =
-    useState<VipExtraDiagnostics | null>(null);
-  const [telegramDiagExpanded, setTelegramDiagExpanded] = useState(false);
-
-  const [teraboxLinks, setTeraboxLinks] = useState<string[]>([]);
-  const [teraboxStored, setTeraboxStored] = useState<string[]>([]);
-  const [teraboxItems, setTeraboxItems] = useState<VipExtraItem[]>([]);
-  const [teraboxErrors, setTeraboxErrors] = useState<string[]>([]);
-  const [teraboxLoading, setTeraboxLoading] = useState(false);
-  const [teraboxDiagnostics, setTeraboxDiagnostics] =
-    useState<VipExtraDiagnostics | null>(null);
-  const [teraboxDiagExpanded, setTeraboxDiagExpanded] = useState(false);
-
   const [refreshingLocalTab, setRefreshingLocalTab] = useState<VaultTab | null>(null);
   const [downloads, setDownloads] = useState<VipDownloadEntry[]>([]);
   const [favorites, setFavorites] = useState<VipFavoriteEntry[]>([]);
   const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [qualityPicker, setQualityPicker] = useState<{
@@ -284,10 +226,6 @@ const AdultVaultScreenInner = ({
   const mountedRef = useRef(true);
   const videosReqSeqRef = useRef(0);
   const videosAbortRef = useRef<AbortController | null>(null);
-  const telegramGuardRef = useRef<VipSectionLoadGuard | null>(null);
-  if (!telegramGuardRef.current) telegramGuardRef.current = createVipSectionLoadGuard();
-  const teraboxGuardRef = useRef<VipSectionLoadGuard | null>(null);
-  if (!teraboxGuardRef.current) teraboxGuardRef.current = createVipSectionLoadGuard();
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -421,108 +359,11 @@ const AdultVaultScreenInner = ({
     }
   }, []);
 
-  const loadTelegramSection = useCallback(async (force = false) => {
-    await telegramGuardRef.current!.run(
-      async (isCurrent) => {
-        setTelegramLoading(true);
-        try {
-          const sources = await loadVipExtraSources({ force });
-          if (!mountedRef.current || !isCurrent()) return;
-          // Merge admin-configured channels with hardcoded defaults so content is ready-to-play.
-          const adminChannels = sources.telegramChannels;
-          const allChannels = [
-            ...DEFAULT_TELEGRAM_CHANNELS,
-            ...adminChannels.filter((c) => !DEFAULT_TELEGRAM_CHANNELS.includes(c)),
-          ];
-          setTelegramChannels(allChannels);
-          setTelegramStored(sources.telegramStored);
-          const origins: Record<string, VipSourceOrigin> = { ...sources.telegramOrigins };
-          for (const channel of DEFAULT_TELEGRAM_CHANNELS) origins[channel] = 'builtin';
-          const feed = await loadTelegramFeed(allChannels, {
-            config: sources.configDiagnostics,
-            origins,
-          });
-          if (!mountedRef.current || !isCurrent()) return;
-          setTelegramItems(feed.items);
-          setTelegramDiagnostics(feed.diagnostics);
-          setTelegramErrors(
-            sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
-          );
-        } catch (e) {
-          if (!mountedRef.current || !isCurrent()) return;
-          setTelegramItems([]);
-          setTelegramDiagnostics(null);
-          setTelegramErrors([
-            e instanceof Error ? e.message : 'Unable to load Telegram channels.',
-          ]);
-        } finally {
-          if (mountedRef.current && isCurrent()) setTelegramLoading(false);
-        }
-      },
-      { force },
-    );
-  }, []);
-
-  const loadTeraboxSection = useCallback(async (force = false) => {
-    await teraboxGuardRef.current!.run(
-      async (isCurrent) => {
-        setTeraboxLoading(true);
-        try {
-          const sources = await loadVipExtraSources({ force });
-          if (!mountedRef.current || !isCurrent()) return;
-          // Merge admin-configured links with hardcoded defaults so content is ready-to-play.
-          const adminLinks = sources.teraboxLinks;
-          const allLinks = [
-            ...DEFAULT_TERABOX_LINKS,
-            ...adminLinks.filter((l) => !DEFAULT_TERABOX_LINKS.includes(l)),
-          ];
-          setTeraboxLinks(allLinks);
-          setTeraboxStored(sources.teraboxStored);
-          const origins: Record<string, VipSourceOrigin> = { ...sources.teraboxOrigins };
-          for (const link of DEFAULT_TERABOX_LINKS) {
-            const info = parseTeraboxLink(link);
-            if (info) origins[info.surl] = 'builtin';
-          }
-          const feed = await loadTeraboxFeed(allLinks, {
-            config: sources.configDiagnostics,
-            origins,
-          });
-          if (!mountedRef.current || !isCurrent()) return;
-          setTeraboxItems(feed.items);
-          setTeraboxDiagnostics(feed.diagnostics);
-          setTeraboxErrors(
-            sources.configError ? [sources.configError, ...feed.errors] : feed.errors,
-          );
-        } catch (e) {
-          if (!mountedRef.current || !isCurrent()) return;
-          setTeraboxItems([]);
-          setTeraboxDiagnostics(null);
-          setTeraboxErrors([e instanceof Error ? e.message : 'Unable to load Terabox links.']);
-        } finally {
-          if (mountedRef.current && isCurrent()) setTeraboxLoading(false);
-        }
-      },
-      { force },
-    );
-  }, []);
-
-  const shareVipDiagnostics = useCallback((diagnostics: VipExtraDiagnostics | null) => {
-    if (!diagnostics) return;
-    void Share.share({ message: formatVipDiagnosticsForShare(diagnostics) }).catch(
-      () => undefined,
-    );
-  }, []);
-
-  // Explore retry reloads the main catalog and the merged Telegram/Terabox
-  // extras together, so a catalog failure doesn't leave stale extras (and
-  // vice versa).
   const retryExplore = useCallback(
     (isRefresh = false) => {
       void loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder, isRefresh);
-      void loadTelegramSection(true);
-      void loadTeraboxSection(true);
     },
-    [loadVideosPage, loadTelegramSection, loadTeraboxSection, effectiveVideoQuery, selectedCategory, sortOrder],
+    [loadVideosPage, effectiveVideoQuery, selectedCategory, sortOrder],
   );
 
   const verifyAndInit = useCallback(async () => {
@@ -580,16 +421,6 @@ const AdultVaultScreenInner = ({
     return () => clearTimeout(timer);
   }, [verifying, tab, query, effectiveVideoQuery, selectedCategory, sortOrder, loadVideosPage]);
 
-  useEffect(() => {
-    if (verifying || tab !== 'telegram') return;
-    void loadTelegramSection();
-  }, [verifying, tab, loadTelegramSection]);
-
-  useEffect(() => {
-    if (verifying || tab !== 'terabox') return;
-    void loadTeraboxSection();
-  }, [verifying, tab, loadTeraboxSection]);
-
   const handleToggleRequireKey = async (next: boolean) => {
     setRequireKeyState(next);
     await setVipRequireKeyEachTime(next);
@@ -626,14 +457,6 @@ const AdultVaultScreenInner = ({
     [navigation],
   );
 
-  const openExtraDetail = useCallback(
-    (item: VipExtraItem) => {
-      setActionNotice(null);
-      navigation.navigate('VipDetail', { source: 'extra', item });
-    },
-    [navigation],
-  );
-
   const openHentaiCatalog = useCallback(async () => {
     const [verdict] = await Promise.all([validateVipAccess()]);
     if (!verdict.active) {
@@ -659,18 +482,6 @@ const AdultVaultScreenInner = ({
       showInlineNotice('VIP streams refreshed.');
       return;
     }
-    if (tab === 'telegram') {
-      if (telegramLoading) return;
-      await loadTelegramSection(true);
-      showInlineNotice('Telegram channels refreshed.');
-      return;
-    }
-    if (tab === 'terabox') {
-      if (teraboxLoading) return;
-      await loadTeraboxSection(true);
-      showInlineNotice('Terabox links refreshed.');
-      return;
-    }
     if (refreshingLocalTab) return;
     setRefreshingLocalTab(tab);
     try {
@@ -692,10 +503,6 @@ const AdultVaultScreenInner = ({
     loadVideosPage,
     streamsRefreshing,
     loadCustomStreams,
-    telegramLoading,
-    loadTelegramSection,
-    teraboxLoading,
-    loadTeraboxSection,
     refreshingLocalTab,
     showInlineNotice,
   ]);
@@ -785,28 +592,6 @@ const AdultVaultScreenInner = ({
     if (!q) return favorites;
     return favorites.filter((f) => f.title.toLowerCase().includes(q));
   }, [favorites, query]);
-
-  const displayedTelegram = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return telegramItems;
-    return telegramItems.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        (item.description?.toLowerCase().includes(q) ?? false) ||
-        (item.channel?.toLowerCase().includes(q) ?? false),
-    );
-  }, [telegramItems, query]);
-
-  const displayedTerabox = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return teraboxItems;
-    return teraboxItems.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        (item.description?.toLowerCase().includes(q) ?? false) ||
-        (item.surl?.toLowerCase().includes(q) ?? false),
-    );
-  }, [teraboxItems, query]);
 
   const displayedVideos = useMemo(
     () =>
@@ -1082,114 +867,12 @@ const AdultVaultScreenInner = ({
     );
   }, [sortOrder, durationFilter, qualityFilter, selectedCategory, selectedProvider]);
 
-  // Developer diagnostics stay hidden behind Vault Settings -> Show source diagnostics.
-  const renderDiagnosticsPanel = (
-    diagnostics: VipExtraDiagnostics | null,
-    errors: string[],
-    expanded: boolean,
-    setExpanded: (next: boolean) => void,
-    onRetry: () => void,
-  ) => {
-    if (!showDiagnostics) return null;
-    if (!diagnostics && errors.length === 0) return null;
-    return (
-      <View style={{ marginTop: 8, gap: 6 }}>
-        {diagnostics ? (
-          <Text size="2xs" style={{ color: '#D1D5DB', lineHeight: 16 }}>
-            {diagnostics.summary}
-          </Text>
-        ) : null}
-        <HStack space="xs" className="items-center">
-          <Pressable
-            onPress={() => setExpanded(!expanded)}
-            hitSlop={8}
-            style={styles.tabPill}
-          >
-            <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
-              {expanded
-                ? 'Hide source details'
-                : `Source details (${diagnostics?.sources.length ?? errors.length})`}
-            </Text>
-          </Pressable>
-          <Pressable onPress={onRetry} hitSlop={8} style={styles.tabPill}>
-            <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
-              Retry
-            </Text>
-          </Pressable>
-          {diagnostics ? (
-            <Pressable
-              onPress={() => shareVipDiagnostics(diagnostics)}
-              hitSlop={8}
-              style={styles.tabPill}
-            >
-              <Text size="2xs" bold style={{ color: '#9CA3AF' }}>
-                Share diagnostics
-              </Text>
-            </Pressable>
-          ) : null}
-        </HStack>
-        {expanded ? (
-          <View style={{ gap: 3 }}>
-            {errors.map((err, idx) => (
-              <Text key={`err-${idx}-${err}`} size="2xs" style={{ color: '#FCA5A5', lineHeight: 16 }}>
-                {err}
-              </Text>
-            ))}
-            {diagnostics?.sources.map((source, idx) => (
-              <Text
-                key={`src-${idx}-${formatVipSourceDiagnosticLine(source)}`}
-                size="2xs"
-                style={{ color: '#9CA3AF', lineHeight: 16 }}
-              >
-                {formatVipSourceDiagnosticLine(source)}
-              </Text>
-            ))}
-          </View>
-        ) : null}
-      </View>
-    );
-  };
-
-  const renderEmptyDiagnosticsActions = (
-    diagnostics: VipExtraDiagnostics | null,
-    onRetry: () => void,
-  ) => (
-    <View style={{ alignItems: 'center', marginTop: 12, gap: 8 }}>
-      {showDiagnostics && diagnostics ? (
-        <Text size="2xs" style={{ color: '#9CA3AF', textAlign: 'center', lineHeight: 16 }}>
-          {diagnostics.summary}
-        </Text>
-      ) : null}
-      <HStack space="xs" className="items-center">
-        <Pressable
-          onPress={onRetry}
-          style={[styles.tabPill, styles.tabPillActive]}
-        >
-          <Text size="xs" bold className="text-white">
-            Retry
-          </Text>
-        </Pressable>
-        {showDiagnostics && diagnostics ? (
-          <Pressable onPress={() => shareVipDiagnostics(diagnostics)} style={styles.tabPill}>
-            <Text size="xs" bold style={{ color: '#9CA3AF' }}>
-              Share diagnostics
-            </Text>
-          </Pressable>
-        ) : null}
-      </HStack>
-    </View>
-  );
-
   const activeRefreshing =
     tab === 'videos'
       ? refreshing
       : tab === 'streams'
         ? streamsRefreshing
-        : tab === 'telegram'
-          ? telegramLoading
-          : tab === 'terabox'
-            ? teraboxLoading
-            : refreshingLocalTab === tab;
+        : refreshingLocalTab === tab;
   const isRefreshSpinning = activeRefreshing || (tab === 'videos' && loadingVideos);
 
   useEffect(() => {
@@ -1357,8 +1040,6 @@ const AdultVaultScreenInner = ({
             ['videos', 'Explore'],
             ['favorites', `Favorites (${favorites.length})`],
             ['streams', streamsTitle],
-            ['telegram', `Telegram${telegramItems.length ? ` (${telegramItems.length})` : ''}`],
-            ['terabox', `Terabox${teraboxItems.length ? ` (${teraboxItems.length})` : ''}`],
             ['downloads', `Downloads (${downloads.length})`],
             ['hentai', 'Anime 18+'],
           ] as [VaultTab, string][]
@@ -1613,168 +1294,6 @@ const AdultVaultScreenInner = ({
                 </Text>
                 <Text size="xs" style={{ color: '#9CA3AF' }}>
                   {item.category ?? (item.isLive ? 'Live Stream' : 'VIP Video')}
-                </Text>
-              </VStack>
-              <Play size={18} color="#E50914" />
-            </Pressable>
-          )}
-        />
-      ) : tab === 'telegram' ? (
-        <FlatList
-          data={displayedTelegram}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
-          ListHeaderComponent={
-            <View style={styles.sourcePanel}>
-              <HStack space="xs" className="items-center">
-                <Send size={14} color="#34D399" />
-                <Text size="xs" bold className="text-white">
-                  Telegram Channels
-                </Text>
-              </HStack>
-              <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
-                Video posts from public Telegram channels play privately inside the app. Content loads automatically — no manual links needed.
-              </Text>
-              {renderDiagnosticsPanel(
-                telegramDiagnostics,
-                telegramErrors,
-                telegramDiagExpanded,
-                setTelegramDiagExpanded,
-                () => void loadTelegramSection(true),
-              )}
-            </View>
-          }
-          ListEmptyComponent={
-            telegramLoading ? (
-              <View style={styles.centered}>
-                <ActivityIndicator color="#E50914" size="large" />
-                <Text size="xs" style={{ color: '#9CA3AF', marginTop: 10 }}>
-                  Loading Telegram videos…
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.emptyBox}>
-                <Send size={28} color="#6B7280" />
-                <Text size="sm" bold className="text-white mt-3">
-                  {telegramChannels.length === 0
-                    ? 'No Telegram channels yet'
-                    : 'No Telegram videos yet'}
-                </Text>
-                <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                  {vipEmptyStateText(
-                    'telegram',
-                    query,
-                    telegramChannels.length === 0
-                      ? 'No Telegram channels configured right now. Tap Refresh to check again.'
-                      : 'Use Refresh to pull fresh posts from configured channels.',
-                  )}
-                </Text>
-                {renderEmptyDiagnosticsActions(telegramDiagnostics, () =>
-                  void loadTelegramSection(true),
-                )}
-              </View>
-            )
-          }
-          renderItem={({ item }) => (
-            <Pressable onPress={() => openExtraDetail(item)} style={styles.streamRow}>
-              {item.thumbUrl ? (
-                <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
-              ) : (
-                <View style={[styles.streamThumb, styles.centered]}>
-                  <Send size={18} color="#34D399" />
-                </View>
-              )}
-              <VStack style={{ flex: 1 }}>
-                <Text size="sm" bold numberOfLines={2} className="text-white">
-                  {item.title}
-                </Text>
-                <Text size="xs" numberOfLines={1} style={{ color: '#9CA3AF' }}>
-                  {[
-                    item.channel ? `@${item.channel}` : null,
-                    item.durationLabel,
-                    item.views ? `${formatViews(item.views)} views` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ') || 'Telegram video'}
-                </Text>
-              </VStack>
-              <Play size={18} color="#E50914" />
-            </Pressable>
-          )}
-        />
-      ) : tab === 'terabox' ? (
-        <FlatList
-          data={displayedTerabox}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
-          ListHeaderComponent={
-            <View style={styles.sourcePanel}>
-              <HStack space="xs" className="items-center">
-                <Cloud size={14} color="#38BDF8" />
-                <Text size="xs" bold className="text-white">
-                  Terabox Shares
-                </Text>
-              </HStack>
-              <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
-                Videos from public Terabox shares resolve and play privately inside the app — no ad pages, no manual links needed.
-              </Text>
-              {renderDiagnosticsPanel(
-                teraboxDiagnostics,
-                teraboxErrors,
-                teraboxDiagExpanded,
-                setTeraboxDiagExpanded,
-                () => void loadTeraboxSection(true),
-              )}
-            </View>
-          }
-          ListEmptyComponent={
-            teraboxLoading ? (
-              <View style={styles.centered}>
-                <ActivityIndicator color="#E50914" size="large" />
-                <Text size="xs" style={{ color: '#9CA3AF', marginTop: 10 }}>
-                  Resolving Terabox videos…
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.emptyBox}>
-                <Cloud size={28} color="#6B7280" />
-                <Text size="sm" bold className="text-white mt-3">
-                  No Terabox videos found
-                </Text>
-                <Text size="xs" style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 6 }}>
-                  {vipEmptyStateText(
-                    'terabox',
-                    query,
-                    'Use Refresh to try the links again.',
-                  )}
-                </Text>
-                {renderEmptyDiagnosticsActions(teraboxDiagnostics, () =>
-                  void loadTeraboxSection(true),
-                )}
-              </View>
-            )
-          }
-          renderItem={({ item }) => (
-            <Pressable onPress={() => openExtraDetail(item)} style={styles.streamRow}>
-              {item.thumbUrl ? (
-                <Image source={{ uri: item.thumbUrl }} style={styles.streamThumb} />
-              ) : (
-                <View style={[styles.streamThumb, styles.centered]}>
-                  <Cloud size={18} color="#38BDF8" />
-                </View>
-              )}
-              <VStack style={{ flex: 1 }}>
-                <Text size="sm" bold numberOfLines={2} className="text-white">
-                  {item.title}
-                </Text>
-                <Text size="xs" numberOfLines={1} style={{ color: '#9CA3AF' }}>
-                  {[
-                    'Terabox',
-                    item.sizeBytes ? formatBytes(item.sizeBytes) : null,
-                    item.surl ? maskTeraboxSurl(item.surl) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
                 </Text>
               </VStack>
               <Play size={18} color="#E50914" />
@@ -2098,23 +1617,6 @@ const AdultVaultScreenInner = ({
                 <Switch
                   value={requireKeyEachTime}
                   onValueChange={(v) => void handleToggleRequireKey(v)}
-                  trackColor={{ false: '#374151', true: '#E50914' }}
-                  thumbColor="#FFFFFF"
-                />
-              </View>
-
-              <View style={styles.settingsRowCard}>
-                <VStack style={{ flex: 1, paddingRight: 12 }}>
-                  <Text size="xs" bold className="text-white">
-                    Show Source Diagnostics
-                  </Text>
-                  <Text size="2xs" style={{ color: '#9CA3AF', marginTop: 2 }}>
-                    Display technical status details on Telegram and Terabox tabs.
-                  </Text>
-                </VStack>
-                <Switch
-                  value={showDiagnostics}
-                  onValueChange={setShowDiagnostics}
                   trackColor={{ false: '#374151', true: '#E50914' }}
                   thumbColor="#FFFFFF"
                 />
@@ -2699,15 +2201,6 @@ const styles = StyleSheet.create({
     marginTop: 14,
     alignItems: 'center',
     paddingVertical: 8,
-  },
-  sourcePanel: {
-    marginTop: 4,
-    marginBottom: 12,
-    padding: 12,
-    borderRadius: 14,
-    backgroundColor: '#13131A',
-    borderWidth: 1,
-    borderColor: '#23232D',
   },
   sourceInput: {
     flex: 1,

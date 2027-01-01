@@ -8,14 +8,12 @@ import type { StreamingProviderId } from '@/src/config/streamingProviders';
 import type { MangaChapter, MangaItem } from '@/src/services/MangaService';
 import type { AdultVideoItem, VipStreamEntry } from '@/src/services/AdultCatalogService';
 import type { VipDownloadEntry } from '@/src/services/VipDownloadService';
-import type { VipExtraItem } from '@/src/services/VipExtraSourcesService';
 import type { MediaItem } from '@/src/types';
 
 export type VipDetailParams =
   | { source: 'catalog'; video: AdultVideoItem }
   | { source: 'stream'; stream: VipStreamEntry; sectionTitle?: string }
-  | { source: 'download'; download: VipDownloadEntry }
-  | { source: 'extra'; item: VipExtraItem };
+  | { source: 'download'; download: VipDownloadEntry };
 
 export type DirectPlaybackIdentity = {
   itemId: number;

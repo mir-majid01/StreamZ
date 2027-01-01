@@ -224,14 +224,6 @@ jest.mock('@/src/services/AdultCatalogService', () => ({
   resolveAdultVideoByTitle: mockResolveAdultVideoByTitle,
 }));
 
-const mockResolveVipExtraItem = jest.fn();
-jest.mock('@/src/services/VipExtraSourcesService', () => ({
-  fetchTelegramFeed: jest.fn(async () => ({ items: [], stats: [] })),
-  fetchTeraboxFeed: jest.fn(async () => ({ items: [], stats: [] })),
-  isDirectVideoUrl: jest.fn(() => false),
-  resolveVipExtraItem: mockResolveVipExtraItem,
-}));
-
 const mockFetchAnimeTitleAliases = jest.fn(async () => ({ aliases: [], durationMinutes: null }));
 jest.mock('@/src/services/AnimeAliasService', () => ({
   fetchAnimeTitleAliases: mockFetchAnimeTitleAliases,
@@ -332,7 +324,6 @@ describe('DEF-05 — Adult Vault disabled by default', () => {
     expect(mockValidateVipAccess).not.toHaveBeenCalled();
     expect(mockFetchAdultVideos).not.toHaveBeenCalled();
     expect(mockResolveAdultVideoStreams).not.toHaveBeenCalled();
-    expect(mockResolveVipExtraItem).not.toHaveBeenCalled();
     expect(navigation.navigate).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
   });
@@ -371,7 +362,6 @@ describe('DEF-05 — Adult Vault disabled by default', () => {
     expect(mockValidateVipAccess).not.toHaveBeenCalled();
     expect(mockFetchAdultVideos).not.toHaveBeenCalled();
     expect(mockResolveAdultVideoStreams).not.toHaveBeenCalled();
-    expect(mockResolveVipExtraItem).not.toHaveBeenCalled();
     expect(navigation.navigate).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
   });

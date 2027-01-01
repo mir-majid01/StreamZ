@@ -408,14 +408,13 @@ describe('VIP vault explore/streams error states (source guards)', () => {
   const { resolve } = require('node:path') as typeof import('node:path');
   const read = (rel: string) => readFileSync(resolve(__dirname, '..', rel), 'utf8');
 
-  it('explore error/loading branches key off displayedVideos so extras stay visible', () => {
+  it('explore error/loading branches key off displayedVideos without Telegram/Terabox scrapers', () => {
     const screen = read('src/screens/AdultVaultScreen.tsx');
     expect(screen).toContain('loadingVideos && displayedVideos.length === 0');
     expect(screen).toContain('error && displayedVideos.length === 0');
     expect(screen).not.toContain('error && videos.length === 0');
-    // Error banner + retry above the merged list, and retry reloads extras too.
-    expect(screen).toContain('void loadTelegramSection();');
-    expect(screen).toContain('void loadTeraboxSection();');
+    expect(screen).not.toContain('loadTelegramSection');
+    expect(screen).not.toContain('loadTeraboxSection');
     expect(screen).toContain("'No videos returned by the catalog'");
   });
 

@@ -11,12 +11,6 @@ describe('Batch 3 scraper reliability', () => {
     expect(src).toContain('res.json = wrap(res.json.bind(res))');
   });
 
-  it('VIP extra sources use abortable fetch, not Promise.race', () => {
-    const src = read('src/services/VipExtraSourcesService.ts');
-    expect(src).toContain('fetchTextWithTimeout');
-    expect(src).not.toContain('await Promise.race');
-  });
-
   it('DaddyLive embed candidate probing is bounded', () => {
     const src = read('src/services/DaddyLiveService.ts');
     expect(src).toContain('extractM3u8Urls(html, apiStream.embedUrl).slice(0, 5)');
