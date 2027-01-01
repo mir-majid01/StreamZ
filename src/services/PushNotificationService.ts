@@ -4,7 +4,12 @@ import { Platform } from 'react-native';
 
 export const ANNOUNCEMENT_CHANNEL_ID = 'streamz-announcements';
 const REGISTRATION_CACHE_KEY = 'streamz.fcmRegistration.v1';
+const REGISTRATION_STATE_KEY = 'streamz.fcmRegistrationState.v1';
+const DEFAULT_TOPIC = 'streamz-users';
 const REGISTRATION_TTL_MS = 7 * 24 * 3_600_000;
+const REGISTER_TIMEOUT_MS = 10_000;
+const INITIAL_BACKOFF_MS = 15_000;
+const MAX_BACKOFF_MS = 6 * 3_600_000;
 
 export type NotificationTarget =
   | { kind: 'update' }
@@ -12,11 +17,46 @@ export type NotificationTarget =
   | { kind: 'stack'; screen: 'Downloads' | 'WatchHistory' | 'Search' | 'MyList' }
   | { kind: 'tab'; tab: 'Home' | 'Live' | 'Settings' };
 
+export type RegistrationErrorKind = 'terminal' | 'transient';
+
+export interface RegisterPushResult {
+  registered: boolean;
+  reason: string;
+  status?: number;
+  errorKind?: RegistrationErrorKind;
+  retryInMs?: number;
+  skippedByBackoff?: boolean;
+}
+
 interface CachedRegistration {
   uid: string;
   token: string;
   workerUrl: string;
+  topic: string;
+  appVersion: string;
   registeredAt: number;
+}
+
+interface PersistedRetryState {
+  uid: string;
+  token: string;
+  workerUrl: string;
+  topic: string;
+  appVersion: string;
+  consecutiveFailures: number;
+  lastFailureAt: number;
+  nextRetryAt: number;
+  lastReason: string;
+  lastStatus?: number;
+  terminal: boolean;
+}
+
+interface RegistrationContext {
+  uid: string;
+  token: string;
+  workerUrl: string;
+  topic: string;
+  appVersion: string;
 }
 
 export interface RegisterPushDeps {
@@ -24,22 +64,156 @@ export interface RegisterPushDeps {
   getDevicePushTokenAsync?: () => Promise<{ type?: string; data?: unknown }>;
   storageGet?: (key: string) => Promise<string | null>;
   storageSet?: (key: string, value: string) => Promise<void>;
+  storageRemove?: (key: string) => Promise<void>;
   fetchFn?: typeof fetch;
   nowMs?: () => number;
+  random?: () => number;
+  timeoutMs?: number;
   platform?: string;
 }
 
 export interface RegisterPushOptions {
   uid: string | null | undefined;
   workerUrl: string;
-  getIdToken: () => Promise<string | null>;
+  getIdToken: (forceRefresh?: boolean) => Promise<string | null>;
   appVersion?: string;
+  topic?: string;
   overrideToken?: string;
+  isStillCurrent?: () => boolean;
   deps?: RegisterPushDeps;
 }
 
 let handlerConfigured = false;
 let channelReady = false;
+let sessionEpoch = 0;
+let activeUid: string | null = null;
+const tokenSeqByUid = new Map<string, { token: string; seq: number }>();
+const inFlightRegistrations = new Map<string, Promise<RegisterPushResult>>();
+
+/** Test helper to clear module-level concurrency and epoch state between cases. */
+export const resetPushRegistrationStateForTest = (): void => {
+  sessionEpoch += 1;
+  activeUid = null;
+  tokenSeqByUid.clear();
+  inFlightRegistrations.clear();
+};
+
+const matchesContext = (
+  entry: Partial<RegistrationContext> | null | undefined,
+  ctx: RegistrationContext,
+): boolean =>
+  Boolean(
+    entry &&
+      entry.uid === ctx.uid &&
+      entry.token === ctx.token &&
+      entry.workerUrl === ctx.workerUrl &&
+      entry.topic === ctx.topic &&
+      entry.appVersion === ctx.appVersion,
+  );
+
+const isCachedRegistrationValid = (
+  cached: Partial<CachedRegistration> | null | undefined,
+  ctx: RegistrationContext,
+  nowMs: number,
+): boolean =>
+  matchesContext(cached, ctx) &&
+  typeof cached?.registeredAt === 'number' &&
+  Number.isFinite(cached.registeredAt) &&
+  nowMs >= cached.registeredAt &&
+  nowMs - cached.registeredAt < REGISTRATION_TTL_MS;
+
+const isRetryStateUsable = (
+  state: Partial<PersistedRetryState> | null | undefined,
+  ctx: RegistrationContext,
+  nowMs: number,
+): state is PersistedRetryState => {
+  if (!state || !matchesContext(state, ctx) || typeof state.lastReason !== 'string') {
+    return false;
+  }
+  if (state.terminal === true) {
+    return true;
+  }
+  return (
+    typeof state.consecutiveFailures === 'number' &&
+    Number.isFinite(state.consecutiveFailures) &&
+    state.consecutiveFailures > 0 &&
+    typeof state.lastFailureAt === 'number' &&
+    Number.isFinite(state.lastFailureAt) &&
+    typeof state.nextRetryAt === 'number' &&
+    Number.isFinite(state.nextRetryAt) &&
+    // Invalidate persisted backoff when the system clock moves backward or jumps unreasonably.
+    nowMs >= state.lastFailureAt &&
+    state.nextRetryAt - nowMs <= MAX_BACKOFF_MS
+  );
+};
+
+const parseRetryAfterMs = (res: Response): number | null => {
+  const raw = res.headers?.get?.('retry-after')?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const ms = Number(raw) * 1000;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_BACKOFF_MS) : null;
+};
+
+const computeBackoffDelayMs = (
+  consecutiveFailures: number,
+  randomFn: () => number,
+  retryAfterMs: number | null,
+): number => {
+  const exp = Math.max(0, consecutiveFailures - 1);
+  const base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * Math.pow(4, exp));
+  const clampedRandom = Math.min(1, Math.max(0, randomFn()));
+  // ±20% jitter centered on base delay, bounded to [1s, MAX_BACKOFF_MS].
+  const jittered = Math.min(
+    MAX_BACKOFF_MS,
+    Math.max(1_000, Math.round(base * (0.8 + clampedRandom * 0.4))),
+  );
+  return retryAfterMs !== null
+    ? Math.min(MAX_BACKOFF_MS, Math.max(jittered, retryAfterMs))
+    : jittered;
+};
+
+const fetchWithTimeout = async (
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> => {
+  if (typeof AbortController === 'undefined') {
+    return fetchFn(url, init);
+  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      const err = new Error('Push request timed out');
+      err.name = 'AbortError';
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      fetchFn(url, { ...init, signal: controller.signal }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
+
+const isTerminalHttpStatus = (status: number): boolean => status === 400 || status === 403;
+
+const readJsonSafely = async <T>(
+  storageGet: (key: string) => Promise<string | null>,
+  key: string,
+): Promise<Partial<T> | null> => {
+  try {
+    const raw = await storageGet(key);
+    return raw ? (JSON.parse(raw) as Partial<T>) : null;
+  } catch {
+    return null;
+  }
+};
 
 export const configureForegroundPushHandler = (): void => {
   if (handlerConfigured || Platform.OS === 'web') return;
@@ -121,83 +295,251 @@ export const registerPushTokenIfPermitted = async ({
   workerUrl,
   getIdToken,
   appVersion,
+  topic,
   overrideToken,
+  isStillCurrent,
   deps = {},
-}: RegisterPushOptions): Promise<{ registered: boolean; reason: string }> => {
+}: RegisterPushOptions): Promise<RegisterPushResult> => {
   const cleanWorker = workerUrl.trim().replace(/\/+$/, '');
+  const cleanTopic = topic?.trim() || DEFAULT_TOPIC;
+  const cleanVersion = appVersion?.trim() ?? '';
   const platform = deps.platform ?? Platform.OS;
-  if (!uid) return { registered: false, reason: 'signed-out' };
-  if (!cleanWorker) return { registered: false, reason: 'worker-unconfigured' };
-  if (platform === 'web') return { registered: false, reason: 'unsupported-platform' };
+
+  if (!uid) return { registered: false, reason: 'signed-out', errorKind: 'terminal' };
+  if (!cleanWorker) {
+    return { registered: false, reason: 'worker-unconfigured', errorKind: 'terminal' };
+  }
+  if (platform === 'web') {
+    return { registered: false, reason: 'unsupported-platform', errorKind: 'terminal' };
+  }
+
+  // Account switch invalidates any in-flight registration from the prior UID.
+  if (activeUid !== null && activeUid !== uid) {
+    sessionEpoch += 1;
+    tokenSeqByUid.clear();
+  }
+  activeUid = uid;
+  const startEpoch = sessionEpoch;
 
   const getPermissionsAsync = deps.getPermissionsAsync ?? Notifications.getPermissionsAsync;
   const getDevicePushTokenAsync =
     deps.getDevicePushTokenAsync ?? Notifications.getDevicePushTokenAsync;
+  const hasCustomStorage = Boolean(deps.storageGet || deps.storageSet);
   const storageGet = deps.storageGet ?? ((k) => AsyncStorage.getItem(k));
   const storageSet = deps.storageSet ?? ((k, v) => AsyncStorage.setItem(k, v));
+  const storageRemove =
+    deps.storageRemove ??
+    (hasCustomStorage ? async () => undefined : (k) => AsyncStorage.removeItem(k));
   const fetchFn = deps.fetchFn ?? fetch;
-  const nowMs = (deps.nowMs ?? Date.now)();
+  const nowFn = deps.nowMs ?? Date.now;
+  const randomFn = deps.random ?? Math.random;
+  const timeoutMs = deps.timeoutMs ?? REGISTER_TIMEOUT_MS;
 
   const perms = await getPermissionsAsync().catch(() => null);
   if (!perms || (!perms.granted && perms.status !== 'granted')) {
-    return { registered: false, reason: 'permission-denied' };
+    return { registered: false, reason: 'permission-denied', errorKind: 'terminal' };
   }
 
   let token = overrideToken?.trim() ?? '';
   if (!token) {
     const pushToken = await getDevicePushTokenAsync().catch(() => null);
     if (!pushToken || typeof pushToken.data !== 'string' || !pushToken.data.trim()) {
-      return { registered: false, reason: 'token-unavailable' };
+      return { registered: false, reason: 'token-unavailable', errorKind: 'transient' };
     }
     token = pushToken.data.trim();
   }
 
-  try {
-    const rawCache = await storageGet(REGISTRATION_CACHE_KEY);
-    if (rawCache) {
-      const cached = JSON.parse(rawCache) as Partial<CachedRegistration>;
-      if (
-        cached.uid === uid &&
-        cached.token === token &&
-        cached.workerUrl === cleanWorker &&
-        typeof cached.registeredAt === 'number' &&
-        nowMs - cached.registeredAt < REGISTRATION_TTL_MS
-      ) {
-        return { registered: false, reason: 'cached' };
-      }
-    }
-  } catch {
-    /* corrupt cache refreshes cleanly */
+  if (startEpoch !== sessionEpoch || (isStillCurrent && !isStillCurrent())) {
+    return { registered: false, reason: 'stale-session' };
   }
 
-  const idToken = await getIdToken().catch(() => null);
-  if (!idToken) return { registered: false, reason: 'no-id-token' };
+  const prevTokenEntry = tokenSeqByUid.get(uid);
+  const tokenSeq =
+    prevTokenEntry && prevTokenEntry.token === token
+      ? prevTokenEntry.seq
+      : (prevTokenEntry?.seq ?? 0) + 1;
+  tokenSeqByUid.set(uid, { token, seq: tokenSeq });
 
-  const res = await fetchFn(`${cleanWorker}/devices/register`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      token,
-      topic: 'streamz-users',
-      platform,
-      ...(appVersion ? { appVersion } : {}),
-    }),
-  });
-  if (!res.ok) {
-    return { registered: false, reason: `http-${res.status}` };
-  }
+  const stillCurrent = (): boolean => {
+    if (startEpoch !== sessionEpoch || activeUid !== uid) return false;
+    if (tokenSeqByUid.get(uid)?.seq !== tokenSeq) return false;
+    return isStillCurrent ? isStillCurrent() : true;
+  };
 
-  const nextCache: CachedRegistration = {
+  const ctx: RegistrationContext = {
     uid,
     token,
     workerUrl: cleanWorker,
-    registeredAt: nowMs,
+    topic: cleanTopic,
+    appVersion: cleanVersion,
   };
-  await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
-  return { registered: true, reason: 'registered' };
+
+  const flightKey = `${startEpoch}|${tokenSeq}|${uid}|${token}|${cleanWorker}|${cleanTopic}|${cleanVersion}`;
+  const existingFlight = inFlightRegistrations.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const runRegistration = async (): Promise<RegisterPushResult> => {
+    const nowMs = nowFn();
+
+    const cached = await readJsonSafely<CachedRegistration>(storageGet, REGISTRATION_CACHE_KEY);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+    if (isCachedRegistrationValid(cached, ctx, nowMs)) {
+      return { registered: false, reason: 'cached' };
+    }
+
+    const rawRetry = await readJsonSafely<PersistedRetryState>(storageGet, REGISTRATION_STATE_KEY);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+    const priorRetry = isRetryStateUsable(rawRetry, ctx, nowMs) ? rawRetry : null;
+    if (priorRetry) {
+      if (priorRetry.terminal) {
+        return {
+          registered: false,
+          reason: priorRetry.lastReason,
+          ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
+          errorKind: 'terminal',
+          skippedByBackoff: true,
+        };
+      }
+      if (nowMs < priorRetry.nextRetryAt) {
+        return {
+          registered: false,
+          reason: priorRetry.lastReason,
+          ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
+          errorKind: 'transient',
+          retryInMs: priorRetry.nextRetryAt - nowMs,
+          skippedByBackoff: true,
+        };
+      }
+    }
+
+    const persistTerminalFailure = async (
+      reason: string,
+      status?: number,
+    ): Promise<RegisterPushResult> => {
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      const state: PersistedRetryState = {
+        ...ctx,
+        consecutiveFailures: (priorRetry?.consecutiveFailures ?? 0) + 1,
+        lastFailureAt: nowFn(),
+        nextRetryAt: 0,
+        lastReason: reason,
+        ...(status !== undefined ? { lastStatus: status } : {}),
+        terminal: true,
+      };
+      await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+      return {
+        registered: false,
+        reason,
+        ...(status !== undefined ? { status } : {}),
+        errorKind: 'terminal',
+      };
+    };
+
+    const persistTransientFailure = async (
+      reason: string,
+      status?: number,
+      retryAfterMs: number | null = null,
+    ): Promise<RegisterPushResult> => {
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      const consecutiveFailures = (priorRetry?.consecutiveFailures ?? 0) + 1;
+      const failureNow = nowFn();
+      const retryInMs = computeBackoffDelayMs(consecutiveFailures, randomFn, retryAfterMs);
+      const state: PersistedRetryState = {
+        ...ctx,
+        consecutiveFailures,
+        lastFailureAt: failureNow,
+        nextRetryAt: failureNow + retryInMs,
+        lastReason: reason,
+        ...(status !== undefined ? { lastStatus: status } : {}),
+        terminal: false,
+      };
+      await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+      return {
+        registered: false,
+        reason,
+        ...(status !== undefined ? { status } : {}),
+        errorKind: 'transient',
+        retryInMs,
+      };
+    };
+
+    const sendRegisterRequest = async (idToken: string): Promise<Response> =>
+      fetchWithTimeout(
+        fetchFn,
+        `${cleanWorker}/devices/register`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            token,
+            topic: cleanTopic,
+            platform,
+            ...(cleanVersion ? { appVersion: cleanVersion } : {}),
+          }),
+        },
+        timeoutMs,
+      );
+
+    let idToken = await getIdToken(false).catch(() => null);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+    if (!idToken) {
+      return persistTransientFailure('no-id-token');
+    }
+
+    let res: Response;
+    try {
+      res = await sendRegisterRequest(idToken);
+    } catch (err) {
+      const reason = err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'network-error';
+      return persistTransientFailure(reason);
+    }
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+
+    // Controlled one-time token refresh after HTTP 401; never loop.
+    if (res.status === 401) {
+      idToken = await getIdToken(true).catch(() => null);
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      if (!idToken) {
+        return persistTransientFailure('http-401', 401);
+      }
+      try {
+        res = await sendRegisterRequest(idToken);
+      } catch (err) {
+        const reason =
+          err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'network-error';
+        return persistTransientFailure(reason);
+      }
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+    }
+
+    if (!res.ok) {
+      const reason = `http-${res.status}`;
+      if (isTerminalHttpStatus(res.status)) {
+        return persistTerminalFailure(reason, res.status);
+      }
+      const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res) : null;
+      return persistTransientFailure(reason, res.status, retryAfterMs);
+    }
+
+    const nextCache: CachedRegistration = {
+      ...ctx,
+      registeredAt: nowFn(),
+    };
+    await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
+    await storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined);
+    return { registered: true, reason: 'registered' };
+  };
+
+  const promise = runRegistration().finally(() => {
+    inFlightRegistrations.delete(flightKey);
+  });
+  inFlightRegistrations.set(flightKey, promise);
+  return promise;
 };
 
 export const unregisterPushNotifications = async (opts: {
@@ -206,30 +548,45 @@ export const unregisterPushNotifications = async (opts: {
   fetchFn?: typeof fetch;
   storageGet?: (key: string) => Promise<string | null>;
   storageRemove?: (key: string) => Promise<void>;
+  timeoutMs?: number;
 }): Promise<void> => {
+  // Invalidate any in-flight registration immediately on sign-out.
+  sessionEpoch += 1;
+  activeUid = null;
+  tokenSeqByUid.clear();
+
   const cleanWorker = opts.workerUrl.trim().replace(/\/+$/, '');
   const fetchFn = opts.fetchFn ?? fetch;
   const storageGet = opts.storageGet ?? ((k) => AsyncStorage.getItem(k));
   const storageRemove = opts.storageRemove ?? ((k) => AsyncStorage.removeItem(k));
+  const timeoutMs = opts.timeoutMs ?? REGISTER_TIMEOUT_MS;
   try {
     const raw = await storageGet(REGISTRATION_CACHE_KEY);
     const cached = raw ? (JSON.parse(raw) as Partial<CachedRegistration>) : null;
     if (cached?.token && cleanWorker) {
       const idToken = await opts.getIdToken().catch(() => null);
       if (idToken) {
-        await fetchFn(`${cleanWorker}/devices/unregister`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            'Content-Type': 'application/json',
+        await fetchWithTimeout(
+          fetchFn,
+          `${cleanWorker}/devices/unregister`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ token: cached.token }),
           },
-          body: JSON.stringify({ token: cached.token }),
-        }).catch(() => undefined);
+          timeoutMs,
+        ).catch(() => undefined);
       }
     }
   } catch {
     // Best-effort cleanup on sign-out.
   } finally {
-    await storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined);
+    await Promise.all([
+      storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined),
+      storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined),
+    ]);
   }
 };
