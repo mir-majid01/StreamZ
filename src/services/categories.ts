@@ -1,3 +1,4 @@
+import { FEATURES } from '@/src/config/features';
 import { TMDBService } from '@/src/services/TMDBService';
 import type { MediaItem, Movie, TVShow } from '@/src/types';
 
@@ -139,6 +140,7 @@ export const fetchCategoryPage = async (
       );
     }
     case 'animeHentai': {
+      if (!FEATURES.adultVault) return [];
       const [movies, shows] = await Promise.all([
         TMDBService.discoverAnimeMovies(page, true),
         TMDBService.discoverAnimeTV(page, true),

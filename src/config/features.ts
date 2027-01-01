@@ -14,4 +14,8 @@ export const FEATURES = {
   // A missing/unreachable policy is non-blocking, so enabling the path is safe before the first
   // release document is published; the verified installer still refuses files without a policy.
   updateChecker: true,
+  // DEF-05: third-party scraper-backed Adult Vault is disabled pending a
+  // documented rights, age-assurance, content-safety, and takedown review.
+  // Keep @StreamZorg announcements separate and unaffected.
+  adultVault: false,
 } as const;

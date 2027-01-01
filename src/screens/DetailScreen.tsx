@@ -137,6 +137,7 @@ import { partyContentFromItem } from '@/src/party/content';
 import { useWatchParty } from '@/src/hooks/useWatchParty';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 import { BRAND } from '@/src/config/brand';
+import { FEATURES } from '@/src/config/features';
 import {
   computeAbsoluteEpisode,
   resolveAnimeIdentity,
@@ -532,6 +533,12 @@ export const DetailScreen = ({
       // Resolve through the adult catalog by title instead; on refusal stay
       // on this screen with a notice rather than playing something wrong.
       if (privateVault) {
+        if (!FEATURES.adultVault) {
+          setAdultNotice(
+            'Adult Vault is currently disabled pending review.',
+          );
+          return;
+        }
         if (offlineMode === 'downloads-only') {
           setAdultNotice(
             'Downloads only mode is on. Switch Offline playback in Settings or Downloads to stream this title.',

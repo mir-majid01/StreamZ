@@ -12,6 +12,16 @@
 
 import * as React from 'react';
 
+jest.mock('@/src/config/features', () => ({
+  FEATURES: {
+    liveTv: true,
+    watchParty: false,
+    tvLayout: false,
+    updateChecker: true,
+    adultVault: true,
+  },
+}));
+
 jest.mock('@react-native-async-storage/async-storage', () => ({
   __esModule: true,
   default: {

@@ -19,6 +19,7 @@ import {
   validateVipAccess,
 } from '@/src/firebase/vip/api';
 import { fetchCategoryPage } from '@/src/services/categories';
+import { FEATURES } from '@/src/config/features';
 import { TMDBService } from '@/src/services/TMDBService';
 import { useDebounce } from '@/src/hooks/useDebounce';
 import { useDeviceKind } from '@/src/hooks/useDeviceKind';
@@ -71,6 +72,12 @@ export const ViewMoreScreen = ({
   useEffect(() => {
     if (!isHentaiCatalog) {
       setAccessGranted(true);
+      return;
+    }
+    if (!FEATURES.adultVault) {
+      setAccessGranted(false);
+      setLoading(false);
+      navigation.goBack();
       return;
     }
     let cancelled = false;
@@ -233,6 +240,18 @@ export const ViewMoreScreen = ({
     [cardWidth, openDetail],
   );
 
+  if (isHentaiCatalog && !FEATURES.adultVault) {
+    return (
+      <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
+        <Center className="flex-1 px-6">
+          <Text className="text-foreground">
+            Adult Vault is disabled pending review.
+          </Text>
+        </Center>
+      </Box>
+    );
+  }
+
   return (
     <Box className="flex-1 bg-background" style={{ paddingTop: insets.top }}>
       <HStack
@@ -360,18 +379,20 @@ export const ViewMoreScreen = ({
         />
       )}
 
-      <VipUnlockModal
-        visible={vipModalOpen}
-        initialMessage={vipModalNotice}
-        onClose={() => setVipModalOpen(false)}
-        onUnlocked={() => {
-          setVipModalOpen(false);
-          navigation.push('ViewMore', {
-            title: 'Hentai Anime (18+)',
-            query: { kind: 'animeHentai' },
-          });
-        }}
-      />
+      {FEATURES.adultVault ? (
+        <VipUnlockModal
+          visible={vipModalOpen}
+          initialMessage={vipModalNotice}
+          onClose={() => setVipModalOpen(false)}
+          onUnlocked={() => {
+            setVipModalOpen(false);
+            navigation.push('ViewMore', {
+              title: 'Hentai Anime (18+)',
+              query: { kind: 'animeHentai' },
+            });
+          }}
+        />
+      ) : null}
     </Box>
   );
 };

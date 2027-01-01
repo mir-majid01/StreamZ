@@ -20,6 +20,7 @@ import { DownloadsScreen } from '@/src/screens/DownloadsScreen';
 import { DetailScreen } from '@/src/screens/DetailScreen';
 import { AdultVaultScreen } from '@/src/screens/AdultVaultScreen';
 import { VipDetailScreen } from '@/src/screens/VipDetailScreen';
+import { FEATURES } from '@/src/config/features';
 import { PlayerScreen } from '@/src/screens/PlayerScreen';
 import { LivePlayerScreen } from '@/src/screens/LivePlayerScreen';
 import { ViewMoreScreen } from '@/src/screens/ViewMoreScreen';
@@ -266,12 +267,16 @@ export const AppNavigator = () => {
         <Stack.Screen name="FinishedMovies" component={FinishedMoviesScreen} />
         <Stack.Screen name="WatchHistory" component={HistoryScreen} />
         <Stack.Screen name="MyList" component={MyListScreen} />
-        <Stack.Screen name="AdultVault" component={AdultVaultScreen} />
-        <Stack.Screen
-          name="VipDetail"
-          component={VipDetailScreen}
-          options={{ orientation: 'portrait' }}
-        />
+        {FEATURES.adultVault ? (
+          <Stack.Screen name="AdultVault" component={AdultVaultScreen} />
+        ) : null}
+        {FEATURES.adultVault ? (
+          <Stack.Screen
+            name="VipDetail"
+            component={VipDetailScreen}
+            options={{ orientation: 'portrait' }}
+          />
+        ) : null}
         <Stack.Screen name="JoinParty" component={JoinPartyScreen} />
         <Stack.Screen
           name="Player"

@@ -95,6 +95,7 @@ import {
 } from '@/src/services/VipExtraSourcesService';
 import { FONT, RADIUS } from '@/src/theme/tokens';
 import { formatVipBytes, formatVipViews } from '@/src/utils/vipMedia';
+import { FEATURES } from '@/src/config/features';
 import type { RootStackScreenProps } from '@/src/navigation/types';
 
 type VaultTab =
@@ -145,7 +146,49 @@ const isRequestCanceledError = (err: unknown): boolean => {
   );
 };
 
-export const AdultVaultScreen = ({
+export const AdultVaultScreen = (props: RootStackScreenProps<'AdultVault'>) => {
+  if (!FEATURES.adultVault) {
+    return (
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: '#0A0A0F',
+          alignItems: 'center',
+          justifyContent: 'center',
+          paddingHorizontal: 28,
+        }}
+      >
+        <Text size="lg" bold className="text-white">
+          Adult Vault is disabled
+        </Text>
+        <Text
+          size="sm"
+          style={{ color: '#9CA3AF', textAlign: 'center', marginTop: 10 }}
+        >
+          This section is unavailable pending rights, age-assurance, and
+          content-safety review.
+        </Text>
+        <Pressable
+          onPress={() => props.navigation.goBack()}
+          style={{
+            marginTop: 20,
+            paddingHorizontal: 18,
+            paddingVertical: 10,
+            borderRadius: 999,
+            backgroundColor: '#1F1F29',
+          }}
+        >
+          <Text size="sm" bold className="text-white">
+            Go back
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+  return <AdultVaultScreenInner {...props} />;
+};
+
+const AdultVaultScreenInner = ({
   navigation,
 }: RootStackScreenProps<'AdultVault'>) => {
   const insets = useSafeAreaInsets();

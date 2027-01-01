@@ -63,6 +63,7 @@ import { ConfirmDialog } from '@/src/components/ConfirmDialog';
 import { DeleteAccountModal } from '@/src/components/DeleteAccountModal';
 import { useServers } from '@/src/hooks/useServers';
 import { UPDATE_CONFIG, WATCH_PARTY_CONFIG } from '@/src/config/env';
+import { FEATURES } from '@/src/config/features';
 import { BRAND } from '@/src/config/brand';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
 import { useSubtitleSettings } from '@/src/hooks/useSubtitleSettings';
@@ -166,6 +167,7 @@ export const SettingsScreen = () => {
   const checkingVipRef = useRef(false);
 
   const handleOpenVipVault = useCallback(async () => {
+    if (!FEATURES.adultVault) return;
     if (checkingVipRef.current) return;
     checkingVipRef.current = true;
     try {
@@ -586,7 +588,9 @@ export const SettingsScreen = () => {
         <RiseIn delay={nextDelay()} reduced={reduced} distance={14} duration={600}>
           <Pressable
             delayLongPress={850}
-            onLongPress={() => void handleOpenVipVault()}
+            onLongPress={
+              FEATURES.adultVault ? () => void handleOpenVipVault() : undefined
+            }
             style={styles.footer}
           >
             <View style={styles.footerMark}>
@@ -599,15 +603,17 @@ export const SettingsScreen = () => {
         </RiseIn>
       </ScrollView>
 
-      <VipUnlockModal
-        visible={vipModalOpen}
-        initialMessage={vipModalNotice}
-        onClose={() => setVipModalOpen(false)}
-        onUnlocked={() => {
-          setVipModalOpen(false);
-          navigation.navigate('AdultVault');
-        }}
-      />
+      {FEATURES.adultVault ? (
+        <VipUnlockModal
+          visible={vipModalOpen}
+          initialMessage={vipModalNotice}
+          onClose={() => setVipModalOpen(false)}
+          onUnlocked={() => {
+            setVipModalOpen(false);
+            navigation.navigate('AdultVault');
+          }}
+        />
+      ) : null}
 
       {UPDATE_CONFIG.enabled ? (
         <UpdateModal
