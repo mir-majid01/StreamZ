@@ -339,13 +339,12 @@ export default {
       const token = body.token;
       try {
         const accessToken = await getGoogleAccessToken(env);
-        const topics: NotificationTopic[] = ['streamz-users'];
+        // Without a server-side token-ownership mapping, restrict unregister to the
+        // caller's own user-<uid> topic so no caller can remove another user's token
+        // from streamz-users or ADMIN_TOPICS.
+        const topics: NotificationTopic[] = [];
         if (/^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
-          topics.unshift(`user-${caller.uid}`);
-        }
-        // Trust only the role claim verified by verifyFirebaseIdToken, never request body fields.
-        if (caller.role === 'admin' || caller.role === 'manager') {
-          topics.push(...ADMIN_TOPICS);
+          topics.push(`user-${caller.uid}`);
         }
         const settled = await Promise.allSettled(
           topics.map((topic) =>

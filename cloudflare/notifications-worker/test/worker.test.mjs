@@ -2433,7 +2433,7 @@ test('mangaRelay allows only verified CDN images, falls back from MangaDex to Ma
   assert.equal(rescued.chapters[0].id, 'mp:chapters/1-10001000/berserk-chapter-1');
 });
 
-test('POST /devices/unregister removes user-<uid>, streamz-users, and role-gated ADMIN_TOPICS with safe partial-failure handling', async () => {
+test('POST /devices/unregister restricts removal to user-<uid> only with safe error handling', async () => {
   resetGoogleTokenCachesForTest();
   const originalFetch = globalThis.fetch;
   const originalConsoleError = console.error;
@@ -2526,84 +2526,77 @@ test('POST /devices/unregister removes user-<uid>, streamz-users, and role-gated
     assert.equal(oauthCalls, 0);
     assert.equal(fcmDeletes.length, 0);
 
-    // 2. Regular user: ignores client-supplied role/topic claims, removes user-<uid> + streamz-users
+    // 2. Regular user: cannot unsubscribe streamz-users or admin topics; forged body fields ignored
     const regRes = await callUnregister(userJwt, {
       token: testToken,
       role: 'admin',
       topic: 'keys-stock',
-      topics: ['keys-stock', 'expirations', 'abuse-signals'],
+      topics: ['streamz-users', 'keys-stock', 'expirations', 'abuse-signals'],
     });
     assert.equal(regRes.status, 200);
     assert.deepEqual(await regRes.json(), { ok: true });
-    assert.deepEqual(extractTopics().sort(), ['streamz-users', 'user-uid-regular-1']);
+    assert.deepEqual(extractTopics(), ['user-uid-regular-1']);
     assert.ok(fcmDeletes[0].url.includes(encodeURIComponent(testToken)));
 
-    // 3. Unusual uid still unsubscribes streamz-users without emitting malformed user topic
+    // 3. Unusual uid emits no malformed user topic and does not touch streamz-users
     fcmDeletes.length = 0;
     const weirdUidJwt = makeIdToken({ sub: 'bad uid!', role: 'user' });
     const weirdRes = await callUnregister(weirdUidJwt, { token: testToken });
     assert.equal(weirdRes.status, 200);
     assert.deepEqual(await weirdRes.json(), { ok: true });
-    assert.deepEqual(extractTopics(), ['streamz-users']);
+    assert.deepEqual(extractTopics(), []);
 
-    // 4. Verified admin role removes user-<uid>, streamz-users, and all ADMIN_TOPICS
+    // 4. Verified admin role still only unsubscribes its own user-<uid> (no global or admin topics)
     fcmDeletes.length = 0;
     const adminJwt = makeIdToken({ sub: 'uid-admin-1', role: 'admin' });
-    const adminRes = await callUnregister(adminJwt, { token: testToken });
+    const adminRes = await callUnregister(adminJwt, {
+      token: testToken,
+      topic: 'streamz-users',
+      topics: ['streamz-users', 'keys-stock', 'expirations', 'abuse-signals'],
+    });
     assert.equal(adminRes.status, 200);
     assert.deepEqual(await adminRes.json(), { ok: true });
-    assert.deepEqual(extractTopics().sort(), [
-      'abuse-signals',
-      'expirations',
-      'keys-stock',
-      'streamz-users',
-      'user-uid-admin-1',
-    ]);
+    assert.deepEqual(extractTopics(), ['user-uid-admin-1']);
 
-    // 5. Verified manager role also removes all ADMIN_TOPICS
+    // 5. Verified manager role still only unsubscribes its own user-<uid>
     fcmDeletes.length = 0;
     const managerJwt = makeIdToken({ sub: 'uid-mgr-1', role: 'manager' });
     const managerRes = await callUnregister(managerJwt, { token: testToken });
     assert.equal(managerRes.status, 200);
     assert.deepEqual(await managerRes.json(), { ok: true });
-    assert.deepEqual(extractTopics().sort(), [
-      'abuse-signals',
-      'expirations',
-      'keys-stock',
-      'streamz-users',
-      'user-uid-mgr-1',
-    ]);
+    assert.deepEqual(extractTopics(), ['user-uid-mgr-1']);
 
-    // 6. Partial failure: attempts every topic via allSettled, returns 502, logs sanitized lines only
+    // 6. FCM HTTP failure returns 502 with sanitized log (no token, uid, or raw upstream text)
     fcmDeletes.length = 0;
     loggedLines.length = 0;
-    failTopics = new Map([
-      ['streamz-users', 500],
-      ['expirations', 'throw'],
-      ['user-uid-admin-1', 403],
-    ]);
-    const partialRes = await callUnregister(adminJwt, { token: testToken });
-    assert.equal(partialRes.status, 502);
-    const partialBody = await partialRes.json();
-    assert.deepEqual(partialBody, { error: 'Topic unregistration failed' });
-    assert.deepEqual(extractTopics().sort(), [
-      'abuse-signals',
-      'expirations',
-      'keys-stock',
-      'streamz-users',
-      'user-uid-admin-1',
-    ]);
-    const combinedLogs = loggedLines.join('\n');
-    assert.match(combinedLogs, /topic=user-topic status=403/);
-    assert.match(combinedLogs, /topic=streamz-users status=500/);
-    assert.match(combinedLogs, /topic=expirations status=unknown/);
-    assert.equal(combinedLogs.includes(testToken), false);
-    assert.equal(combinedLogs.includes('uid-admin-1'), false);
-    assert.equal(combinedLogs.includes('SENSITIVE_FCM_BODY_MARKER'), false);
-    assert.equal(combinedLogs.includes('SENSITIVE_NET_MARKER'), false);
-    assert.equal(JSON.stringify(partialBody).includes(testToken), false);
+    failTopics = new Map([['user-uid-admin-1', 403]]);
+    const fcmErrRes = await callUnregister(adminJwt, { token: testToken });
+    assert.equal(fcmErrRes.status, 502);
+    const fcmErrBody = await fcmErrRes.json();
+    assert.deepEqual(fcmErrBody, { error: 'Topic unregistration failed' });
+    assert.deepEqual(extractTopics(), ['user-uid-admin-1']);
+    const fcmLogs = loggedLines.join('\n');
+    assert.match(fcmLogs, /topic=user-topic status=403/);
+    assert.equal(fcmLogs.includes(testToken), false);
+    assert.equal(fcmLogs.includes('uid-admin-1'), false);
+    assert.equal(fcmLogs.includes('SENSITIVE_FCM_BODY_MARKER'), false);
+    assert.equal(JSON.stringify(fcmErrBody).includes(testToken), false);
 
-    // 7. OAuth setup failure returns sanitized 502 without leaking upstream text
+    // 7. Thrown network error returns 502 with status=unknown and sanitized log
+    fcmDeletes.length = 0;
+    loggedLines.length = 0;
+    failTopics = new Map([['user-uid-admin-1', 'throw']]);
+    const netErrRes = await callUnregister(adminJwt, { token: testToken });
+    assert.equal(netErrRes.status, 502);
+    assert.deepEqual(await netErrRes.json(), { error: 'Topic unregistration failed' });
+    assert.deepEqual(extractTopics(), ['user-uid-admin-1']);
+    const netLogs = loggedLines.join('\n');
+    assert.match(netLogs, /topic=user-topic status=unknown/);
+    assert.equal(netLogs.includes(testToken), false);
+    assert.equal(netLogs.includes('uid-admin-1'), false);
+    assert.equal(netLogs.includes('SENSITIVE_NET_MARKER'), false);
+
+    // 8. OAuth setup failure returns sanitized 502 without leaking upstream text
     resetGoogleTokenCachesForTest();
     fcmDeletes.length = 0;
     loggedLines.length = 0;
