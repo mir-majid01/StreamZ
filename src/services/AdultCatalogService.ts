@@ -633,8 +633,6 @@ async function fetchEpornerSearchPage(
         views?: number;
         rate?: string;
         added?: unknown;
-        votes?: unknown;
-        ratings?: unknown;
         length_sec?: number;
         length_min?: string;
         embed?: string;
@@ -667,9 +665,8 @@ async function fetchEpornerSearchPage(
         ? v.rate.trim()
         : '';
       const publishedAt = includeRankingMeta ? parseGenuineTimestampMs(v.added, nowMs) : undefined;
-      const ratingCount = includeRankingMeta
-        ? parsePositiveCount(v.votes ?? v.ratings)
-        : undefined;
+      // Do not parse Eporner `votes`/`ratings` as `ratingCount` until authoritative
+      // API documentation or live payload evidence establishes their exact semantics.
       items.push({
         id,
         title,
@@ -682,7 +679,6 @@ async function fetchEpornerSearchPage(
         embedUrl,
         source: 'eporner',
         ...(publishedAt !== undefined ? { publishedAt } : {}),
-        ...(ratingCount !== undefined ? { ratingCount } : {}),
       });
     }
     return {
@@ -751,7 +747,6 @@ async function fetchRedTubeSearchPage(
           duration?: string;
           views?: number;
           rating?: string;
-          ratings?: unknown;
           publish_date?: unknown;
           thumb?: string;
           default_thumb?: string;
@@ -784,7 +779,8 @@ async function fetchRedTubeSearchPage(
       const publishedAt = includeRankingMeta
         ? parseGenuineTimestampMs(v.publish_date, nowMs)
         : undefined;
-      const ratingCount = includeRankingMeta ? parsePositiveCount(v.ratings) : undefined;
+      // Do not parse RedTube `ratings` as `ratingCount` until authoritative API
+      // documentation or live payload evidence establishes whether it is a vote count.
       items.push({
         id: `rt:${rawId}`,
         title,
@@ -797,7 +793,6 @@ async function fetchRedTubeSearchPage(
         embedUrl: safeHttpsUrl(v.embed_url) ?? `https://embed.redtube.com/?id=${rawId}`,
         source: 'redtube',
         ...(publishedAt !== undefined ? { publishedAt } : {}),
-        ...(ratingCount !== undefined ? { ratingCount } : {}),
       });
     }
     return {
@@ -847,10 +842,16 @@ const STUDIO_PATTERNS = ADULT_PROVIDERS.map((p) => ({
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
 const parsePositiveCount = (raw: unknown): number | undefined => {
-  if (raw == null || raw === '') return undefined;
-  const n = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Math.floor(n);
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : undefined;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+  return undefined;
 };
 
 const parseGenuineTimestampMs = (raw: unknown, nowMs: number): number | undefined => {
@@ -949,9 +950,15 @@ const compareCandidateFallback = (a: MixedRankCandidate, b: MixedRankCandidate):
  *   `ratingCount` when present (`n / (n + 25)`), or a conservative view-scaled
  *   confidence cap (`<= 0.35`, `0` when views are missing) so isolated ratings
  *   never dominate.
- * - Uses exponential recency decay (90-day half-life) only when at least one
- *   item carries a genuine `publishedAt` timestamp; otherwise weights are
- *   renormalized over popularity + rating without inventing dates.
+ * - Computes `baseScore = sum(validWeight * validScore) / sum(validWeight)` per
+ *   item: popularity (0.45; 0 when views are absent/non-positive so zero-view
+ *   items never leapfrog popular videos) and rating (0.35; neutral Bayesian
+ *   prior 0.5 when unrated/malformed so unrated videos cannot beat equally-
+ *   popular well-rated videos) are always active, while recency (0.20, 90-day
+ *   half-life) is included ONLY when that item carries a genuine valid
+ *   `publishedAt` timestamp. Missing or invalid timestamps are excluded from
+ *   that item's weight denominator (never penalized as old content) while
+ *   popularity and rating keep their exact 0.45:0.35 ratio.
  * - Applies greedy MMR-style diversity penalties against recently placed items
  *   for repeated sources (when multiple exist), title prefixes/tokens, studio
  *   mentions from title/tags, and tag overlap.
@@ -978,7 +985,6 @@ export function rankMixedAdultVideos(
   // popular items while keeping different providers on comparable [0, 1] scales.
   const sourceStats = new Map<string, { maxLog: number; validCount: number }>();
   const distinctSources = new Set<string>();
-  let hasAnyTimestamp = false;
   for (const item of unique) {
     const sourceKey = item.source ?? '__unknown__';
     if (item.source) distinctSources.add(item.source);
@@ -993,18 +999,7 @@ export function rankMixedAdultVideos(
         prev.validCount += 1;
       }
     }
-    if (parseGenuineTimestampMs(item.publishedAt, nowMs) !== undefined) {
-      hasAnyTimestamp = true;
-    }
   }
-
-  const wPop = hasAnyTimestamp
-    ? BASE_W_POPULARITY
-    : BASE_W_POPULARITY / (BASE_W_POPULARITY + BASE_W_RATING);
-  const wRating = hasAnyTimestamp
-    ? BASE_W_RATING
-    : BASE_W_RATING / (BASE_W_POPULARITY + BASE_W_RATING);
-  const wRecency = hasAnyTimestamp ? BASE_W_RECENCY : 0;
 
   const remaining: MixedRankCandidate[] = unique.map((item) => {
     const sourceKey = item.source ?? '__unknown__';
@@ -1032,13 +1027,19 @@ export function rankMixedAdultVideos(
       ratingScore = confidence * ratingNorm + (1 - confidence) * 0.5;
     }
 
-    const ts = hasAnyTimestamp ? parseGenuineTimestampMs(item.publishedAt, nowMs) : undefined;
+    const ts = parseGenuineTimestampMs(item.publishedAt, nowMs);
     const recencyScore =
       ts !== undefined
         ? Math.exp((-Math.LN2 * Math.max(0, (nowMs - ts) / DAY_MS)) / RECENCY_HALF_LIFE_DAYS)
         : 0;
 
-    const baseScore = wPop * popScore + wRating * ratingScore + wRecency * recencyScore;
+    let weightedSum = BASE_W_POPULARITY * popScore + BASE_W_RATING * ratingScore;
+    let weightTotal = BASE_W_POPULARITY + BASE_W_RATING;
+    if (ts !== undefined) {
+      weightedSum += BASE_W_RECENCY * recencyScore;
+      weightTotal += BASE_W_RECENCY;
+    }
+    const baseScore = weightedSum / weightTotal;
     const tokens = tokenizeForDiversity(item.title ?? '');
     const titlePrefix = tokens.length >= 2 ? `${tokens[0]} ${tokens[1]}` : '';
     const tagSet = new Set(

@@ -111,7 +111,7 @@ describe('rankMixedAdultVideos', () => {
     expect(ranked.find((i) => i.id === 'nan-views')?.publishedAt).toBeNaN();
   });
 
-  it('applies recency only when genuine timestamps exist', () => {
+  it('renormalizes per-item weights so missing or invalid timestamps stay neutral (never penalized as old)', () => {
     const noTimestamps = [
       makeItem({ id: 'a', views: 10_000, rating: '4.0', title: 'First Item' }),
       makeItem({ id: 'b', views: 10_000, rating: '4.0', title: 'Second Item' }),
@@ -126,7 +126,50 @@ describe('rankMixedAdultVideos', () => {
       makeItem({ id: 'undated', views: 10_000, rating: '4.0', title: 'No Date Clip' }),
       makeItem({ id: 'fresh', views: 10_000, rating: '4.0', publishedAt: NOW_MS - 3 * DAY_MS, title: 'Fresh Clip' }),
     ];
-    expect(rankMixedAdultVideos(withTimestamps, { nowMs: NOW_MS })[0].id).toBe('fresh');
+    // Missing timestamp sits strictly between genuinely fresh and genuinely old items
+    expect(rankMixedAdultVideos(withTimestamps, { nowMs: NOW_MS }).map((i) => i.id)).toEqual([
+      'fresh',
+      'undated',
+      'old',
+    ]);
+
+    // Invalid timestamp behaves identically to missing timestamp (falls through to ID tie-breaker)
+    const invalidVsMissing = [
+      makeItem({ id: 'z-missing', views: 10_000, rating: '4.0', title: 'Missing Date' }),
+      makeItem({ id: 'a-invalid', views: 10_000, rating: '4.0', publishedAt: Date.UTC(1995, 0, 1), title: 'Invalid Date' }),
+    ];
+    expect(rankMixedAdultVideos(invalidVsMissing, { nowMs: NOW_MS }).map((i) => i.id)).toEqual([
+      'a-invalid',
+      'z-missing',
+    ]);
+
+    // A zero-view unrated fresh item must not hijack #1 over an established popular video
+    const zeroViewFreshVsPopular = [
+      makeItem({ id: 'zero-fresh', views: 0, rating: '', publishedAt: NOW_MS - DAY_MS, title: 'Zero Fresh' }),
+      makeItem({ id: 'pop-mid', views: 20_000, rating: '4.2', title: 'Popular Mid' }),
+      makeItem({ id: 'pop-top', views: 200_000, rating: '4.5', title: 'Popular Top' }),
+    ];
+    expect(rankMixedAdultVideos(zeroViewFreshVsPopular, { nowMs: NOW_MS }).map((i) => i.id)).toEqual([
+      'pop-top',
+      'pop-mid',
+      'zero-fresh',
+    ]);
+  });
+
+  it('ignores malformed ratingCount values and falls back conservatively without fabricating counts', () => {
+    const items = [
+      makeItem({ id: 'bool-count', views: 10_000, rating: '5.0', ratingCount: true as any, title: 'Bool Count' }),
+      makeItem({ id: 'arr-count', views: 10_000, rating: '5.0', ratingCount: [500] as any, title: 'Arr Count' }),
+      makeItem({ id: 'float-count', views: 10_000, rating: '5.0', ratingCount: 120.5, title: 'Float Count' }),
+      makeItem({ id: 'str-count', views: 10_000, rating: '5.0', ratingCount: '500' as any, title: 'Str Count' }),
+      makeItem({ id: 'real-count', views: 10_000, rating: '4.5', ratingCount: 250, title: 'Verified Count' }),
+    ];
+    // Verified integer count outranks malformed 5.0 counts; valid numeric string '500' also parses cleanly
+    const ranked = rankMixedAdultVideos(items, { nowMs: NOW_MS }).map((i) => i.id);
+    expect(ranked[0]).toBe('str-count');
+    expect(ranked[1]).toBe('real-count');
+    // The three malformed counts tie on identical conservative fallback -> sorted lexicographically by id
+    expect(ranked.slice(2)).toEqual(['arr-count', 'bool-count', 'float-count']);
   });
 
   it('reduces consecutive duplicate titles, studios, tags, and deduplicates IDs', () => {
@@ -257,11 +300,45 @@ describe('fetchAdultVideos Mixed vs non-Mixed behavior', () => {
     expect(res.page).toBe(2);
     expect(res.totalPages).toBe(9);
     expect(res.items.map((i) => i.id)).toEqual(['ep-top', 'ep-mid', 'ep-low']);
-    // Invalid date omitted; genuine date & vote count preserved
+    // Invalid date omitted; unverified Eporner `votes` must NOT be trusted as ratingCount
     expect(res.items[0].publishedAt).toBeUndefined();
-    expect(res.items[0].ratingCount).toBe(120);
+    expect(res.items[0].ratingCount).toBeUndefined();
     expect(res.items[1].rating).toBe('');
     expect(res.items[2].publishedAt).toBe(Date.UTC(2025, 0, 1, 0, 0, 0));
+  });
+
+  it('does not treat unverified RedTube `ratings` field as ratingCount in Mixed fallback', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('api.redtube.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            count: 20,
+            videos: [
+              {
+                video: {
+                  video_id: '77',
+                  title: 'RedTube Item',
+                  duration: '5:00',
+                  views: 15_000,
+                  rating: '86',
+                  ratings: 999,
+                  publish_date: '2026-12-20 00:00:00',
+                  default_thumb: 'https://cdn.example.com/rt.jpg',
+                  embed_url: 'https://embed.redtube.com/?id=77',
+                },
+              },
+            ],
+          }),
+        } as unknown as Response;
+      }
+      return makeEpornerResponse([], 1);
+    }) as unknown as typeof fetch;
+
+    const res = await fetchAdultVideos({ categoryQuery: '__mixed__', page: 1 });
+    expect(res.items[0].id).toBe('rt:77');
+    expect(res.items[0].ratingCount).toBeUndefined();
+    expect(res.items[0].publishedAt).toBe(Date.UTC(2026, 11, 20, 0, 0, 0));
   });
 
   it('leaves non-Mixed category ordering and fields completely unchanged', async () => {
