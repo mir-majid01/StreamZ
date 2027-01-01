@@ -4,6 +4,7 @@ import type { ContinueWatchingEntry } from '@/src/hooks/useContinueWatching';
 import type { WatchHistoryEntry } from '@/src/hooks/useWatchHistory';
 import type { FinishedMovieEntry } from '@/src/hooks/useFinishedMovies';
 import type { DownloadJob } from '@/src/services/DownloadService';
+import { sanitizeUntrustedText } from '@/src/utils/aiPolicy';
 
 export interface AiAppContext {
   timezone: string;
@@ -36,14 +37,7 @@ export const STREAMZ_APP_GUIDE = [
 ].join('\n');
 
 const sanitizeField = (raw: string, max = 90): string =>
-  raw
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/<\/?(?:app_context|untrusted_source)>/gi, '')
-    .replace(/ignore (?:all |previous |above )?instructions/gi, '[filtered]')
-    .replace(/system\s*:/gi, '[filtered]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, max);
+  sanitizeUntrustedText(raw, max);
 
 export function resolveDeviceTimezone(): string {
   try {
@@ -252,10 +246,10 @@ export function needsExternalResearch(query: string, hasImage: boolean): boolean
   if (q.length <= 32 && /^(?:hi|hello|hey|yo|thanks|thank you|ok|okay|bye|good morning|good night|who are you|what can you do)[!.? ]*$/.test(q)) {
     return false;
   }
-  if (/\b(?:what(?:'s| is) (?:the )?(?:date|time|day|today)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync)\b/.test(q)) {
+  if (/\b(?:what(?:'s| is)? (?:the )?(?:date|time|day|today)(?:\s+is\s+it|\s+today|[?.! ]*$)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync)\b/.test(q)) {
     return false;
   }
-  // Trigger research for any title/topic lookup (even 1-2 word titles like "Reacher" or "Dune 3").
+  // Trigger live research for any entertainment title, person, OTT, anime, awards, or release query.
   return true;
 }
 

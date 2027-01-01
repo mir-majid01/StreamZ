@@ -146,7 +146,15 @@ const runWithScript = async (
   }
 };
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { resetAiQuotaForTest } from '@/src/utils/aiQuota';
+
 describe('shared AI endpoint connection retry', () => {
+  beforeEach(async () => {
+    resetAiQuotaForTest();
+    await AsyncStorage.removeItem('streamz.aiQuota.v1.u-retry-1');
+  });
+
   it('does not retry a 429 — the Worker rate limiter error is surfaced as-is', async () => {
     let calls = 0;
     const mockFetch = jest.fn(async () => {

@@ -20,9 +20,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ArrowLeft,
-  Brain,
-  Check,
-  ChevronDown,
   Cpu,
   Edit3,
   ExternalLink,
@@ -31,10 +28,10 @@ import {
   KeyRound,
   MessageSquarePlus,
   Play,
-  RefreshCw,
   RotateCcw,
   Send,
   Share2,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -48,23 +45,27 @@ import { AiResearchIndicator } from '@/src/components/ai/AiResearchIndicator';
 import {
   AiServiceError,
   clearPersonalNvidiaApiKey,
-  DEFAULT_AI_PREFS,
-  fetchLiveNvidiaModels,
-  getAiPreferences,
   getSavedNvidiaApiKey,
   getSharedAiStatus,
   isValidNvidiaKeyFormat,
-  isVisionModel,
   NVIDIA_MODELS,
-  saveAiPreferences,
   saveNvidiaApiKey,
   streamMovieAi,
-  type AiPreferences,
-  type NvidiaModelOption,
-  type ReasoningEffort,
   type ResearchStageEvent,
 } from '@/src/services/MovieAiService';
 import { pickDeviceImageAsDataUrl } from '@/src/utils/aiImagePicker';
+import {
+  inspectAndSanitizeUserPrompt,
+  PROMPT_INJECTION_REFUSAL,
+  selectAutoAiPlan,
+  type AutoAiPlan,
+} from '@/src/utils/aiPolicy';
+import {
+  AI_DAILY_REQUEST_LIMIT,
+  getAiQuotaStatus,
+  type AiQuotaStatus,
+} from '@/src/utils/aiQuota';
+import { currentUserUid } from '@/src/firebase/init';
 import {
   createAiConversation,
   createMessageId,
@@ -102,14 +103,6 @@ const SUGGESTIONS = [
   'Recommend something based on my Watchlist & history',
   'What is today’s date and what releases are coming soon?',
   'How do I switch Hindi dub or use Downloads only mode?',
-];
-
-const EFFORT_OPTIONS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MAX_TOKEN_OPTIONS: Array<1024 | 2048 | 4096> = [1024, 2048, 4096];
-const TEMP_OPTIONS = [
-  { label: 'Precise', value: 0.2 },
-  { label: 'Balanced', value: 0.6 },
-  { label: 'Creative', value: 0.9 },
 ];
 
 const WELCOME_MESSAGE: StoredAiMessage = {
@@ -175,11 +168,17 @@ export const AiAssistantScreen = ({
   const [liveStages, setLiveStages] = useState<ResearchStageEvent[]>([]);
   const [stagesExpanded, setStagesExpanded] = useState(false);
 
-  // Keys, models & thinking config.
-  const [prefs, setPrefs] = useState<AiPreferences>(DEFAULT_AI_PREFS);
-  const [models, setModels] = useState<NvidiaModelOption[]>(NVIDIA_MODELS);
-  const [refreshingModels, setRefreshingModels] = useState(false);
-  const [configModalOpen, setConfigModalOpen] = useState(false);
+  // Keys, automatic routing & request quota (not user-configurable).
+  const [lastPlan, setLastPlan] = useState<AutoAiPlan | null>(null);
+  const [quotaStatus, setQuotaStatus] = useState<AiQuotaStatus>({
+    dailyUsed: 0,
+    dailyLimit: AI_DAILY_REQUEST_LIMIT,
+    dailyRemaining: AI_DAILY_REQUEST_LIMIT,
+    minuteUsed: 0,
+    minuteLimit: 6,
+    minuteRemaining: 6,
+    dayKey: '',
+  });
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [keyError, setKeyError] = useState<string | null>(null);
@@ -195,17 +194,22 @@ export const AiAssistantScreen = ({
   const [renameTarget, setRenameTarget] = useState<AiConversationSummary | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
+  const refreshQuota = useCallback(async () => {
+    const status = await getAiQuotaStatus(currentUserUid() || 'anon');
+    setQuotaStatus(status);
+  }, []);
+
   useEffect(() => {
     void Promise.all([
       getSavedNvidiaApiKey(),
-      getAiPreferences(),
       getSharedAiStatus(),
       fetchTrendingContextSummary(),
-    ]).then(([k, savedPrefs, shared, trending]) => {
+      getAiQuotaStatus(currentUserUid() || 'anon'),
+    ]).then(([k, shared, trending, quota]) => {
       setHasPersonalKey(Boolean(k));
-      setPrefs(savedPrefs);
       setSharedKeyActive(shared.configured);
       setTrendingCtx(trending);
+      setQuotaStatus(quota);
     });
   }, []);
 
@@ -250,30 +254,12 @@ export const AiAssistantScreen = ({
     };
   }, []);
 
-  const currentModelLabel =
-    models.find((m) => m.id === prefs.model)?.label ??
-    prefs.model.split('/').pop() ??
-    prefs.model;
-  const supportsVision = isVisionModel(prefs.model, models);
+  // In auto-routing mode, image uploads are shown only when at least one
+  // preset model supports vision; attaching an image automatically selects it.
+  const supportsVision = NVIDIA_MODELS.some((m) => Boolean(m.supportsVision));
   const supportsVisionRef = useRef(supportsVision);
   supportsVisionRef.current = supportsVision;
-
-  useEffect(() => {
-    if (!supportsVision) {
-      setAttachedImageDataUrl(null);
-      setAttachedImageLabel('');
-    }
-  }, [supportsVision]);
-
-  const updatePrefs = async (patch: Partial<AiPreferences>) => {
-    const next = { ...prefs, ...patch };
-    setPrefs(next);
-    if (!isVisionModel(next.model, models)) {
-      setAttachedImageDataUrl(null);
-      setAttachedImageLabel('');
-    }
-    await saveAiPreferences(next);
-  };
+  const activeModeLabel = lastPlan ? lastPlan.reasonLabel : 'Auto · Smart Routing';
 
   const refreshHistory = useCallback(async (append = false) => {
     setHistoryLoading(true);
@@ -391,8 +377,14 @@ export const AiAssistantScreen = ({
           : {}),
       }));
 
+    const lastUser = [...historyForModel].reverse().find((m) => m.role === 'user');
+    const autoPlan = selectAutoAiPlan(lastUser?.content ?? '', {
+      hasImage: Boolean(imageForLastUser),
+    });
+    setLastPlan(autoPlan);
+
     try {
-      const res = await streamMovieAi(apiHistory, prefs, {
+      const res = await streamMovieAi(apiHistory, autoPlan, {
         signal: controller.signal,
         appContext,
         callbacks: {
@@ -471,6 +463,7 @@ export const AiAssistantScreen = ({
       }
       activeRequestLockRef.current = false;
       setSending(false);
+      void refreshQuota();
       setTimeout(() => {
         if (nearBottomRef.current) {
           listRef.current?.scrollToEnd({ animated: true });
@@ -488,13 +481,40 @@ export const AiAssistantScreen = ({
     const effectiveContent =
       clean || 'Identify the movie/series, visible text, or actors in this image.';
 
+    const inspected = inspectAndSanitizeUserPrompt(effectiveContent);
+    if (inspected.blocked) {
+      const userMsg: StoredAiMessage = {
+        id: createMessageId(),
+        role: 'user',
+        content: inspected.text,
+        createdAt: Date.now(),
+        status: 'complete',
+      };
+      const refusedMsg: StoredAiMessage = {
+        id: createMessageId(),
+        role: 'assistant',
+        content: inspected.reason ?? PROMPT_INJECTION_REFUSAL,
+        createdAt: Date.now(),
+        status: 'complete',
+      };
+      setMessages((prev) => [...prev, userMsg, refusedMsg]);
+      setInput('');
+      setEditingMsgId(null);
+      setAttachedImageDataUrl(null);
+      setAttachedImageLabel('');
+      return;
+    }
+
+    const autoPlan = selectAutoAiPlan(inspected.text, { hasImage: Boolean(imgData) });
+    setLastPlan(autoPlan);
+
     // Ensure conversation document exists in Firestore.
     let activeConvId = conversationId;
     let activeTitle = conversationTitle;
     if (!activeConvId) {
-      activeTitle = deriveConversationTitle(effectiveContent);
+      activeTitle = deriveConversationTitle(inspected.text);
       setConversationTitle(activeTitle);
-      const created = await createAiConversation(activeTitle, prefs.model);
+      const created = await createAiConversation(activeTitle, autoPlan.model);
       if (created) {
         activeConvId = created.id;
         setConversationId(created.id);
@@ -572,7 +592,7 @@ export const AiAssistantScreen = ({
     if (activeConvId) {
       void upsertAiMessage(activeConvId, userMsg, {
         title: activeTitle,
-        model: prefs.model,
+        model: autoPlan.model,
         messageCount: nextHistory.filter((m) => m.id !== 'welcome').length,
       });
     }
@@ -652,13 +672,6 @@ export const AiAssistantScreen = ({
     setKeyModalOpen(false);
   };
 
-  const handleRefreshModels = async () => {
-    setRefreshingModels(true);
-    const live = await fetchLiveNvidiaModels();
-    setModels(live);
-    setRefreshingModels(false);
-  };
-
   const openTitle = (item: MediaItem) => {
     navigation.navigate('Detail', { item });
   };
@@ -698,8 +711,8 @@ export const AiAssistantScreen = ({
               </Text>
             </HStack>
             <Text size="2xs" style={{ color: '#9CA3AF' }} numberOfLines={1}>
-              {currentModelLabel}
-              {prefs.thinkingEnabled ? ` · Think (${prefs.reasoningEffort})` : ''}
+              {activeModeLabel}
+              {lastPlan?.thinkingEnabled ? ` · ${lastPlan.modelLabel}` : ''}
             </Text>
           </VStack>
         </HStack>
@@ -728,26 +741,33 @@ export const AiAssistantScreen = ({
         </HStack>
       </HStack>
 
-      {/* Model & Config Bar */}
+      {/* Read-Only Auto Routing & Quota Status Bar */}
       <View style={styles.modelBar}>
-        <Pressable onPress={() => setConfigModalOpen(true)} style={styles.modelPill} hitSlop={4}>
+        <View style={styles.modelPill}>
           <Cpu size={12} color="#E50914" />
           <Text size="2xs" bold style={{ color: '#E5E7EB' }} numberOfLines={1}>
-            {currentModelLabel}
+            {activeModeLabel}
           </Text>
-          <ChevronDown size={12} color="#9CA3AF" />
-        </Pressable>
+        </View>
 
-        <Pressable
-          onPress={() => void updatePrefs({ thinkingEnabled: !prefs.thinkingEnabled })}
-          style={[styles.togglePill, prefs.thinkingEnabled && styles.togglePillActive]}
-          hitSlop={4}
+        <View
+          style={[
+            styles.togglePill,
+            quotaStatus.dailyRemaining === 0 && styles.togglePillActive,
+          ]}
         >
-          <Brain size={12} color={prefs.thinkingEnabled ? '#FFFFFF' : '#9CA3AF'} />
-          <Text size="2xs" bold style={{ color: prefs.thinkingEnabled ? '#FFFFFF' : '#9CA3AF' }}>
-            {prefs.thinkingEnabled ? `Think: ${prefs.reasoningEffort}` : 'Think: Off'}
+          <ShieldCheck
+            size={12}
+            color={quotaStatus.dailyRemaining === 0 ? '#FFFFFF' : '#34D399'}
+          />
+          <Text
+            size="2xs"
+            bold
+            style={{ color: quotaStatus.dailyRemaining === 0 ? '#FFFFFF' : '#D1D5DB' }}
+          >
+            {quotaStatus.dailyRemaining}/{quotaStatus.dailyLimit} left
           </Text>
-        </Pressable>
+        </View>
 
         <View style={{ flex: 1, alignItems: 'flex-end' }}>
           <Text size="2xs" numberOfLines={1} style={{ color: '#6B7280' }}>
@@ -982,7 +1002,7 @@ export const AiAssistantScreen = ({
               {attachedImageLabel || 'Image ready'}
             </Text>
             <Text size="2xs" style={{ color: '#9CA3AF' }}>
-              Analyzed natively via {currentModelLabel}
+              Auto-routed to a vision model
             </Text>
           </VStack>
           <Pressable
@@ -1051,159 +1071,6 @@ export const AiAssistantScreen = ({
           </Pressable>
         )}
       </View>
-
-      {/* Model & Thinking Config Modal */}
-      <Modal
-        visible={configModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setConfigModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: '84%' }]}>
-            <HStack className="items-center justify-between mb-2">
-              <Text size="md" bold className="text-white">
-                Model & Thinking Config
-              </Text>
-              <HStack space="sm" className="items-center">
-                <Pressable
-                  onPress={() => void handleRefreshModels()}
-                  disabled={refreshingModels}
-                  hitSlop={8}
-                >
-                  {refreshingModels ? (
-                    <ActivityIndicator size="small" color="#E50914" />
-                  ) : (
-                    <RefreshCw size={15} color="#9CA3AF" />
-                  )}
-                </Pressable>
-                <Pressable onPress={() => setConfigModalOpen(false)} hitSlop={8}>
-                  <X size={20} color="#9CA3AF" />
-                </Pressable>
-              </HStack>
-            </HStack>
-
-            <ScrollView showsVerticalScrollIndicator={false}>
-              <VStack space="sm">
-                <View style={styles.configRow}>
-                  <VStack style={{ flex: 1 }}>
-                    <Text size="xs" bold className="text-white">Deep Thinking / Reasoning</Text>
-                    <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                      Controls MiniMax thinking budget in real API requests
-                    </Text>
-                  </VStack>
-                  <Switch
-                    value={prefs.thinkingEnabled}
-                    onValueChange={(v) => void updatePrefs({ thinkingEnabled: v })}
-                    trackColor={{ false: '#272734', true: '#E50914' }}
-                  />
-                </View>
-
-                {prefs.thinkingEnabled ? (
-                  <VStack space="xs">
-                    <Text size="2xs" bold style={styles.sectionLabel}>REASONING EFFORT</Text>
-                    <HStack space="xs" style={{ flexWrap: 'wrap' }}>
-                      {EFFORT_OPTIONS.map((eff) => (
-                        <Pressable
-                          key={eff}
-                          onPress={() => void updatePrefs({ reasoningEffort: eff })}
-                          style={[styles.chip, prefs.reasoningEffort === eff && styles.chipActive]}
-                        >
-                          <Text size="2xs" bold style={{ color: '#FFFFFF' }}>{eff}</Text>
-                        </Pressable>
-                      ))}
-                    </HStack>
-                  </VStack>
-                ) : null}
-
-                <VStack space="xs">
-                  <Text size="2xs" bold style={styles.sectionLabel}>MAX OUTPUT TOKENS</Text>
-                  <HStack space="xs">
-                    {MAX_TOKEN_OPTIONS.map((n) => (
-                      <Pressable
-                        key={n}
-                        onPress={() => void updatePrefs({ maxTokens: n })}
-                        style={[styles.chip, prefs.maxTokens === n && styles.chipActive]}
-                      >
-                        <Text size="2xs" bold style={{ color: '#FFFFFF' }}>{n}</Text>
-                      </Pressable>
-                    ))}
-                  </HStack>
-                </VStack>
-
-                <VStack space="xs">
-                  <Text size="2xs" bold style={styles.sectionLabel}>TEMPERATURE</Text>
-                  <HStack space="xs">
-                    {TEMP_OPTIONS.map((t) => (
-                      <Pressable
-                        key={t.label}
-                        onPress={() => void updatePrefs({ temperature: t.value })}
-                        style={[styles.chip, prefs.temperature === t.value && styles.chipActive]}
-                      >
-                        <Text size="2xs" bold style={{ color: '#FFFFFF' }}>
-                          {t.label} ({t.value})
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </HStack>
-                </VStack>
-
-                <View style={styles.configRow}>
-                  <VStack style={{ flex: 1 }}>
-                    <Text size="xs" bold className="text-white">Live Entertainment Research</Text>
-                    <Text size="2xs" style={{ color: '#9CA3AF' }}>
-                      Cross-checks TVMaze, Wikipedia & TMDB before answering
-                    </Text>
-                  </VStack>
-                  <Switch
-                    value={prefs.enableResearch}
-                    onValueChange={(v) => void updatePrefs({ enableResearch: v })}
-                    trackColor={{ false: '#272734', true: '#E50914' }}
-                  />
-                </View>
-
-                <Text size="2xs" bold style={[styles.sectionLabel, { marginTop: 4 }]}>
-                  NVIDIA NIM MODEL
-                </Text>
-                {models.map((m) => {
-                  const active = m.id === prefs.model;
-                  return (
-                    <Pressable
-                      key={m.id}
-                      onPress={() => void updatePrefs({ model: m.id })}
-                      style={[styles.modelOption, active && styles.modelOptionActive]}
-                    >
-                      <VStack style={{ flex: 1 }}>
-                        <HStack space="xs" className="items-center">
-                          <Text size="xs" bold className="text-white">{m.label}</Text>
-                          {m.supportsVision ? (
-                            <View
-                              style={{
-                                paddingHorizontal: 5,
-                                paddingVertical: 1,
-                                borderRadius: 5,
-                                backgroundColor: 'rgba(229,9,20,0.16)',
-                                borderWidth: 1,
-                                borderColor: 'rgba(229,9,20,0.35)',
-                              }}
-                            >
-                              <Text size="2xs" bold style={{ color: '#FCA5A5' }}>
-                                Vision
-                              </Text>
-                            </View>
-                          ) : null}
-                        </HStack>
-                        <Text size="2xs" style={{ color: '#9CA3AF' }}>{m.subtitle}</Text>
-                      </VStack>
-                      {active ? <Check size={15} color="#E50914" /> : null}
-                    </Pressable>
-                  );
-                })}
-              </VStack>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
 
       {/* Personal / Shared API Key Modal */}
       <Modal

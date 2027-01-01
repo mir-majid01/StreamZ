@@ -188,7 +188,7 @@ describe('AI device image picker & vision gating', () => {
     expect(src).not.toContain('imageUrlDraft');
     expect(src).not.toContain('Analyzed natively via MiniMax vision');
     expect(src).toContain('pickDeviceImageAsDataUrl');
-    expect(src).toContain('isVisionModel(prefs.model, models)');
+    expect(src).toContain('NVIDIA_MODELS.some((m) => Boolean(m.supportsVision))');
     expect(src).toContain('accessibilityLabel="Attach image from device"');
     expect(NVIDIA_MODELS.some((m) => m.supportsVision)).toBe(true);
     expect(NVIDIA_MODELS.some((m) => !m.supportsVision)).toBe(true);
