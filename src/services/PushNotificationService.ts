@@ -90,6 +90,22 @@ let nextCallSeq = 0;
 let activeUid: string | null = null;
 const tokenSeqByUid = new Map<string, { token: string; seq: number }>();
 const inFlightRegistrations = new Map<string, Promise<RegisterPushResult>>();
+let storageMutationChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes all mutations of REGISTRATION_CACHE_KEY and REGISTRATION_STATE_KEY
+ * through one intra-runtime promise chain so an already-dispatched stale write
+ * finishes strictly before any newer write or unregister cleanup begins.
+ */
+const enqueueStorageOp = <T>(op: () => Promise<T>): Promise<T> => {
+  const next = storageMutationChain.then(op, op);
+  // Keep the chain healthy even if an operation throws or rejects unexpectedly.
+  storageMutationChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+};
 
 /** Test helper to clear module-level concurrency and epoch state between cases. */
 export const resetPushRegistrationStateForTest = (): void => {
@@ -442,8 +458,12 @@ export const registerPushTokenIfPermitted = async ({
         ...(status !== undefined ? { lastStatus: status } : {}),
         terminal: true,
       };
-      await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
-      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      const persisted = await enqueueStorageOp(async () => {
+        if (!stillCurrent()) return false;
+        await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+        return stillCurrent();
+      });
+      if (!persisted) return { registered: false, reason: 'stale-session' };
       return {
         registered: false,
         reason,
@@ -470,8 +490,12 @@ export const registerPushTokenIfPermitted = async ({
         ...(status !== undefined ? { lastStatus: status } : {}),
         terminal: false,
       };
-      await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
-      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      const persisted = await enqueueStorageOp(async () => {
+        if (!stillCurrent()) return false;
+        await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+        return stillCurrent();
+      });
+      if (!persisted) return { registered: false, reason: 'stale-session' };
       return {
         registered: false,
         reason,
@@ -542,14 +566,19 @@ export const registerPushTokenIfPermitted = async ({
       return persistTransientFailure(reason, res.status, retryAfterMs);
     }
 
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
     const nextCache: CachedRegistration = {
       ...ctx,
       registeredAt: nowFn(),
     };
-    await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
-    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
-    await storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined);
-    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+    const committed = await enqueueStorageOp(async () => {
+      if (!stillCurrent()) return false;
+      await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
+      if (!stillCurrent()) return false;
+      await storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined);
+      return stillCurrent();
+    });
+    if (!committed) return { registered: false, reason: 'stale-session' };
     return { registered: true, reason: 'registered' };
   };
 
@@ -602,9 +631,11 @@ export const unregisterPushNotifications = async (opts: {
   } catch {
     // Best-effort cleanup on sign-out.
   } finally {
-    await Promise.all([
-      storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined),
-      storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined),
-    ]);
+    await enqueueStorageOp(async () => {
+      await Promise.all([
+        storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined),
+        storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined),
+      ]);
+    });
   }
 };

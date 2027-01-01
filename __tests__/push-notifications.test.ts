@@ -234,6 +234,8 @@ describe('PushNotificationService', () => {
   test('deduplicates concurrent in-flight registrations into a single HTTP request', async () => {
     const store = makeStore();
     let fetchCalls = 0;
+    let setCalls = 0;
+    let removeCalls = 0;
     let resolveFetch!: (res: Response) => void;
     let markFetchEntered!: () => void;
     const fetchEntered = new Promise<void>((resolve) => {
@@ -246,8 +248,14 @@ describe('PushNotificationService', () => {
       getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
       getDevicePushTokenAsync: async () => ({ type: 'fcm', data: 'fcm-concurrent-token' }),
       storageGet: store.get,
-      storageSet: store.set,
-      storageRemove: store.remove,
+      storageSet: async (k: string, v: string) => {
+        setCalls += 1;
+        await store.set(k, v);
+      },
+      storageRemove: async (k: string) => {
+        removeCalls += 1;
+        await store.remove(k);
+      },
       fetchFn: (async () => {
         fetchCalls += 1;
         markFetchEntered();
@@ -290,6 +298,10 @@ describe('PushNotificationService', () => {
       { registered: true, reason: 'registered' },
     ]);
     expect(fetchCalls).toBe(1);
+    expect(setCalls).toBe(1);
+    expect(removeCalls).toBe(1);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-concurrent-token');
+    expect(store.map.has(STATE_KEY)).toBe(false);
   });
 
   test('aborts hung requests after timeout and records transient backoff', async () => {
@@ -989,7 +1001,11 @@ describe('PushNotificationService', () => {
     await olderCacheWriteStarted;
     expect(olderWriteCalls).toBe(1);
 
-    // 3–4. Newer listener token starts, hits HTTP 502, and writes its retry state
+    // 3. Newer listener token starts, hits HTTP 502, and queues its retry-state write behind T1
+    let markNewerFetched!: () => void;
+    const newerFetched = new Promise<void>((r) => {
+      markNewerFetched = r;
+    });
     const newerReq = registerPushTokenIfPermitted({
       uid: 'u1',
       workerUrl: WORKER_URL,
@@ -1004,10 +1020,20 @@ describe('PushNotificationService', () => {
         storageGet: store.get,
         storageSet,
         storageRemove,
-        fetchFn: (async () => new Response('boom', { status: 502 })) as typeof fetch,
+        fetchFn: (async () => {
+          markNewerFetched();
+          return new Response('boom', { status: 502 });
+        }) as typeof fetch,
       },
     });
-    const newerResult = await newerReq;
+    await newerFetched;
+    // Queue holds T2's retry-state write until T1's already-dispatched write finishes
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // 4–6. Older cache write resolves; older op returns stale-session (no remove), then T2 writes retry state
+    resolveOlderCacheWrite();
+    const [olderResult, newerResult] = await Promise.all([olderReq, newerReq]);
+    expect(olderResult).toEqual({ registered: false, reason: 'stale-session' });
     expect(newerResult).toEqual({
       registered: false,
       reason: 'http-502',
@@ -1018,14 +1044,7 @@ describe('PushNotificationService', () => {
     const savedRetryBefore = store.map.get(STATE_KEY);
     expect(savedRetryBefore).toBeDefined();
     expect(JSON.parse(savedRetryBefore ?? '{}').token).toBe('fcm-new-t2');
-
-    // 5–6. Older cache write now resolves and attempts to continue to storageRemove(STATE_KEY)
-    resolveOlderCacheWrite();
-    expect(await olderReq).toEqual({ registered: false, reason: 'stale-session' });
-
-    // Newer retry state must remain completely intact (never removed by older op)
     expect(removeCalls).toBe(0);
-    expect(store.map.get(STATE_KEY)).toBe(savedRetryBefore);
 
     // Newer token's backoff remains active and does not match the old token's cache
     const skippedRes = await registerPushTokenIfPermitted({
@@ -1296,6 +1315,557 @@ describe('PushNotificationService', () => {
     expect(await initReq2).toEqual({ registered: false, reason: 'stale-session' });
     expect(store2.map.has(CACHE_KEY)).toBe(false);
     expect(store2.map.get(STATE_KEY)).toBe(retrySnapshot);
+  });
+
+  test('Task D S1: serializes T1 delayed cache write before T2 success so T2 cache always wins', async () => {
+    const store = makeStore();
+    const events: string[] = [];
+    const fetches: string[] = [];
+    let markT1SetStarted!: () => void;
+    let releaseT1Set!: () => void;
+    const t1SetStarted = new Promise<void>((r) => {
+      markT1SetStarted = r;
+    });
+    let markT2Fetched!: () => void;
+    const t2Fetched = new Promise<void>((r) => {
+      markT2Fetched = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      const tok = JSON.parse(v).token as string;
+      events.push(`set-start:${k}:${tok}`);
+      if (k === CACHE_KEY && tok === 'T1') {
+        markT1SetStarted();
+        await new Promise<void>((r) => {
+          releaseT1Set = r;
+        });
+      }
+      store.map.set(k, v);
+      events.push(`set-end:${k}:${tok}`);
+    };
+    const storageRemove = async (k: string) => {
+      events.push(`remove:${k}`);
+      store.map.delete(k);
+    };
+    const makeDeps = (now: number, onFetch?: () => void) => ({
+      platform: 'android',
+      nowMs: () => now,
+      random: () => 0.5,
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      storageGet: store.get,
+      storageSet,
+      storageRemove,
+      fetchFn: (async (_u: string, init?: RequestInit) => {
+        const tok = JSON.parse(String(init?.body ?? '{}')).token as string;
+        fetches.push(tok);
+        onFetch?.();
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const p1 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(1_000),
+    });
+    await t1SetStarted;
+
+    const p2 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T2',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(2_000, markT2Fetched),
+    });
+    await t2Fetched;
+
+    // T2's write must not start until T1's already-dispatched write finishes
+    expect(events).toEqual([`set-start:${CACHE_KEY}:T1`]);
+
+    releaseT1Set();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    expect(r2).toEqual({ registered: true, reason: 'registered' });
+    expect(events).toEqual([
+      `set-start:${CACHE_KEY}:T1`,
+      `set-end:${CACHE_KEY}:T1`,
+      `set-start:${CACHE_KEY}:T2`,
+      `set-end:${CACHE_KEY}:T2`,
+      `remove:${STATE_KEY}`,
+    ]);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // Subsequent T2 call hits cache cleanly (no redundant network request)
+    const p2Again = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T2',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(3_000),
+    });
+    expect(p2Again).toEqual({ registered: false, reason: 'cached' });
+    expect(fetches).toEqual(['T1', 'T2']);
+  });
+
+  test('Task D S2: serializes T1 delayed retry-state write before T2 success and clear', async () => {
+    const store = makeStore();
+    const events: string[] = [];
+    const fetches: string[] = [];
+    let markT1SetStarted!: () => void;
+    let releaseT1Set!: () => void;
+    const t1SetStarted = new Promise<void>((r) => {
+      markT1SetStarted = r;
+    });
+    let markT2Fetched!: () => void;
+    const t2Fetched = new Promise<void>((r) => {
+      markT2Fetched = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      const tok = JSON.parse(v).token as string;
+      events.push(`set-start:${k}:${tok}`);
+      if (k === STATE_KEY && tok === 'T1') {
+        markT1SetStarted();
+        await new Promise<void>((r) => {
+          releaseT1Set = r;
+        });
+      }
+      store.map.set(k, v);
+      events.push(`set-end:${k}:${tok}`);
+    };
+    const storageRemove = async (k: string) => {
+      events.push(`remove:${k}`);
+      store.map.delete(k);
+    };
+    const makeDeps = (now: number, status: number, onFetch?: () => void) => ({
+      platform: 'android',
+      nowMs: () => now,
+      random: () => 0.5,
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      storageGet: store.get,
+      storageSet,
+      storageRemove,
+      fetchFn: (async (_u: string, init?: RequestInit) => {
+        const tok = JSON.parse(String(init?.body ?? '{}')).token as string;
+        fetches.push(tok);
+        onFetch?.();
+        return new Response('{}', { status });
+      }) as typeof fetch,
+    });
+
+    const p1 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(1_000, 502),
+    });
+    await t1SetStarted;
+
+    const p2 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T2',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(2_000, 200, markT2Fetched),
+    });
+    await t2Fetched;
+    expect(events).toEqual([`set-start:${STATE_KEY}:T1`]);
+
+    releaseT1Set();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    expect(r2).toEqual({ registered: true, reason: 'registered' });
+    expect(events).toEqual([
+      `set-start:${STATE_KEY}:T1`,
+      `set-end:${STATE_KEY}:T1`,
+      `set-start:${CACHE_KEY}:T2`,
+      `set-end:${CACHE_KEY}:T2`,
+      `remove:${STATE_KEY}`,
+    ]);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // Reverting to T1 later is not blocked by any resurrected retry state
+    const t1Later = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: makeDeps(3_000, 200),
+    });
+    expect(t1Later).toEqual({ registered: true, reason: 'registered' });
+    expect(fetches).toEqual(['T1', 'T2', 'T1']);
+  });
+
+  test('Task D S4: serializes account switch u1->u2 so delayed u1 cache write never clobbers u2 cache', async () => {
+    const store = makeStore();
+    const events: string[] = [];
+    const authHeaders: string[] = [];
+    let markU1SetStarted!: () => void;
+    let releaseU1Set!: () => void;
+    const u1SetStarted = new Promise<void>((r) => {
+      markU1SetStarted = r;
+    });
+    let markU2Fetched!: () => void;
+    const u2Fetched = new Promise<void>((r) => {
+      markU2Fetched = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      const uid = JSON.parse(v).uid as string;
+      events.push(`set-start:${k}:${uid}`);
+      if (k === CACHE_KEY && uid === 'u1') {
+        markU1SetStarted();
+        await new Promise<void>((r) => {
+          releaseU1Set = r;
+        });
+      }
+      store.map.set(k, v);
+      events.push(`set-end:${k}:${uid}`);
+    };
+    const storageRemove = async (k: string) => {
+      events.push(`remove:${k}`);
+      store.map.delete(k);
+    };
+    const makeDeps = (now: number, onFetch?: () => void) => ({
+      platform: 'android',
+      nowMs: () => now,
+      random: () => 0.5,
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      storageGet: store.get,
+      storageSet,
+      storageRemove,
+      fetchFn: (async (_u: string, init?: RequestInit) => {
+        authHeaders.push((init?.headers as Record<string, string>)?.Authorization ?? '');
+        onFetch?.();
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const p1 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'SHARED',
+      getIdToken: async () => 'id-u1',
+      deps: makeDeps(1_000),
+    });
+    await u1SetStarted;
+
+    const p2 = registerPushTokenIfPermitted({
+      uid: 'u2',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'SHARED',
+      getIdToken: async () => 'id-u2',
+      deps: makeDeps(2_000, markU2Fetched),
+    });
+    await u2Fetched;
+    expect(events).toEqual([`set-start:${CACHE_KEY}:u1`]);
+
+    releaseU1Set();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    expect(r2).toEqual({ registered: true, reason: 'registered' });
+    expect(events).toEqual([
+      `set-start:${CACHE_KEY}:u1`,
+      `set-end:${CACHE_KEY}:u1`,
+      `set-start:${CACHE_KEY}:u2`,
+      `set-end:${CACHE_KEY}:u2`,
+      `remove:${STATE_KEY}`,
+    ]);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').uid).toBe('u2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    const u2Again = await registerPushTokenIfPermitted({
+      uid: 'u2',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'SHARED',
+      getIdToken: async () => 'id-u2',
+      deps: makeDeps(3_000),
+    });
+    expect(u2Again).toEqual({ registered: false, reason: 'cached' });
+    expect(authHeaders).toEqual(['Bearer id-u1', 'Bearer id-u2']);
+  });
+
+  test('Task D S5A: unregister waits for delayed T1 cache write then clears it so re-sign-in registers again', async () => {
+    const store = makeStore();
+    const events: string[] = [];
+    const fetches: string[] = [];
+    let markT1SetStarted!: () => void;
+    let releaseT1Set!: () => void;
+    const t1SetStarted = new Promise<void>((r) => {
+      markT1SetStarted = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      const tok = JSON.parse(v).token as string;
+      events.push(`set-start:${k}:${tok}`);
+      if (k === CACHE_KEY && tok === 'T1' && fetches.length === 1) {
+        markT1SetStarted();
+        await new Promise<void>((r) => {
+          releaseT1Set = r;
+        });
+      }
+      store.map.set(k, v);
+      events.push(`set-end:${k}:${tok}`);
+    };
+    const storageRemove = async (k: string) => {
+      events.push(`remove:${k}`);
+      store.map.delete(k);
+    };
+
+    const p1 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 1_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('reg-1');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    await t1SetStarted;
+
+    // Unregister starts while T1's cache write is in flight; epoch bumps synchronously, cleanup queues behind T1
+    const unregPromise = unregisterPushNotifications({
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id1',
+      storageGet: store.get,
+      storageRemove,
+      fetchFn: (async () => {
+        fetches.push('unreg');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(events).toEqual([`set-start:${CACHE_KEY}:T1`]);
+
+    releaseT1Set();
+    const [r1] = await Promise.all([p1, unregPromise]);
+    expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    expect(events).toEqual([
+      `set-start:${CACHE_KEY}:T1`,
+      `set-end:${CACHE_KEY}:T1`,
+      `remove:${CACHE_KEY}`,
+      `remove:${STATE_KEY}`,
+    ]);
+    expect(store.map.has(CACHE_KEY)).toBe(false);
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // Subsequent registration for the same UID and token MUST NOT skip via a resurrected cache entry
+    const u1Resign = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('reg-2');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    expect(u1Resign).toEqual({ registered: true, reason: 'registered' });
+    expect(fetches).toEqual(['reg-1', 'reg-2']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T1');
+  });
+
+  test('Task D S5B: unregister waits for delayed T1 retry-state write then clears it so re-sign-in is not backed off', async () => {
+    const store = makeStore();
+    const events: string[] = [];
+    const fetches: string[] = [];
+    let markT1SetStarted!: () => void;
+    let releaseT1Set!: () => void;
+    const t1SetStarted = new Promise<void>((r) => {
+      markT1SetStarted = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      const tok = JSON.parse(v).token as string;
+      events.push(`set-start:${k}:${tok}`);
+      if (k === STATE_KEY && tok === 'T1' && fetches.length === 1) {
+        markT1SetStarted();
+        await new Promise<void>((r) => {
+          releaseT1Set = r;
+        });
+      }
+      store.map.set(k, v);
+      events.push(`set-end:${k}:${tok}`);
+    };
+    const storageRemove = async (k: string) => {
+      events.push(`remove:${k}`);
+      store.map.delete(k);
+    };
+
+    const p1 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 1_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('reg-1-502');
+          return new Response('{}', { status: 502 });
+        }) as typeof fetch,
+      },
+    });
+    await t1SetStarted;
+
+    const unregPromise = unregisterPushNotifications({
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id1',
+      storageGet: store.get,
+      storageRemove,
+      fetchFn: (async () => {
+        fetches.push('unreg');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(events).toEqual([`set-start:${STATE_KEY}:T1`]);
+
+    releaseT1Set();
+    const [r1] = await Promise.all([p1, unregPromise]);
+    expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    expect(events).toEqual([
+      `set-start:${STATE_KEY}:T1`,
+      `set-end:${STATE_KEY}:T1`,
+      `remove:${CACHE_KEY}`,
+      `remove:${STATE_KEY}`,
+    ]);
+    expect(store.map.has(CACHE_KEY)).toBe(false);
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // Re-sign-in for the same UID and token proceeds immediately without stale backoff
+    const u1Resign = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('reg-2-200');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    expect(u1Resign).toEqual({ registered: true, reason: 'registered' });
+    expect(fetches).toEqual(['reg-1-502', 'reg-2-200']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T1');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+  });
+
+  test('Task D queue recovery: rejected storage operations do not poison subsequent queued mutations', async () => {
+    const store = makeStore();
+    const fetches: string[] = [];
+    let failFirstWrites = true;
+
+    const storageSet = async (k: string, v: string) => {
+      if (failFirstWrites) {
+        throw new Error('storage write failed');
+      }
+      store.map.set(k, v);
+    };
+    const storageRemove = async (k: string) => {
+      if (failFirstWrites) {
+        throw new Error('storage remove failed');
+      }
+      store.map.delete(k);
+    };
+
+    const first = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T1',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 1_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('T1');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    expect(first).toEqual({ registered: true, reason: 'registered' });
+    expect(store.map.has(CACHE_KEY)).toBe(false);
+
+    // Queue recovers cleanly for the next mutation
+    failFirstWrites = false;
+    const second = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T2',
+      getIdToken: async () => 'id1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          fetches.push('T2');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    expect(second).toEqual({ registered: true, reason: 'registered' });
+    expect(fetches).toEqual(['T1', 'T2']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
   });
 
   test('updateCheckBus notifies subscribers and unsubscribes cleanly', () => {
