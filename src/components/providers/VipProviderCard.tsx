@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Pressable, Text, View, type ImageSourcePropType } from 'react-native';
+import { Pressable, Text, type ImageSourcePropType } from 'react-native';
 import { Check } from 'lucide-react-native';
 import type { AdultCategory } from '@/src/services/AdultCatalogService';
 import { ProviderLogo } from './ProviderLogo';
@@ -39,7 +39,7 @@ export const VipProviderCard = memo(function VipProviderCard({
   logoUrl,
   onPress,
 }: VipProviderCardProps) {
-  const logoSize = Math.min(36, Math.max(28, width - 36));
+  const logoSize = Math.min(32, Math.max(28, width - 36));
 
   return (
     <Pressable
@@ -49,12 +49,12 @@ export const VipProviderCard = memo(function VipProviderCard({
       accessibilityState={{ selected }}
       style={({ pressed }) => ({
         width,
-        minHeight: 108,
+        minHeight: 54,
         borderRadius: RADIUS.md,
         backgroundColor: selected
           ? pressed
-            ? 'rgba(229,9,20,0.18)'
-            : 'rgba(229,9,20,0.12)'
+            ? 'rgba(229,9,20,0.20)'
+            : 'rgba(229,9,20,0.14)'
           : pressed
             ? SURFACE.high
             : SURFACE.low,
@@ -64,75 +64,40 @@ export const VipProviderCard = memo(function VipProviderCard({
           : pressed
             ? BORDER_COLOR.strong
             : BORDER_COLOR.subtle,
-        padding: SPACE.sm + 2,
-        justifyContent: 'space-between',
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: SPACE.sm + 2,
+        paddingVertical: SPACE.sm,
         gap: SPACE.sm,
         opacity: pressed ? 0.92 : 1,
       })}
     >
-      <View
+      <ProviderLogo
+        name={provider.label}
+        logoAsset={logoAsset}
+        logoUrl={logoUrl}
+        isSquareIcon
+        width={logoSize}
+        height={logoSize}
+        borderRadius={8}
+      />
+
+      <Text
+        numberOfLines={2}
         style={{
-          height: 46,
-          borderRadius: RADIUS.sm,
-          backgroundColor: selected ? 'rgba(229,9,20,0.10)' : SURFACE.mid,
-          borderWidth: 1,
-          borderColor: selected ? 'rgba(229,9,20,0.35)' : BORDER_COLOR.subtle,
-          alignItems: 'center',
-          justifyContent: 'center',
-          paddingHorizontal: SPACE.sm,
+          flex: 1,
+          color: TEXT_COLOR.primary,
+          fontFamily: selected ? FONT.bodySemiBold : FONT.bodyMedium,
+          fontSize: 13,
+          lineHeight: 16,
+          letterSpacing: -0.1,
+          includeFontPadding: false,
         }}
       >
-        <ProviderLogo
-          name={provider.label}
-          logoAsset={logoAsset}
-          logoUrl={logoUrl}
-          isSquareIcon
-          width={logoSize}
-          height={logoSize}
-          borderRadius={8}
-        />
-      </View>
+        {provider.label}
+      </Text>
 
-      <View style={{ gap: 3 }}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: SPACE.xs,
-          }}
-        >
-          <Text
-            numberOfLines={2}
-            style={{
-              flex: 1,
-              color: TEXT_COLOR.primary,
-              fontFamily: FONT.bodySemiBold,
-              fontSize: 13,
-              lineHeight: 16,
-              letterSpacing: -0.1,
-              includeFontPadding: false,
-            }}
-          >
-            {provider.label}
-          </Text>
-          {selected ? (
-            <Check size={13} color={BRAND_COLOR.bright} />
-          ) : null}
-        </View>
-
-        <Text
-          numberOfLines={1}
-          style={{
-            color: selected ? BRAND_COLOR.bright : TEXT_COLOR.tertiary,
-            fontFamily: selected ? FONT.bodyMedium : FONT.body,
-            fontSize: 11,
-            includeFontPadding: false,
-          }}
-        >
-          {selected ? 'Active filter' : 'Studio filter'}
-        </Text>
-      </View>
+      {selected ? <Check size={14} color={BRAND_COLOR.bright} /> : null}
     </Pressable>
   );
 });

@@ -187,9 +187,14 @@ describe('VipProviderCard component', () => {
     const json = JSON.stringify(renderer.toJSON());
     expect(json).toContain('DP');
     expect(json).toContain('Digital Playground');
-    expect(json).toContain('Studio filter');
+    expect(json).not.toContain('Studio filter');
+    expect(json).not.toContain('Active filter');
     expect(json).not.toMatch(/videos|available|live|rating|★/i);
     expect(renderer.root.findAllByType(Image)).toHaveLength(0);
+    // Flat horizontal card: ProviderLogo sits directly inside Pressable without a nested box wrapper
+    const tree = renderer.toJSON();
+    expect(tree.props.style.flexDirection).toBe('row');
+    expect(tree.children).toHaveLength(2);
 
     const btn = renderer.root.findByProps({ accessibilityRole: 'button' });
     expect(btn.props.accessibilityState).toEqual({ selected: false });
@@ -219,7 +224,8 @@ describe('VipProviderCard component', () => {
     });
     expect(insecure.root.findAllByType(Image)).toHaveLength(0);
     expect(JSON.stringify(insecure.toJSON())).toContain('BR');
-    expect(JSON.stringify(insecure.toJSON())).toContain('Active filter');
+    expect(JSON.stringify(insecure.toJSON())).not.toContain('Active filter');
+    expect(insecure.toJSON().children).toHaveLength(3);
     expect(insecure.root.findByProps({ accessibilityRole: 'button' }).props.accessibilityState).toEqual({
       selected: true,
     });
