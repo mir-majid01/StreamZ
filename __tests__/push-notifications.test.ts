@@ -937,6 +937,367 @@ describe('PushNotificationService', () => {
     expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
   });
 
+  test('does not clear newer token retry state when an older cache write resolves late (Task C)', async () => {
+    const store = makeStore();
+    let olderWriteCalls = 0;
+    let removeCalls = 0;
+    let markOlderCacheWriteStarted!: () => void;
+    let resolveOlderCacheWrite!: () => void;
+    const olderCacheWriteStarted = new Promise<void>((r) => {
+      markOlderCacheWriteStarted = r;
+    });
+
+    const storageSet = async (k: string, v: string) => {
+      // Simulate AsyncStorage yielding on the older registration's cache write
+      if (k === CACHE_KEY && JSON.parse(v).token === 'fcm-old-t1') {
+        olderWriteCalls += 1;
+        markOlderCacheWriteStarted();
+        await new Promise<void>((r) => {
+          resolveOlderCacheWrite = r;
+        });
+        store.map.set(k, v);
+        return;
+      }
+      store.map.set(k, v);
+    };
+
+    const storageRemove = async (k: string) => {
+      removeCalls += 1;
+      store.map.delete(k);
+    };
+
+    // 1. Older registration starts and succeeds HTTP 200, then yields inside storageSet(CACHE_KEY)
+    const olderReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-old-t1',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 80_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+      },
+    });
+
+    // 2. Wait until older registration is suspended inside its asynchronous cache write
+    await olderCacheWriteStarted;
+    expect(olderWriteCalls).toBe(1);
+
+    // 3–4. Newer listener token starts, hits HTTP 502, and writes its retry state
+    const newerReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-new-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 80_500,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => new Response('boom', { status: 502 })) as typeof fetch,
+      },
+    });
+    const newerResult = await newerReq;
+    expect(newerResult).toEqual({
+      registered: false,
+      reason: 'http-502',
+      status: 502,
+      errorKind: 'transient',
+      retryInMs: 15_000,
+    });
+    const savedRetryBefore = store.map.get(STATE_KEY);
+    expect(savedRetryBefore).toBeDefined();
+    expect(JSON.parse(savedRetryBefore ?? '{}').token).toBe('fcm-new-t2');
+
+    // 5–6. Older cache write now resolves and attempts to continue to storageRemove(STATE_KEY)
+    resolveOlderCacheWrite();
+    expect(await olderReq).toEqual({ registered: false, reason: 'stale-session' });
+
+    // Newer retry state must remain completely intact (never removed by older op)
+    expect(removeCalls).toBe(0);
+    expect(store.map.get(STATE_KEY)).toBe(savedRetryBefore);
+
+    // Newer token's backoff remains active and does not match the old token's cache
+    const skippedRes = await registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-new-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        platform: 'android',
+        nowMs: () => 85_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet,
+        storageRemove,
+        fetchFn: (async () => {
+          throw new Error('must not fetch during backoff');
+        }) as typeof fetch,
+      },
+    });
+    expect(skippedRes).toEqual({
+      registered: false,
+      reason: 'http-502',
+      status: 502,
+      errorKind: 'transient',
+      retryInMs: 10_500,
+      skippedByBackoff: true,
+    });
+  });
+
+  test('normal successful registration still clears prior retry state after writing cache', async () => {
+    const store = makeStore();
+    let status = 502;
+    let now = 90_000;
+
+    const call = () =>
+      registerPushTokenIfPermitted({
+        uid: 'u1',
+        workerUrl: WORKER_URL,
+        appVersion: '2.3.30',
+        overrideToken: 'fcm-recover-t1',
+        getIdToken: async () => 'tok-u1',
+        deps: {
+          platform: 'android',
+          nowMs: () => now,
+          random: () => 0.5,
+          getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+          storageGet: store.get,
+          storageSet: store.set,
+          storageRemove: store.remove,
+          fetchFn: (async () => new Response('{}', { status })) as typeof fetch,
+        },
+      });
+
+    expect((await call()).errorKind).toBe('transient');
+    expect(store.map.has(STATE_KEY)).toBe(true);
+
+    now += 15_000;
+    status = 200;
+    expect(await call()).toEqual({ registered: true, reason: 'registered' });
+    expect(store.map.has(STATE_KEY)).toBe(false);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-recover-t1');
+  });
+
+  test('handles delayed listener permission check with reverse-order HTTP completion cleanly', async () => {
+    const store = makeStore();
+    let resolveInitialLookup!: (v: { type: string; data: string }) => void;
+    let markInitialLookupCalled!: () => void;
+    const initialLookupCalled = new Promise<void>((r) => {
+      markInitialLookupCalled = r;
+    });
+    let resolveListenerPerms!: (v: { granted: boolean; status: string }) => void;
+    let markListenerPermsCalled!: () => void;
+    const listenerPermsCalled = new Promise<void>((r) => {
+      markListenerPermsCalled = r;
+    });
+    let markInitialFetchEntered!: () => void;
+    let resolveInitialFetch!: (r: Response) => void;
+    const initialFetchEntered = new Promise<void>((r) => {
+      markInitialFetchEntered = r;
+    });
+    let markListenerFetchEntered!: () => void;
+    let resolveListenerFetch!: (r: Response) => void;
+    const listenerFetchEntered = new Promise<void>((r) => {
+      markListenerFetchEntered = r;
+    });
+
+    const commonDeps = {
+      platform: 'android',
+      nowMs: () => 120_000,
+      random: () => 0.5,
+      storageGet: store.get,
+      storageSet: store.set,
+      storageRemove: store.remove,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string };
+        if (body.token === 'fcm-init-t1') {
+          markInitialFetchEntered();
+          return new Promise<Response>((r) => {
+            resolveInitialFetch = r;
+          });
+        }
+        markListenerFetchEntered();
+        return new Promise<Response>((r) => {
+          resolveListenerFetch = r;
+        });
+      }) as typeof fetch,
+    };
+
+    // 1. Initial lookup starts and waits in getDevicePushTokenAsync()
+    const initialReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...commonDeps,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        getDevicePushTokenAsync: () => {
+          markInitialLookupCalled();
+          return new Promise((r) => {
+            resolveInitialLookup = r;
+          });
+        },
+      },
+    });
+    await initialLookupCalled;
+
+    // 2–3. Listener token arrives, stalls in permission check
+    const listenerReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-listener-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...commonDeps,
+        getPermissionsAsync: () => {
+          markListenerPermsCalled();
+          return new Promise((r) => {
+            resolveListenerPerms = r;
+          });
+        },
+      },
+    });
+    await listenerPermsCalled;
+
+    // 4. Initial lookup resolves first and starts HTTP POST for T1
+    resolveInitialLookup({ type: 'fcm', data: 'fcm-init-t1' });
+    await initialFetchEntered;
+
+    // 5. Listener permission check resolves and starts HTTP POST for T2 (supersedes T1)
+    resolveListenerPerms({ granted: true, status: 'granted' });
+    await listenerFetchEntered;
+
+    // 6. Reverse-order HTTP responses: listener finishes first (200), initial finishes second (502)
+    resolveListenerFetch(new Response('{}', { status: 200 }));
+    expect(await listenerReq).toEqual({ registered: true, reason: 'registered' });
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    resolveInitialFetch(new Response('stale failure', { status: 502 }));
+    expect(await initialReq).toEqual({ registered: false, reason: 'stale-session' });
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
+    expect(store.map.has(STATE_KEY)).toBe(false);
+
+    // Confirm second scenario: reverse-order with listener 502 first and initial 200 second
+    resetPushRegistrationStateForTest();
+    const store2 = makeStore();
+    let resInitTok2!: (v: { type: string; data: string }) => void;
+    let markInitTok2!: () => void;
+    const initTok2Ready = new Promise<void>((r) => {
+      markInitTok2 = r;
+    });
+    let resListPerm2!: (v: { granted: boolean; status: string }) => void;
+    let markListPerm2!: () => void;
+    const listPerm2Ready = new Promise<void>((r) => {
+      markListPerm2 = r;
+    });
+    let markInitFetch2!: () => void;
+    let resInitFetch2!: (r: Response) => void;
+    const initFetch2Ready = new Promise<void>((r) => {
+      markInitFetch2 = r;
+    });
+    let markListFetch2!: () => void;
+    let resListFetch2!: (r: Response) => void;
+    const listFetch2Ready = new Promise<void>((r) => {
+      markListFetch2 = r;
+    });
+
+    const deps2 = {
+      platform: 'android',
+      nowMs: () => 130_000,
+      random: () => 0.5,
+      storageGet: store2.get,
+      storageSet: store2.set,
+      storageRemove: store2.remove,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string };
+        if (body.token === 'fcm-init-t1') {
+          markInitFetch2();
+          return new Promise<Response>((r) => {
+            resInitFetch2 = r;
+          });
+        }
+        markListFetch2();
+        return new Promise<Response>((r) => {
+          resListFetch2 = r;
+        });
+      }) as typeof fetch,
+    };
+
+    const initReq2 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...deps2,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        getDevicePushTokenAsync: () => {
+          markInitTok2();
+          return new Promise((r) => {
+            resInitTok2 = r;
+          });
+        },
+      },
+    });
+    await initTok2Ready;
+
+    const listReq2 = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-listener-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...deps2,
+        getPermissionsAsync: () => {
+          markListPerm2();
+          return new Promise((r) => {
+            resListPerm2 = r;
+          });
+        },
+      },
+    });
+    await listPerm2Ready;
+
+    resInitTok2({ type: 'fcm', data: 'fcm-init-t1' });
+    await initFetch2Ready;
+    resListPerm2({ granted: true, status: 'granted' });
+    await listFetch2Ready;
+
+    // Listener fails 502 first, initial returns 200 second -> stale 200 must NOT touch cache or retry state
+    resListFetch2(new Response('transient', { status: 502 }));
+    expect(await listReq2).toEqual({
+      registered: false,
+      reason: 'http-502',
+      status: 502,
+      errorKind: 'transient',
+      retryInMs: 15_000,
+    });
+    const retrySnapshot = store2.map.get(STATE_KEY);
+    expect(JSON.parse(retrySnapshot ?? '{}').token).toBe('fcm-listener-t2');
+
+    resInitFetch2(new Response('{}', { status: 200 }));
+    expect(await initReq2).toEqual({ registered: false, reason: 'stale-session' });
+    expect(store2.map.has(CACHE_KEY)).toBe(false);
+    expect(store2.map.get(STATE_KEY)).toBe(retrySnapshot);
+  });
+
   test('updateCheckBus notifies subscribers and unsubscribes cleanly', () => {
     let count = 0;
     const off = onForcedUpdateCheck(() => {

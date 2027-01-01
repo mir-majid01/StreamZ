@@ -443,6 +443,7 @@ export const registerPushTokenIfPermitted = async ({
         terminal: true,
       };
       await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
       return {
         registered: false,
         reason,
@@ -470,6 +471,7 @@ export const registerPushTokenIfPermitted = async ({
         terminal: false,
       };
       await storageSet(REGISTRATION_STATE_KEY, JSON.stringify(state)).catch(() => undefined);
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
       return {
         registered: false,
         reason,
@@ -545,7 +547,9 @@ export const registerPushTokenIfPermitted = async ({
       registeredAt: nowFn(),
     };
     await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
     await storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
     return { registered: true, reason: 'registered' };
   };
 
