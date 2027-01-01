@@ -2617,3 +2617,135 @@ test('POST /devices/unregister restricts removal to user-<uid> only with safe er
   }
 });
 
+test('POST /devices/register emits sanitized allowlisted diagnostics and never logs upstream error bodies or tokens', async () => {
+  resetGoogleTokenCachesForTest();
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const loggedLines = [];
+  const fcmPosts = [];
+  let oauthFail = false;
+  let failTopics = new Map();
+
+  console.error = (...args) => {
+    loggedLines.push(args.map(String).join(' '));
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://www.googleapis.com/robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com') {
+      return new Response(JSON.stringify({ keys: [PUBLIC_JWK] }), {
+        status: 200,
+        headers: { 'cache-control': 'max-age=300' },
+      });
+    }
+    if (u === 'https://oauth2.googleapis.com/token') {
+      if (oauthFail) {
+        return new Response('SENSITIVE_OAUTH_SECRET_MARKER_REG', { status: 500 });
+      }
+      return new Response(JSON.stringify({ access_token: 'mock-sa-token-reg', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://fcm.googleapis.com/v1/projects/streamz-c98b9/registrations/')) {
+      fcmPosts.push({ url: u, method: init.method, auth: init.headers?.Authorization });
+      const parsed = new URL(u);
+      const topic = parsed.searchParams.get('topicName') || 'unknown';
+      const behavior = failTopics.get(topic);
+      if (behavior === 'throw') {
+        throw new Error('upstream boom SENSITIVE_NET_MARKER_REG (999)');
+      }
+      if (typeof behavior === 'number') {
+        return new Response('SENSITIVE_FCM_BODY_MARKER_REG eyJhbGciOiJSUzI1NiJ9.FAKE', {
+          status: behavior,
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    return originalFetch(url, init);
+  };
+
+  const makeIdToken = (claims) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    return signJwt({
+      aud: 'streamz-c98b9',
+      iss: 'https://securetoken.google.com/streamz-c98b9',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+      ...claims,
+    });
+  };
+
+  const callRegister = (jwt, body) =>
+    worker.fetch(
+      new Request('https://example.workers.dev/devices/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+        },
+        body: JSON.stringify(body),
+      }),
+      baseEnv,
+    );
+
+  const testToken = 'fcm:reg_secret_token_' + 'z'.repeat(32);
+  const userJwt = makeIdToken({ sub: 'uid-reg-sanitize-1' });
+
+  try {
+    // 1. Success path preserves exact 200 response contract
+    const okRes = await callRegister(userJwt, { token: testToken, topic: 'streamz-users' });
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(await okRes.json(), {
+      ok: true,
+      uid: 'uid-reg-sanitize-1',
+      topic: 'streamz-users',
+    });
+    assert.equal(fcmPosts.length, 2);
+
+    // 2. Partial FCM failures return 502 with fixed allowlisted diagnostic categories only
+    loggedLines.length = 0;
+    fcmPosts.length = 0;
+    failTopics = new Map([
+      ['streamz-users', 403],
+      ['user-uid-reg-sanitize-1', 'throw'],
+    ]);
+    const failRes = await callRegister(userJwt, { token: testToken, topic: 'streamz-users' });
+    assert.equal(failRes.status, 502);
+    const failBody = await failRes.json();
+    assert.deepEqual(failBody, { error: 'Topic registration failed' });
+    assert.equal(fcmPosts.length, 2);
+    const fcmLogs = loggedLines.join('\n');
+    assert.match(fcmLogs, /\[worker\] \/devices\/register topic failed topic=streamz-users status=403/);
+    assert.match(fcmLogs, /\[worker\] \/devices\/register topic failed topic=user-topic status=unknown/);
+    assert.equal(fcmLogs.includes('SENSITIVE_FCM_BODY_MARKER_REG'), false);
+    assert.equal(fcmLogs.includes('SENSITIVE_NET_MARKER_REG'), false);
+    assert.equal(fcmLogs.includes('eyJhbGciOiJSUzI1NiJ9'), false);
+    assert.equal(fcmLogs.includes('(999)'), false);
+    assert.equal(fcmLogs.includes(testToken), false);
+    assert.equal(fcmLogs.includes('uid-reg-sanitize-1'), false);
+    assert.equal(fcmLogs.includes(userJwt), false);
+    assert.equal(JSON.stringify(failBody).includes(testToken), false);
+
+    // 3. OAuth setup failure returns 502 with allowlisted error class name only
+    resetGoogleTokenCachesForTest();
+    loggedLines.length = 0;
+    fcmPosts.length = 0;
+    failTopics = new Map();
+    oauthFail = true;
+    const oauthErrRes = await callRegister(userJwt, { token: testToken, topic: 'streamz-users' });
+    assert.equal(oauthErrRes.status, 502);
+    assert.deepEqual(await oauthErrRes.json(), { error: 'Topic registration failed' });
+    assert.equal(fcmPosts.length, 0);
+    const oauthLogs = loggedLines.join('\n');
+    assert.match(oauthLogs, /\[worker\] \/devices\/register setup failed name=Error/);
+    assert.equal(oauthLogs.includes('SENSITIVE_OAUTH_SECRET_MARKER_REG'), false);
+    assert.equal(oauthLogs.includes(testToken), false);
+    assert.equal(oauthLogs.includes(userJwt), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalConsoleError;
+    resetGoogleTokenCachesForTest();
+  }
+});
+

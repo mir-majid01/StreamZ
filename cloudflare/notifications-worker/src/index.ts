@@ -294,30 +294,52 @@ export default {
         ? (requestedTopic as NotificationTopic)
         : 'streamz-users';
 
+      const token = body.token;
       try {
         const accessToken = await getGoogleAccessToken(env);
-        const subs: Array<Promise<void>> = [
-          subscribeTokenToTopic({
-            projectId: env.FIREBASE_PROJECT_ID,
-            accessToken,
-            topic,
-            token: body.token,
-          }),
-        ];
+        const topics: NotificationTopic[] = [topic];
         if (topic === 'streamz-users' && /^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
-          subs.push(
+          topics.push(`user-${caller.uid}`);
+        }
+        const settled = await Promise.allSettled(
+          topics.map((targetTopic) =>
             subscribeTokenToTopic({
               projectId: env.FIREBASE_PROJECT_ID,
               accessToken,
-              topic: `user-${caller.uid}`,
-              token: body.token,
+              topic: targetTopic,
+              token,
             }),
+          ),
+        );
+        let failureCount = 0;
+        settled.forEach((result, i) => {
+          if (result.status !== 'rejected') return;
+          failureCount += 1;
+          const targetTopic = topics[i];
+          const logLabel = targetTopic.startsWith('user-')
+            ? 'user-topic'
+            : ADMIN_TOPICS.includes(targetTopic) || targetTopic === 'streamz-users'
+              ? targetTopic
+              : 'unknown-topic';
+          const msg = result.reason instanceof Error ? result.reason.message : '';
+          const statusMatch = msg.match(/^FCM topic subscribe failed \((\d{3})\):/);
+          const safeStatus = statusMatch ? statusMatch[1] : 'unknown';
+          // Never log raw FCM response bodies, tokens, UIDs, JWTs, credentials, or exception messages.
+          console.error(
+            `[worker] /devices/register topic failed topic=${logLabel} status=${safeStatus}`,
           );
+        });
+        if (failureCount > 0) {
+          return json({ error: 'Topic registration failed' }, 502);
         }
-        await Promise.all(subs);
         return json({ ok: true, uid: caller.uid, topic });
       } catch (err) {
-        console.error('[worker] /devices/register error:', err);
+        const errName =
+          err instanceof Error &&
+          /^(?:Error|TypeError|RangeError|AbortError|SyntaxError)$/.test(err.name)
+            ? err.name
+            : 'Error';
+        console.error(`[worker] /devices/register setup failed name=${errName}`);
         return json({ error: 'Topic registration failed' }, 502);
       }
     }
