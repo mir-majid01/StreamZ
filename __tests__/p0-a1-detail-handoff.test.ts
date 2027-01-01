@@ -199,13 +199,15 @@ jest.mock('@/src/services/AnimeAliasService', () => ({
   fetchAnimeTitleAliases: mockFetchAnimeTitleAliases,
 }));
 
-const mockGetAlternativeTitles = jest.fn(async () => []);
+const mockGetAlternativeTitles = jest.fn(async () => ['Alt Title']);
+const mockGetMovieExternalIds = jest.fn(async () => ({ imdb_id: 'tt0000001' }));
+const mockGetTVExternalIds = jest.fn(async () => ({ imdb_id: 'tt0000002' }));
 jest.mock('@/src/services/TMDBService', () => ({
   TMDBService: {
     getAlternativeTitles: mockGetAlternativeTitles,
     getImageUrl: () => null,
-    getMovieExternalIds: jest.fn(async () => ({ imdb_id: null })),
-    getTVExternalIds: jest.fn(async () => ({ imdb_id: null })),
+    getMovieExternalIds: mockGetMovieExternalIds,
+    getTVExternalIds: mockGetTVExternalIds,
     getMovieSimilar: jest.fn(async () => ({ results: [], total_pages: 1 })),
     getTVSimilar: jest.fn(async () => ({ results: [], total_pages: 1 })),
   },
@@ -529,6 +531,168 @@ describe('P0-A1 — DetailScreen privateVault navigation handoff (DEF-01)', () =
       privateVault: true,
       isAnime: true,
     });
+    await act(async () => renderer.unmount());
+  });
+});
+
+describe('P0-A1 — DetailScreen TMDB external-id guard (DEF-07)', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.clearAllMocks();
+    capturedDetailTVProps = null;
+    mockDetailData = {
+      loading: false,
+      error: null,
+      details: { runtime: 92, number_of_seasons: 1 },
+      trailerKey: null,
+      videos: [],
+      similar: [],
+      seasons: [{ season_number: 1 }],
+      cast: [],
+      crew: [],
+      certification: '',
+      logoPath: null,
+      watchProviders: [],
+    };
+    mockSeasonEpisodes = {
+      episodes: [{ season_number: 1, episode_number: 1, name: 'Episode One', runtime: 22 }],
+      loading: false,
+    };
+    mockResolveAdultVideoByTitle.mockResolvedValue({
+      streams: {
+        bestPlaybackUrl: 'https://cdn.example.invalid/ep1.mp4',
+        headers: {},
+        playbackCandidates: [{ url: 'https://cdn.example.invalid/ep1.mp4', label: '720p MP4', kind: 'mp4' }],
+      },
+    });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('skips getTVExternalIds in privateVault TV mode while keeping getAlternativeTitles on play for adult alias matching', async () => {
+    const navigation = makeNavigation();
+    const item = {
+      id: 99123456,
+      name: 'Private Test Series',
+      overview: '',
+      poster_path: null,
+      backdrop_path: null,
+      first_air_date: '2024-01-01',
+      vote_average: 7,
+      media_type: 'tv' as const,
+    };
+    let renderer: any;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(DetailScreen, {
+          route: { key: 'Detail-tmdb-1', name: 'Detail', params: { item, privateVault: true, isAnime: true } },
+          navigation,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(mockGetTVExternalIds).not.toHaveBeenCalled();
+    expect(mockGetMovieExternalIds).not.toHaveBeenCalled();
+
+    await act(async () => {
+      capturedDetailTVProps.onPlay();
+    });
+    await flushMicrotasks();
+    // External IDs stay suppressed even when playing; alternative titles are
+    // passed directly into resolveAdultVideoByTitle until DEF-05 disables it.
+    expect(mockGetTVExternalIds).not.toHaveBeenCalled();
+    expect(mockGetMovieExternalIds).not.toHaveBeenCalled();
+    expect(mockGetAlternativeTitles).toHaveBeenCalledWith('tv', 99123456);
+    expect(mockResolveAdultVideoByTitle).toHaveBeenCalledWith(
+      expect.objectContaining({ altTitles: expect.arrayContaining(['Alt Title']) }),
+    );
+    await act(async () => renderer.unmount());
+  });
+
+  it('skips getMovieExternalIds in privateVault movie mode', async () => {
+    mockDetailData = { ...mockDetailData, seasons: [] };
+    mockSeasonEpisodes = { episodes: [], loading: false };
+    const navigation = makeNavigation();
+    const item = {
+      id: 88776655,
+      title: 'Private Test Movie',
+      overview: '',
+      poster_path: null,
+      backdrop_path: null,
+      release_date: '2024-01-01',
+      vote_average: 7,
+      media_type: 'movie' as const,
+    };
+    let renderer: any;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(DetailScreen, {
+          route: { key: 'Detail-tmdb-2', name: 'Detail', params: { item, privateVault: true } },
+          navigation,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(mockGetMovieExternalIds).not.toHaveBeenCalled();
+    expect(mockGetTVExternalIds).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+  });
+
+  it('retains getTVExternalIds for normal (privateVault: false) TV detail', async () => {
+    const navigation = makeNavigation();
+    const item = {
+      id: 11223344,
+      name: 'Normal Series',
+      overview: '',
+      poster_path: null,
+      backdrop_path: null,
+      first_air_date: '2024-01-01',
+      vote_average: 7,
+      media_type: 'tv' as const,
+    };
+    let renderer: any;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(DetailScreen, {
+          route: { key: 'Detail-tmdb-3', name: 'Detail', params: { item, privateVault: false } },
+          navigation,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(mockGetTVExternalIds).toHaveBeenCalledWith(11223344);
+    expect(mockGetMovieExternalIds).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+  });
+
+  it('retains getMovieExternalIds for normal (privateVault: false) movie detail', async () => {
+    mockDetailData = { ...mockDetailData, seasons: [] };
+    mockSeasonEpisodes = { episodes: [], loading: false };
+    const navigation = makeNavigation();
+    const item = {
+      id: 55667788,
+      title: 'Normal Movie',
+      overview: '',
+      poster_path: null,
+      backdrop_path: null,
+      release_date: '2024-01-01',
+      vote_average: 7,
+      media_type: 'movie' as const,
+    };
+    let renderer: any;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(DetailScreen, {
+          route: { key: 'Detail-tmdb-4', name: 'Detail', params: { item, privateVault: false } },
+          navigation,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(mockGetMovieExternalIds).toHaveBeenCalledWith(55667788);
+    expect(mockGetTVExternalIds).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
   });
 });

@@ -309,6 +309,12 @@ export const DetailScreen = ({
   }, [movie, details, downloadTarget, episodes]);
 
   useEffect(() => {
+    // imdbId only feeds non-vault dwell prefetch and downloads, both disabled
+    // under privateVault; skip TMDB external-id lookups in vault mode.
+    if (privateVault) {
+      setImdbId(null);
+      return;
+    }
     let cancelled = false;
     const request = movie
       ? TMDBService.getMovieExternalIds(item.id)
@@ -321,7 +327,7 @@ export const DetailScreen = ({
     return () => {
       cancelled = true;
     };
-  }, [item.id, movie]);
+  }, [item.id, movie, privateVault]);
 
   const year = (() => {
     const d = getReleaseDate(item);
