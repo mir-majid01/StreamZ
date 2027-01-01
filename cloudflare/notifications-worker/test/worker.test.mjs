@@ -2433,3 +2433,194 @@ test('mangaRelay allows only verified CDN images, falls back from MangaDex to Ma
   assert.equal(rescued.chapters[0].id, 'mp:chapters/1-10001000/berserk-chapter-1');
 });
 
+test('POST /devices/unregister removes user-<uid>, streamz-users, and role-gated ADMIN_TOPICS with safe partial-failure handling', async () => {
+  resetGoogleTokenCachesForTest();
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const loggedLines = [];
+  const fcmDeletes = [];
+  let oauthCalls = 0;
+  let oauthFail = false;
+  let failTopics = new Map();
+
+  console.error = (...args) => {
+    loggedLines.push(args.map(String).join(' '));
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://www.googleapis.com/robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com') {
+      return new Response(JSON.stringify({ keys: [PUBLIC_JWK] }), {
+        status: 200,
+        headers: { 'cache-control': 'max-age=300' },
+      });
+    }
+    if (u === 'https://oauth2.googleapis.com/token') {
+      oauthCalls += 1;
+      if (oauthFail) {
+        return new Response('SENSITIVE_OAUTH_BODY_MARKER', { status: 500 });
+      }
+      return new Response(JSON.stringify({ access_token: 'mock-sa-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://fcm.googleapis.com/v1/projects/streamz-c98b9/registrations/')) {
+      fcmDeletes.push({ url: u, method: init.method, auth: init.headers?.Authorization });
+      const match = u.match(/\/topicSubscriptions\/([^?]+)\?allowMissing=true$/);
+      const topic = match ? decodeURIComponent(match[1]) : 'unknown';
+      const behavior = failTopics.get(topic);
+      if (behavior === 'throw') {
+        throw new Error('network boom SENSITIVE_NET_MARKER');
+      }
+      if (typeof behavior === 'number') {
+        return new Response('SENSITIVE_FCM_BODY_MARKER', { status: behavior });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    return originalFetch(url, init);
+  };
+
+  const makeIdToken = (claims) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    return signJwt({
+      aud: 'streamz-c98b9',
+      iss: 'https://securetoken.google.com/streamz-c98b9',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+      ...claims,
+    });
+  };
+
+  const callUnregister = (jwt, body) =>
+    worker.fetch(
+      new Request('https://example.workers.dev/devices/unregister', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+        },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+      baseEnv,
+    );
+
+  const extractTopics = () =>
+    fcmDeletes.map((call) => {
+      assert.equal(call.method, 'DELETE');
+      assert.equal(call.auth, 'Bearer mock-sa-token');
+      assert.ok(call.url.endsWith('?allowMissing=true'));
+      const m = call.url.match(/\/topicSubscriptions\/([^?]+)\?allowMissing=true$/);
+      return decodeURIComponent(m[1]);
+    });
+
+  const testToken = 'fcm:device/token+special_' + 'a'.repeat(32);
+
+  try {
+    // 1. Auth and payload validation happen before OAuth/FCM calls
+    assert.equal((await callUnregister(null, { token: testToken })).status, 401);
+    assert.equal((await callUnregister('bad.jwt.value', { token: testToken })).status, 401);
+    const userJwt = makeIdToken({ sub: 'uid-regular-1' });
+    assert.equal((await callUnregister(userJwt, '{not-json')).status, 400);
+    assert.equal((await callUnregister(userJwt, { token: 'too-short' })).status, 400);
+    assert.equal(oauthCalls, 0);
+    assert.equal(fcmDeletes.length, 0);
+
+    // 2. Regular user: ignores client-supplied role/topic claims, removes user-<uid> + streamz-users
+    const regRes = await callUnregister(userJwt, {
+      token: testToken,
+      role: 'admin',
+      topic: 'keys-stock',
+      topics: ['keys-stock', 'expirations', 'abuse-signals'],
+    });
+    assert.equal(regRes.status, 200);
+    assert.deepEqual(await regRes.json(), { ok: true });
+    assert.deepEqual(extractTopics().sort(), ['streamz-users', 'user-uid-regular-1']);
+    assert.ok(fcmDeletes[0].url.includes(encodeURIComponent(testToken)));
+
+    // 3. Unusual uid still unsubscribes streamz-users without emitting malformed user topic
+    fcmDeletes.length = 0;
+    const weirdUidJwt = makeIdToken({ sub: 'bad uid!', role: 'user' });
+    const weirdRes = await callUnregister(weirdUidJwt, { token: testToken });
+    assert.equal(weirdRes.status, 200);
+    assert.deepEqual(await weirdRes.json(), { ok: true });
+    assert.deepEqual(extractTopics(), ['streamz-users']);
+
+    // 4. Verified admin role removes user-<uid>, streamz-users, and all ADMIN_TOPICS
+    fcmDeletes.length = 0;
+    const adminJwt = makeIdToken({ sub: 'uid-admin-1', role: 'admin' });
+    const adminRes = await callUnregister(adminJwt, { token: testToken });
+    assert.equal(adminRes.status, 200);
+    assert.deepEqual(await adminRes.json(), { ok: true });
+    assert.deepEqual(extractTopics().sort(), [
+      'abuse-signals',
+      'expirations',
+      'keys-stock',
+      'streamz-users',
+      'user-uid-admin-1',
+    ]);
+
+    // 5. Verified manager role also removes all ADMIN_TOPICS
+    fcmDeletes.length = 0;
+    const managerJwt = makeIdToken({ sub: 'uid-mgr-1', role: 'manager' });
+    const managerRes = await callUnregister(managerJwt, { token: testToken });
+    assert.equal(managerRes.status, 200);
+    assert.deepEqual(await managerRes.json(), { ok: true });
+    assert.deepEqual(extractTopics().sort(), [
+      'abuse-signals',
+      'expirations',
+      'keys-stock',
+      'streamz-users',
+      'user-uid-mgr-1',
+    ]);
+
+    // 6. Partial failure: attempts every topic via allSettled, returns 502, logs sanitized lines only
+    fcmDeletes.length = 0;
+    loggedLines.length = 0;
+    failTopics = new Map([
+      ['streamz-users', 500],
+      ['expirations', 'throw'],
+      ['user-uid-admin-1', 403],
+    ]);
+    const partialRes = await callUnregister(adminJwt, { token: testToken });
+    assert.equal(partialRes.status, 502);
+    const partialBody = await partialRes.json();
+    assert.deepEqual(partialBody, { error: 'Topic unregistration failed' });
+    assert.deepEqual(extractTopics().sort(), [
+      'abuse-signals',
+      'expirations',
+      'keys-stock',
+      'streamz-users',
+      'user-uid-admin-1',
+    ]);
+    const combinedLogs = loggedLines.join('\n');
+    assert.match(combinedLogs, /topic=user-topic status=403/);
+    assert.match(combinedLogs, /topic=streamz-users status=500/);
+    assert.match(combinedLogs, /topic=expirations status=unknown/);
+    assert.equal(combinedLogs.includes(testToken), false);
+    assert.equal(combinedLogs.includes('uid-admin-1'), false);
+    assert.equal(combinedLogs.includes('SENSITIVE_FCM_BODY_MARKER'), false);
+    assert.equal(combinedLogs.includes('SENSITIVE_NET_MARKER'), false);
+    assert.equal(JSON.stringify(partialBody).includes(testToken), false);
+
+    // 7. OAuth setup failure returns sanitized 502 without leaking upstream text
+    resetGoogleTokenCachesForTest();
+    fcmDeletes.length = 0;
+    loggedLines.length = 0;
+    failTopics = new Map();
+    oauthFail = true;
+    const oauthErrRes = await callUnregister(userJwt, { token: testToken });
+    assert.equal(oauthErrRes.status, 502);
+    assert.deepEqual(await oauthErrRes.json(), { error: 'Topic unregistration failed' });
+    assert.equal(fcmDeletes.length, 0);
+    const oauthLogs = loggedLines.join('\n');
+    assert.match(oauthLogs, /setup failed name=Error/);
+    assert.equal(oauthLogs.includes('SENSITIVE_OAUTH_BODY_MARKER'), false);
+    assert.equal(oauthLogs.includes(testToken), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalConsoleError;
+    resetGoogleTokenCachesForTest();
+  }
+});
+

@@ -336,23 +336,47 @@ export default {
       if (!isValidFcmToken(body.token)) {
         return json({ error: 'Invalid FCM token' }, 400);
       }
+      const token = body.token;
       try {
         const accessToken = await getGoogleAccessToken(env);
-        const tasks: Array<Promise<void>> = [];
+        const topics: NotificationTopic[] = ['streamz-users'];
         if (/^[A-Za-z0-9_.-]+$/.test(caller.uid)) {
-          tasks.push(
+          topics.unshift(`user-${caller.uid}`);
+        }
+        // Trust only the role claim verified by verifyFirebaseIdToken, never request body fields.
+        if (caller.role === 'admin' || caller.role === 'manager') {
+          topics.push(...ADMIN_TOPICS);
+        }
+        const settled = await Promise.allSettled(
+          topics.map((topic) =>
             unsubscribeTokenFromTopic({
               projectId: env.FIREBASE_PROJECT_ID,
               accessToken,
-              topic: `user-${caller.uid}`,
-              token: body.token,
+              topic,
+              token,
             }),
+          ),
+        );
+        let failureCount = 0;
+        settled.forEach((result, i) => {
+          if (result.status !== 'rejected') return;
+          failureCount += 1;
+          const topic = topics[i];
+          const logLabel = topic.startsWith('user-') ? 'user-topic' : topic;
+          const msg = result.reason instanceof Error ? result.reason.message : '';
+          const statusMatch = msg.match(/\((\d{3})\)/);
+          // Never log the FCM token, UID-token pairs, or raw upstream response text.
+          console.error(
+            `[worker] /devices/unregister topic failed topic=${logLabel} status=${statusMatch ? statusMatch[1] : 'unknown'}`,
           );
+        });
+        if (failureCount > 0) {
+          return json({ error: 'Topic unregistration failed' }, 502);
         }
-        await Promise.all(tasks);
         return json({ ok: true });
       } catch (err) {
-        console.error('[worker] /devices/unregister error:', err);
+        const errName = err instanceof Error ? err.name : 'Error';
+        console.error(`[worker] /devices/unregister setup failed name=${errName}`);
         return json({ error: 'Topic unregistration failed' }, 502);
       }
     }
