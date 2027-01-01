@@ -90,6 +90,8 @@ let nextCallSeq = 0;
 let activeUid: string | null = null;
 const tokenSeqByUid = new Map<string, { token: string; seq: number }>();
 const inFlightRegistrations = new Map<string, Promise<RegisterPushResult>>();
+const unregisterBarriers = new Map<string, Promise<void>>();
+let unknownUnregisterBarrier: Promise<void> | null = null;
 let storageMutationChain: Promise<void> = Promise.resolve();
 
 /**
@@ -107,12 +109,55 @@ const enqueueStorageOp = <T>(op: () => Promise<T>): Promise<T> => {
   return next;
 };
 
+const attachUnregisterBarrier = (barrierUid: string | null): (() => void) => {
+  let releaseSelf!: () => void;
+  const selfDone = new Promise<void>((resolve) => {
+    releaseSelf = resolve;
+  });
+  if (barrierUid) {
+    const prev = unregisterBarriers.get(barrierUid);
+    const tail = prev ? prev.then(() => selfDone) : selfDone;
+    unregisterBarriers.set(barrierUid, tail);
+    return () => {
+      releaseSelf();
+      // Delete only if no newer overlapping unregister has chained onto this UID.
+      void tail.finally(() => {
+        if (unregisterBarriers.get(barrierUid) === tail) {
+          unregisterBarriers.delete(barrierUid);
+        }
+      });
+    };
+  }
+  const prev = unknownUnregisterBarrier;
+  const tail = prev ? prev.then(() => selfDone) : selfDone;
+  unknownUnregisterBarrier = tail;
+  return () => {
+    releaseSelf();
+    void tail.finally(() => {
+      if (unknownUnregisterBarrier === tail) {
+        unknownUnregisterBarrier = null;
+      }
+    });
+  };
+};
+
+const waitForPendingUnregister = async (uid: string): Promise<void> => {
+  while (true) {
+    const unknown = unknownUnregisterBarrier;
+    const perUid = unregisterBarriers.get(uid);
+    if (!unknown && !perUid) return;
+    await Promise.all([unknown, perUid].filter(Boolean));
+  }
+};
+
 /** Test helper to clear module-level concurrency and epoch state between cases. */
 export const resetPushRegistrationStateForTest = (): void => {
   sessionEpoch += 1;
   activeUid = null;
   tokenSeqByUid.clear();
   inFlightRegistrations.clear();
+  unregisterBarriers.clear();
+  unknownUnregisterBarrier = null;
 };
 
 const matchesContext = (
@@ -411,6 +456,11 @@ export const registerPushTokenIfPermitted = async ({
   }
 
   const runRegistration = async (): Promise<RegisterPushResult> => {
+    // Wait for any pending unregister barrier for this UID (or unattributed cold-start
+    // unregister) before reading cache or dispatching registration.
+    await waitForPendingUnregister(uid);
+    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+
     const nowMs = nowFn();
 
     const cached = await readJsonSafely<CachedRegistration>(storageGet, REGISTRATION_CACHE_KEY);
@@ -590,6 +640,7 @@ export const registerPushTokenIfPermitted = async ({
 };
 
 export const unregisterPushNotifications = async (opts: {
+  uid?: string | null;
   workerUrl: string;
   getIdToken: () => Promise<string | null>;
   fetchFn?: typeof fetch;
@@ -597,20 +648,92 @@ export const unregisterPushNotifications = async (opts: {
   storageRemove?: (key: string) => Promise<void>;
   timeoutMs?: number;
 }): Promise<void> => {
-  // Invalidate any in-flight registration immediately on sign-out.
-  sessionEpoch += 1;
-  activeUid = null;
-  tokenSeqByUid.clear();
+  // Capture the initiating identity before clearing activeUid; never infer from a later user.
+  const explicitUid = typeof opts.uid === 'string' && opts.uid.trim() ? opts.uid.trim() : null;
+  const initiatedUid = explicitUid ?? activeUid;
+  const tearsDownActiveSession = !initiatedUid || activeUid === initiatedUid;
+  if (tearsDownActiveSession) {
+    // Invalidate any in-flight registration for this session immediately on sign-out.
+    sessionEpoch += 1;
+    activeUid = null;
+    tokenSeqByUid.clear();
+  }
+  const releaseBarrier = attachUnregisterBarrier(initiatedUid);
 
   const cleanWorker = opts.workerUrl.trim().replace(/\/+$/, '');
   const fetchFn = opts.fetchFn ?? fetch;
   const storageGet = opts.storageGet ?? ((k) => AsyncStorage.getItem(k));
   const storageRemove = opts.storageRemove ?? ((k) => AsyncStorage.removeItem(k));
   const timeoutMs = opts.timeoutMs ?? REGISTER_TIMEOUT_MS;
+  let storageFailureCount = 0;
+
+  const readEntry = async (
+    key: string,
+  ): Promise<{ exists: boolean; uid: string | null; token: string | null; parseError: boolean }> => {
+    let raw: string | null;
+    try {
+      raw = await storageGet(key);
+    } catch {
+      storageFailureCount += 1;
+      return { exists: false, uid: null, token: null, parseError: false };
+    }
+    if (!raw) return { exists: false, uid: null, token: null, parseError: false };
+    try {
+      const parsed = JSON.parse(raw) as Partial<CachedRegistration & PersistedRetryState>;
+      const entryUid =
+        typeof parsed?.uid === 'string' && parsed.uid.trim() ? parsed.uid.trim() : null;
+      const entryToken =
+        typeof parsed?.token === 'string' && parsed.token.trim() ? parsed.token.trim() : null;
+      return { exists: true, uid: entryUid, token: entryToken, parseError: false };
+    } catch {
+      return { exists: true, uid: null, token: null, parseError: true };
+    }
+  };
+
+  const removeIfOwned = async (
+    key: string,
+    entry: { exists: boolean; uid: string | null; parseError: boolean },
+    ownerUid: string | null,
+  ): Promise<void> => {
+    if (!entry.exists) return;
+    // Never delete another account's entry; delete corrupt JSON unconditionally.
+    const shouldDelete =
+      entry.parseError ||
+      (ownerUid !== null && entry.uid === ownerUid);
+    if (!shouldDelete) return;
+    try {
+      await storageRemove(key);
+    } catch {
+      storageFailureCount += 1;
+    }
+  };
+
+  let effectiveUid: string | null = initiatedUid;
+  let tokenToUnregister: string | null = null;
+
   try {
-    const raw = await storageGet(REGISTRATION_CACHE_KEY);
-    const cached = raw ? (JSON.parse(raw) as Partial<CachedRegistration>) : null;
-    if (cached?.token && cleanWorker) {
+    // Phase 1: serialize read + local invalidation BEFORE remote unregister so a new
+    // same-UID registration cannot read a stale cache entry while remote POST is pending.
+    await enqueueStorageOp(async () => {
+      const [cached, retryState] = await Promise.all([
+        readEntry(REGISTRATION_CACHE_KEY),
+        readEntry(REGISTRATION_STATE_KEY),
+      ]);
+      // Only infer from cached.uid on an unattributed cold-start call.
+      if (effectiveUid === null && cached.uid) {
+        effectiveUid = cached.uid;
+      }
+      // Strict ownership rule: never select a token belonging to another UID.
+      tokenToUnregister =
+        effectiveUid !== null && cached.uid === effectiveUid ? cached.token : null;
+      await Promise.all([
+        removeIfOwned(REGISTRATION_CACHE_KEY, cached, effectiveUid),
+        removeIfOwned(REGISTRATION_STATE_KEY, retryState, effectiveUid),
+      ]);
+    });
+
+    // Phase 2: remote unregister using the token captured in Phase 1 only.
+    if (tokenToUnregister && cleanWorker) {
       const idToken = await opts.getIdToken().catch(() => null);
       if (idToken) {
         await fetchWithTimeout(
@@ -622,7 +745,7 @@ export const unregisterPushNotifications = async (opts: {
               Authorization: `Bearer ${idToken}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ token: cached.token }),
+            body: JSON.stringify({ token: tokenToUnregister }),
           },
           timeoutMs,
         ).catch(() => undefined);
@@ -631,11 +754,23 @@ export const unregisterPushNotifications = async (opts: {
   } catch {
     // Best-effort cleanup on sign-out.
   } finally {
+    // Phase 3: final UID-conditional cleanup before releasing the barrier. Never
+    // re-select a token or touch another account's cache/retry state.
     await enqueueStorageOp(async () => {
-      await Promise.all([
-        storageRemove(REGISTRATION_CACHE_KEY).catch(() => undefined),
-        storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined),
+      const [cached, retryState] = await Promise.all([
+        readEntry(REGISTRATION_CACHE_KEY),
+        readEntry(REGISTRATION_STATE_KEY),
       ]);
+      await Promise.all([
+        removeIfOwned(REGISTRATION_CACHE_KEY, cached, effectiveUid),
+        removeIfOwned(REGISTRATION_STATE_KEY, retryState, effectiveUid),
+      ]);
+    }).catch(() => {
+      storageFailureCount += 1;
     });
+    if (storageFailureCount > 0) {
+      console.warn(`[push] unregister storage cleanup failed count=${storageFailureCount}`);
+    }
+    releaseBarrier();
   }
 };

@@ -74,6 +74,7 @@ export async function signOut(): Promise<void> {
   // Unregister user-scoped FCM topic while the ID token is still valid.
   if (prevUser) {
     await unregisterPushNotifications({
+      uid: prevUid,
       workerUrl: NOTIFICATIONS_CONFIG.workerUrl,
       getIdToken: () => prevUser.getIdToken(),
     }).catch(() => undefined);

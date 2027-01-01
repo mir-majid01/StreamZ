@@ -1665,11 +1665,11 @@ describe('PushNotificationService', () => {
     releaseT1Set();
     const [r1] = await Promise.all([p1, unregPromise]);
     expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    // Phase 1 runs after T1's write, sees { uid: 'u1', token: 'T1' }, deletes CACHE_KEY, and unregisters remotely.
     expect(events).toEqual([
       `set-start:${CACHE_KEY}:T1`,
       `set-end:${CACHE_KEY}:T1`,
       `remove:${CACHE_KEY}`,
-      `remove:${STATE_KEY}`,
     ]);
     expect(store.map.has(CACHE_KEY)).toBe(false);
     expect(store.map.has(STATE_KEY)).toBe(false);
@@ -1696,7 +1696,7 @@ describe('PushNotificationService', () => {
       },
     });
     expect(u1Resign).toEqual({ registered: true, reason: 'registered' });
-    expect(fetches).toEqual(['reg-1', 'reg-2']);
+    expect(fetches).toEqual(['reg-1', 'unreg', 'reg-2']);
     expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T1');
   });
 
@@ -1765,10 +1765,10 @@ describe('PushNotificationService', () => {
     releaseT1Set();
     const [r1] = await Promise.all([p1, unregPromise]);
     expect(r1).toEqual({ registered: false, reason: 'stale-session' });
+    // Phase 1 removes only the existing owned STATE_KEY entry (CACHE_KEY was never written).
     expect(events).toEqual([
       `set-start:${STATE_KEY}:T1`,
       `set-end:${STATE_KEY}:T1`,
-      `remove:${CACHE_KEY}`,
       `remove:${STATE_KEY}`,
     ]);
     expect(store.map.has(CACHE_KEY)).toBe(false);
@@ -1866,6 +1866,524 @@ describe('PushNotificationService', () => {
     expect(fetches).toEqual(['T1', 'T2']);
     expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('T2');
     expect(store.map.has(STATE_KEY)).toBe(false);
+  });
+
+  test('Task E A & A-cached: same-UID registration waits on pending unregister barrier and never returns cached', async () => {
+    const store = makeStore();
+    store.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U',
+        token: 'T',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    const fetches: string[] = [];
+    let unregStarted!: () => void;
+    let releaseUnreg!: () => void;
+    const unregInFlight = new Promise<void>((r) => {
+      unregStarted = r;
+    });
+
+    const unregP = unregisterPushNotifications({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U',
+      storageGet: store.get,
+      storageRemove: store.remove,
+      fetchFn: (async () => {
+        fetches.push('unreg-POST');
+        unregStarted();
+        await new Promise<void>((r) => {
+          releaseUnreg = r;
+        });
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await unregInFlight;
+
+    // Cache is already cleared before remote POST completes
+    expect(store.map.has(CACHE_KEY)).toBe(false);
+
+    // Same-UID, same-token, same-version registration must WAIT for unregister barrier
+    const regP = registerPushTokenIfPermitted({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T',
+      getIdToken: async () => 'id-U',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          fetches.push('reg-new-200');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(fetches).toEqual(['unreg-POST']);
+
+    releaseUnreg();
+    const [, regRes] = await Promise.all([unregP, regP]);
+    expect(regRes).toEqual({ registered: true, reason: 'registered' });
+    expect(fetches).toEqual(['unreg-POST', 'reg-new-200']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}')).toMatchObject({
+      uid: 'U',
+      token: 'T',
+      appVersion: '2.3.30',
+    });
+
+    // Subsequent call hits the newly persisted cache (no redundant POST)
+    const cachedAgain = await registerPushTokenIfPermitted({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T',
+      getIdToken: async () => 'id-U',
+      deps: {
+        platform: 'android',
+        nowMs: () => 3_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          throw new Error('must not re-fetch');
+        }) as typeof fetch,
+      },
+    });
+    expect(cachedAgain).toEqual({ registered: false, reason: 'cached' });
+  });
+
+  test('Task E B1: failed new registration after pending unregister preserves its retry backoff', async () => {
+    const store = makeStore();
+    store.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U',
+        token: 'T',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    const fetches: string[] = [];
+    let unregStarted!: () => void;
+    let releaseUnreg!: () => void;
+    const unregInFlight = new Promise<void>((r) => {
+      unregStarted = r;
+    });
+
+    const unregP = unregisterPushNotifications({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U',
+      storageGet: store.get,
+      storageRemove: store.remove,
+      fetchFn: (async () => {
+        fetches.push('unreg-POST');
+        unregStarted();
+        await new Promise<void>((r) => {
+          releaseUnreg = r;
+        });
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await unregInFlight;
+
+    const regFailP = registerPushTokenIfPermitted({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T',
+      getIdToken: async () => 'id-U',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          fetches.push('reg-502');
+          return new Response('{}', { status: 502 });
+        }) as typeof fetch,
+      },
+    });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(fetches).toEqual(['unreg-POST']);
+
+    releaseUnreg();
+    const [, failRes] = await Promise.all([unregP, regFailP]);
+    expect(failRes).toEqual({
+      registered: false,
+      reason: 'http-502',
+      status: 502,
+      errorKind: 'transient',
+      retryInMs: 15_000,
+    });
+    expect(JSON.parse(store.map.get(STATE_KEY) ?? '{}').uid).toBe('U');
+
+    // Immediate retry must honor the persisted backoff (no network request)
+    const skipped = await registerPushTokenIfPermitted({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T',
+      getIdToken: async () => 'id-U',
+      deps: {
+        platform: 'android',
+        nowMs: () => 3_000,
+        random: () => 0.5,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          throw new Error('must honor backoff');
+        }) as typeof fetch,
+      },
+    });
+    expect(skipped).toEqual({
+      registered: false,
+      reason: 'http-502',
+      status: 502,
+      errorKind: 'transient',
+      retryInMs: 14_000,
+      skippedByBackoff: true,
+    });
+  });
+
+  test('Task E B2 & ownership: delayed U1 unregister never unregisters or deletes U2 cache or retry state', async () => {
+    // Part 1: U1 unregister suspended, U2 registers immediately (not blocked by U1), U1 cleanup finishes
+    const store = makeStore();
+    store.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U1',
+        token: 'T1',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    const fetches: string[] = [];
+    let unregStarted!: () => void;
+    let releaseUnreg!: () => void;
+    const unregInFlight = new Promise<void>((r) => {
+      unregStarted = r;
+    });
+
+    const unregU1 = unregisterPushNotifications({
+      uid: 'U1',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U1',
+      storageGet: store.get,
+      storageRemove: store.remove,
+      fetchFn: (async (_u: string, init?: RequestInit) => {
+        fetches.push(`unreg:${JSON.parse(String(init?.body ?? '{}')).token}`);
+        unregStarted();
+        await new Promise<void>((r) => {
+          releaseUnreg = r;
+        });
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await unregInFlight;
+
+    // U2 proceeds without waiting on U1's barrier and persists U2 cache
+    const regU2 = await registerPushTokenIfPermitted({
+      uid: 'U2',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T2',
+      getIdToken: async () => 'id-U2',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          fetches.push('reg-U2');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    expect(regU2).toEqual({ registered: true, reason: 'registered' });
+    releaseUnreg();
+    await unregU1;
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}')).toMatchObject({ uid: 'U2', token: 'T2' });
+    expect(fetches).toEqual(['unreg:T1', 'reg-U2']);
+
+    // Part 2: Delayed U1 unregister starts AFTER U2 already persisted cache and retry state -> zero remote call, zero delete
+    store.map.set(
+      STATE_KEY,
+      JSON.stringify({
+        uid: 'U2',
+        token: 'T2',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        consecutiveFailures: 1,
+        lastFailureAt: 2_500,
+        nextRetryAt: 17_500,
+        lastReason: 'http-502',
+        lastStatus: 502,
+        terminal: false,
+      }),
+    );
+    const cacheBefore = store.map.get(CACHE_KEY);
+    const stateBefore = store.map.get(STATE_KEY);
+    const delayedFetches: string[] = [];
+    await unregisterPushNotifications({
+      uid: 'U1',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U1',
+      storageGet: store.get,
+      storageRemove: store.remove,
+      fetchFn: (async () => {
+        delayedFetches.push('MUST_NOT_SEND');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(delayedFetches).toEqual([]);
+    expect(store.map.get(CACHE_KEY)).toBe(cacheBefore);
+    expect(store.map.get(STATE_KEY)).toBe(stateBefore);
+  });
+
+  test('Task E: overlapping unregisters, cold-start unattributed barrier, and remote/storage failure recovery', async () => {
+    // 1. Overlapping unregisters for U: reg(U) must wait for BOTH unreg1 and unreg2
+    const store = makeStore();
+    store.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U',
+        token: 'T',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    let u1Started!: () => void;
+    let releaseU1!: () => void;
+    const u1InFlight = new Promise<void>((r) => {
+      u1Started = r;
+    });
+    let u2Started!: () => void;
+    let releaseU2!: () => void;
+    const u2InFlight = new Promise<void>((r) => {
+      u2Started = r;
+    });
+    const order: string[] = [];
+
+    const unreg1 = unregisterPushNotifications({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U',
+      storageGet: store.get,
+      storageRemove: store.remove,
+      fetchFn: (async () => {
+        order.push('u1-start');
+        u1Started();
+        await new Promise<void>((r) => {
+          releaseU1 = r;
+        });
+        order.push('u1-end');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await u1InFlight;
+
+    const unreg2 = unregisterPushNotifications({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-U',
+      storageGet: async (k) =>
+        k === CACHE_KEY
+          ? JSON.stringify({ uid: 'U', token: 'T2', workerUrl: WORKER_URL, topic: 'streamz-users', appVersion: '2.3.30', registeredAt: 1_000 })
+          : store.get(k),
+      storageRemove: store.remove,
+      fetchFn: (async () => {
+        order.push('u2-start');
+        u2Started();
+        await new Promise<void>((r) => {
+          releaseU2 = r;
+        });
+        order.push('u2-end');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await u2InFlight;
+
+    const regAfterBoth = registerPushTokenIfPermitted({
+      uid: 'U',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T3',
+      getIdToken: async () => 'id-U',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: store.get,
+        storageSet: store.set,
+        storageRemove: store.remove,
+        fetchFn: (async () => {
+          order.push('reg-U');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    releaseU1();
+    await unreg1;
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    // Must still wait on unreg2
+    expect(order).not.toContain('reg-U');
+
+    releaseU2();
+    const [, regRes] = await Promise.all([unreg2, regAfterBoth]);
+    expect(regRes).toEqual({ registered: true, reason: 'registered' });
+    expect(order).toEqual(['u1-start', 'u2-start', 'u1-end', 'u2-end', 'reg-U']);
+
+    // 2. Cold-start unattributed unregister (no opts.uid, no activeUid) blocks concurrent reg until cleanup completes
+    resetPushRegistrationStateForTest();
+    const coldStore = makeStore();
+    coldStore.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U-cold',
+        token: 'T-cold',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    let coldGetStarted!: () => void;
+    let releaseColdGet!: () => void;
+    const coldGetInFlight = new Promise<void>((r) => {
+      coldGetStarted = r;
+    });
+    const coldOrder: string[] = [];
+    const coldUnreg = unregisterPushNotifications({
+      workerUrl: WORKER_URL,
+      getIdToken: async () => 'id-cold',
+      storageGet: async (k) => {
+        if (k === CACHE_KEY && !coldOrder.includes('cold-get')) {
+          coldOrder.push('cold-get');
+          coldGetStarted();
+          await new Promise<void>((r) => {
+            releaseColdGet = r;
+          });
+        }
+        return coldStore.get(k);
+      },
+      storageRemove: coldStore.remove,
+      fetchFn: (async () => {
+        coldOrder.push('cold-unreg-POST');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await coldGetInFlight;
+    const coldReg = registerPushTokenIfPermitted({
+      uid: 'U-cold',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T-cold',
+      getIdToken: async () => 'id-cold',
+      deps: {
+        platform: 'android',
+        nowMs: () => 2_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: coldStore.get,
+        storageSet: coldStore.set,
+        storageRemove: coldStore.remove,
+        fetchFn: (async () => {
+          coldOrder.push('cold-reg-POST');
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(coldOrder).toEqual(['cold-get']);
+    releaseColdGet();
+    const [, coldRegRes] = await Promise.all([coldUnreg, coldReg]);
+    expect(coldRegRes).toEqual({ registered: true, reason: 'registered' });
+    expect(coldOrder).toEqual(['cold-get', 'cold-unreg-POST', 'cold-reg-POST']);
+
+    // 3. Remote failure & storage failure: local cleanup completes where possible, failure warned, barrier releases, queue stays healthy
+    resetPushRegistrationStateForTest();
+    const failStore = makeStore();
+    failStore.map.set(
+      CACHE_KEY,
+      JSON.stringify({
+        uid: 'U-fail',
+        token: 'SECRET_TOKEN_SHOULD_NOT_LOG',
+        workerUrl: 'https://notify.workers.dev',
+        topic: 'streamz-users',
+        appVersion: '2.3.30',
+        registeredAt: 1_000,
+      }),
+    );
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await unregisterPushNotifications({
+        uid: 'U-fail',
+        workerUrl: WORKER_URL,
+        getIdToken: async () => 'id-fail',
+        storageGet: failStore.get,
+        storageRemove: async () => {
+          throw new Error('disk error SECRET_TOKEN_SHOULD_NOT_LOG');
+        },
+        fetchFn: (async () => {
+          throw new Error('network down');
+        }) as typeof fetch,
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const warnMsg = String(warnSpy.mock.calls[0][0]);
+      expect(warnMsg).toMatch(/^\[push\] unregister storage cleanup failed count=\d+$/);
+      expect(warnMsg).not.toContain('SECRET_TOKEN_SHOULD_NOT_LOG');
+      expect(warnMsg).not.toContain('U-fail');
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    const afterFail = await registerPushTokenIfPermitted({
+      uid: 'U-next',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'T-next',
+      getIdToken: async () => 'id-next',
+      deps: {
+        platform: 'android',
+        nowMs: () => 3_000,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+        storageGet: failStore.get,
+        storageSet: failStore.set,
+        storageRemove: failStore.remove,
+        fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+      },
+    });
+    expect(afterFail).toEqual({ registered: true, reason: 'registered' });
+    expect(JSON.parse(failStore.map.get(CACHE_KEY) ?? '{}')).toMatchObject({
+      uid: 'U-next',
+      token: 'T-next',
+    });
   });
 
   test('updateCheckBus notifies subscribers and unsubscribes cleanly', () => {

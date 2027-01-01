@@ -65,6 +65,7 @@ jest.mock('@/src/services/PushNotificationService', () => ({
 }));
 
 import { signInWithGoogle, signOut } from '@/src/firebase/auth/googleAuth';
+import { unregisterPushNotifications } from '@/src/services/PushNotificationService';
 
 describe('Google Auth account selection after logout', () => {
   beforeEach(() => {
@@ -77,6 +78,9 @@ describe('Google Auth account selection after logout', () => {
   it('configures GoogleSignin before revoking and signing out so cold-started sessions clear GMS cache', async () => {
     await signOut();
 
+    expect(unregisterPushNotifications).toHaveBeenCalledWith(
+      expect.objectContaining({ uid: 'uid-1' }),
+    );
     expect(mockGoogleConfigure).toHaveBeenCalledTimes(1);
     expect(mockRevokeAccess).toHaveBeenCalledTimes(1);
     expect(mockGoogleSignOut).toHaveBeenCalledTimes(1);
