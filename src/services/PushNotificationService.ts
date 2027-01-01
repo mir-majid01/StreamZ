@@ -92,7 +92,12 @@ const tokenSeqByUid = new Map<string, { token: string; seq: number }>();
 const inFlightRegistrations = new Map<string, Promise<RegisterPushResult>>();
 const unregisterBarriers = new Map<string, Promise<void>>();
 let unknownUnregisterBarrier: Promise<void> | null = null;
+const dirtyStorageUids = new Set<string>();
+let dirtyStorageUnknown = false;
 let storageMutationChain: Promise<void> = Promise.resolve();
+
+const isStorageDirtyForUid = (uid: string): boolean =>
+  dirtyStorageUnknown || dirtyStorageUids.has(uid);
 
 /**
  * Serializes all mutations of REGISTRATION_CACHE_KEY and REGISTRATION_STATE_KEY
@@ -158,6 +163,8 @@ export const resetPushRegistrationStateForTest = (): void => {
   inFlightRegistrations.clear();
   unregisterBarriers.clear();
   unknownUnregisterBarrier = null;
+  dirtyStorageUids.clear();
+  dirtyStorageUnknown = false;
 };
 
 const matchesContext = (
@@ -462,35 +469,42 @@ export const registerPushTokenIfPermitted = async ({
     if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
 
     const nowMs = nowFn();
+    // waitForPendingUnregister above already orders this read after any active unregister's
+    // Phase 3 dirty-state update; reading synchronously avoids blocking T2's fetch behind T1's
+    // suspended storageSet on the mutation queue.
+    const bypassPersisted = isStorageDirtyForUid(uid);
 
-    const cached = await readJsonSafely<CachedRegistration>(storageGet, REGISTRATION_CACHE_KEY);
-    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
-    if (isCachedRegistrationValid(cached, ctx, nowMs)) {
-      return { registered: false, reason: 'cached' };
-    }
-
-    const rawRetry = await readJsonSafely<PersistedRetryState>(storageGet, REGISTRATION_STATE_KEY);
-    if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
-    const priorRetry = isRetryStateUsable(rawRetry, ctx, nowMs) ? rawRetry : null;
-    if (priorRetry) {
-      if (priorRetry.terminal) {
-        return {
-          registered: false,
-          reason: priorRetry.lastReason,
-          ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
-          errorKind: 'terminal',
-          skippedByBackoff: true,
-        };
+    let priorRetry: PersistedRetryState | null = null;
+    if (!bypassPersisted) {
+      const cached = await readJsonSafely<CachedRegistration>(storageGet, REGISTRATION_CACHE_KEY);
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      if (isCachedRegistrationValid(cached, ctx, nowMs)) {
+        return { registered: false, reason: 'cached' };
       }
-      if (nowMs < priorRetry.nextRetryAt) {
-        return {
-          registered: false,
-          reason: priorRetry.lastReason,
-          ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
-          errorKind: 'transient',
-          retryInMs: priorRetry.nextRetryAt - nowMs,
-          skippedByBackoff: true,
-        };
+
+      const rawRetry = await readJsonSafely<PersistedRetryState>(storageGet, REGISTRATION_STATE_KEY);
+      if (!stillCurrent()) return { registered: false, reason: 'stale-session' };
+      priorRetry = isRetryStateUsable(rawRetry, ctx, nowMs) ? rawRetry : null;
+      if (priorRetry) {
+        if (priorRetry.terminal) {
+          return {
+            registered: false,
+            reason: priorRetry.lastReason,
+            ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
+            errorKind: 'terminal',
+            skippedByBackoff: true,
+          };
+        }
+        if (nowMs < priorRetry.nextRetryAt) {
+          return {
+            registered: false,
+            reason: priorRetry.lastReason,
+            ...(priorRetry.lastStatus !== undefined ? { status: priorRetry.lastStatus } : {}),
+            errorKind: 'transient',
+            retryInMs: priorRetry.nextRetryAt - nowMs,
+            skippedByBackoff: true,
+          };
+        }
       }
     }
 
@@ -623,9 +637,24 @@ export const registerPushTokenIfPermitted = async ({
     };
     const committed = await enqueueStorageOp(async () => {
       if (!stillCurrent()) return false;
-      await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache)).catch(() => undefined);
+      let cacheSaved = true;
+      let stateRemoved = true;
+      try {
+        await storageSet(REGISTRATION_CACHE_KEY, JSON.stringify(nextCache));
+      } catch {
+        cacheSaved = false;
+      }
       if (!stillCurrent()) return false;
-      await storageRemove(REGISTRATION_STATE_KEY).catch(() => undefined);
+      try {
+        await storageRemove(REGISTRATION_STATE_KEY);
+      } catch {
+        stateRemoved = false;
+      }
+      // Clear dirty tracking only after BOTH cache persistence and retry-state removal succeed.
+      if (cacheSaved && stateRemoved) {
+        dirtyStorageUids.delete(uid);
+        dirtyStorageUnknown = false;
+      }
       return stillCurrent();
     });
     if (!committed) return { registered: false, reason: 'stale-session' };
@@ -669,24 +698,30 @@ export const unregisterPushNotifications = async (opts: {
 
   const readEntry = async (
     key: string,
-  ): Promise<{ exists: boolean; uid: string | null; token: string | null; parseError: boolean }> => {
+  ): Promise<{
+    exists: boolean;
+    uid: string | null;
+    token: string | null;
+    parseError: boolean;
+    ok: boolean;
+  }> => {
     let raw: string | null;
     try {
       raw = await storageGet(key);
     } catch {
       storageFailureCount += 1;
-      return { exists: false, uid: null, token: null, parseError: false };
+      return { exists: false, uid: null, token: null, parseError: false, ok: false };
     }
-    if (!raw) return { exists: false, uid: null, token: null, parseError: false };
+    if (!raw) return { exists: false, uid: null, token: null, parseError: false, ok: true };
     try {
       const parsed = JSON.parse(raw) as Partial<CachedRegistration & PersistedRetryState>;
       const entryUid =
         typeof parsed?.uid === 'string' && parsed.uid.trim() ? parsed.uid.trim() : null;
       const entryToken =
         typeof parsed?.token === 'string' && parsed.token.trim() ? parsed.token.trim() : null;
-      return { exists: true, uid: entryUid, token: entryToken, parseError: false };
+      return { exists: true, uid: entryUid, token: entryToken, parseError: false, ok: true };
     } catch {
-      return { exists: true, uid: null, token: null, parseError: true };
+      return { exists: true, uid: null, token: null, parseError: true, ok: true };
     }
   };
 
@@ -694,17 +729,19 @@ export const unregisterPushNotifications = async (opts: {
     key: string,
     entry: { exists: boolean; uid: string | null; parseError: boolean },
     ownerUid: string | null,
-  ): Promise<void> => {
-    if (!entry.exists) return;
+  ): Promise<boolean> => {
+    if (!entry.exists) return true;
     // Never delete another account's entry; delete corrupt JSON unconditionally.
     const shouldDelete =
       entry.parseError ||
       (ownerUid !== null && entry.uid === ownerUid);
-    if (!shouldDelete) return;
+    if (!shouldDelete) return true;
     try {
       await storageRemove(key);
+      return true;
     } catch {
       storageFailureCount += 1;
+      return false;
     }
   };
 
@@ -761,12 +798,31 @@ export const unregisterPushNotifications = async (opts: {
         readEntry(REGISTRATION_CACHE_KEY),
         readEntry(REGISTRATION_STATE_KEY),
       ]);
-      await Promise.all([
+      const [cacheClean, stateClean] = await Promise.all([
         removeIfOwned(REGISTRATION_CACHE_KEY, cached, effectiveUid),
         removeIfOwned(REGISTRATION_STATE_KEY, retryState, effectiveUid),
       ]);
+      const phase3Clean = cached.ok && retryState.ok && cacheClean && stateClean;
+      // Record dirty state inside the mutation queue so later reads never trust stale entries
+      // when cleanup failed to verify or remove them. (In-memory only; not durable across kills.)
+      if (!phase3Clean) {
+        if (effectiveUid !== null) {
+          dirtyStorageUids.add(effectiveUid);
+        } else {
+          dirtyStorageUnknown = true;
+        }
+      } else if (effectiveUid !== null) {
+        dirtyStorageUids.delete(effectiveUid);
+      } else {
+        dirtyStorageUnknown = false;
+      }
     }).catch(() => {
       storageFailureCount += 1;
+      if (effectiveUid !== null) {
+        dirtyStorageUids.add(effectiveUid);
+      } else {
+        dirtyStorageUnknown = true;
+      }
     });
     if (storageFailureCount > 0) {
       console.warn(`[push] unregister storage cleanup failed count=${storageFailureCount}`);

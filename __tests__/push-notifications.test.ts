@@ -2386,6 +2386,353 @@ describe('PushNotificationService', () => {
     });
   });
 
+  test('Task E.2: failed unregister cleanup marks UID dirty and blocks stale cache/backoff until clean save+remove', async () => {
+    const seedCache = (store: MockStore, uid: string, token: string) =>
+      store.map.set(
+        CACHE_KEY,
+        JSON.stringify({
+          uid,
+          token,
+          workerUrl: 'https://notify.workers.dev',
+          topic: 'streamz-users',
+          appVersion: '2.3.30',
+          registeredAt: 1_000,
+        }),
+      );
+    const seedState = (store: MockStore, uid: string, token: string) =>
+      store.map.set(
+        STATE_KEY,
+        JSON.stringify({
+          uid,
+          token,
+          workerUrl: 'https://notify.workers.dev',
+          topic: 'streamz-users',
+          appVersion: '2.3.30',
+          consecutiveFailures: 1,
+          lastFailureAt: 1_000,
+          nextRetryAt: 16_000,
+          lastReason: 'http-502',
+          lastStatus: 502,
+          terminal: false,
+        }),
+      );
+
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      // 1. E.1 S1: Phase 1 and Phase 3 cache removal fail -> next registrations must NOT return 'cached'
+      {
+        const store = makeStore();
+        seedCache(store, 'U1', 'T1');
+        let regPosts = 0;
+        let failSet = true;
+        let failRemove = false;
+        await unregisterPushNotifications({
+          uid: 'U1',
+          workerUrl: WORKER_URL,
+          getIdToken: async () => 'id-U1',
+          storageGet: store.get,
+          storageRemove: async () => {
+            throw new Error('remove failed');
+          },
+          fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+        });
+
+        const deps = (now: number) => ({
+          platform: 'android',
+          nowMs: () => now,
+          getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+          storageGet: store.get,
+          storageSet: async (k: string, v: string) => {
+            if (failSet) throw new Error('set failed');
+            store.map.set(k, v);
+          },
+          storageRemove: async (k: string) => {
+            if (failRemove) throw new Error('remove failed');
+            store.map.delete(k);
+          },
+          fetchFn: (async () => {
+            regPosts += 1;
+            return new Response('{}', { status: 200 });
+          }) as typeof fetch,
+        });
+
+        // Cache persistence failure retains dirty state across repeated calls
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: deps(2_000),
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(regPosts).toBe(1);
+
+        // Retry-state removal failure after successful cache persistence ALSO retains dirty state
+        failSet = false;
+        failRemove = true;
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: deps(3_000),
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(regPosts).toBe(2);
+
+        // Repeated call while still dirty MUST still hit network (never accept stale cache)
+        failRemove = false;
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: deps(4_000),
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(regPosts).toBe(3);
+
+        // Now both cache write & retry-state removal succeeded -> dirty cleared, next call hits cache
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: deps(5_000),
+          }),
+        ).toEqual({ registered: false, reason: 'cached' });
+        expect(regPosts).toBe(3);
+      }
+
+      // 2. E.1 S2B: storageGet fails in Phase 1 & 3 (stale cache survives) -> must ignore stale cache
+      {
+        resetPushRegistrationStateForTest();
+        const store = makeStore();
+        seedCache(store, 'U1', 'T1');
+        let regPosts = 0;
+        await unregisterPushNotifications({
+          uid: 'U1',
+          workerUrl: WORKER_URL,
+          getIdToken: async () => 'id-U1',
+          storageGet: async () => {
+            throw new Error('get failed');
+          },
+          storageRemove: store.remove,
+          fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+        });
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: {
+              platform: 'android',
+              nowMs: () => 2_000,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                regPosts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(regPosts).toBe(1);
+      }
+
+      // 3. E.1 S5 & S5B: both cache+state removal fail, and state-only removal fails -> bypasses cache & backoff
+      for (const withCache of [true, false]) {
+        resetPushRegistrationStateForTest();
+        const store = makeStore();
+        if (withCache) seedCache(store, 'U1', 'T1');
+        seedState(store, 'U1', 'T1');
+        let regPosts = 0;
+        await unregisterPushNotifications({
+          uid: 'U1',
+          workerUrl: WORKER_URL,
+          getIdToken: async () => 'id-U1',
+          storageGet: store.get,
+          storageRemove: async () => {
+            throw new Error('remove failed');
+          },
+          fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+        });
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: {
+              platform: 'android',
+              nowMs: () => 2_000,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                regPosts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(regPosts).toBe(1);
+        expect(store.map.has(STATE_KEY)).toBe(false);
+      }
+
+      // 4. E.1 S6: U1 dirty state does NOT block or invalidate U2's own valid cache, and U2 does not clear U1 dirty
+      {
+        resetPushRegistrationStateForTest();
+        const store = makeStore();
+        seedCache(store, 'U1', 'T1');
+        await unregisterPushNotifications({
+          uid: 'U1',
+          workerUrl: WORKER_URL,
+          getIdToken: async () => 'id-U1',
+          storageGet: store.get,
+          storageRemove: async () => {
+            throw new Error('remove failed');
+          },
+          fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+        });
+        // Seed a valid cache for U2; U2 must still hit cache normally despite U1 being dirty
+        seedCache(store, 'U2', 'T2');
+        let u2Posts = 0;
+        let u1Posts = 0;
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U2',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T2',
+            getIdToken: async () => 'id-U2',
+            deps: {
+              platform: 'android',
+              nowMs: () => 2_000,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                u2Posts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          }),
+        ).toEqual({ registered: false, reason: 'cached' });
+        expect(u2Posts).toBe(0);
+
+        // Even after U2 performs a fresh registration, U1 remains dirty when U1's cache is still stale
+        seedCache(store, 'U1', 'T1');
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U2',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T2',
+            getIdToken: async () => 'id-U2',
+            deps: {
+              platform: 'android',
+              nowMs: () => 2_500,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                u2Posts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(u2Posts).toBe(1);
+
+        seedCache(store, 'U1', 'T1');
+        expect(
+          await registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: {
+              platform: 'android',
+              nowMs: () => 3_000,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                u1Posts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          }),
+        ).toEqual({ registered: true, reason: 'registered' });
+        expect(u1Posts).toBe(1);
+      }
+
+      // 5. Unattributed cold-start unregister failure sets unknown dirty without permanent global block
+      {
+        resetPushRegistrationStateForTest();
+        const store = makeStore();
+        seedCache(store, 'U1', 'T1');
+        let posts = 0;
+        await unregisterPushNotifications({
+          workerUrl: WORKER_URL,
+          getIdToken: async () => 'id-cold',
+          storageGet: async () => {
+            throw new Error('cold get failed');
+          },
+          storageRemove: store.remove,
+          fetchFn: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+        });
+        const call = (now: number) =>
+          registerPushTokenIfPermitted({
+            uid: 'U1',
+            workerUrl: WORKER_URL,
+            appVersion: '2.3.30',
+            overrideToken: 'T1',
+            getIdToken: async () => 'id-U1',
+            deps: {
+              platform: 'android',
+              nowMs: () => now,
+              getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+              storageGet: store.get,
+              storageSet: store.set,
+              storageRemove: store.remove,
+              fetchFn: (async () => {
+                posts += 1;
+                return new Response('{}', { status: 200 });
+              }) as typeof fetch,
+            },
+          });
+        // First call bypasses stale cache and clears dirtyStorageUnknown on clean save+remove
+        expect(await call(2_000)).toEqual({ registered: true, reason: 'registered' });
+        expect(posts).toBe(1);
+        // Second call resumes normal caching (no permanent global block)
+        expect(await call(3_000)).toEqual({ registered: false, reason: 'cached' });
+        expect(posts).toBe(1);
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   test('updateCheckBus notifies subscribers and unsubscribes cleanly', () => {
     let count = 0;
     const off = onForcedUpdateCheck(() => {
