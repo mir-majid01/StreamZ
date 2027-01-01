@@ -6,7 +6,8 @@
  *      `ExpoApkIntegrity.setSecureScreen` (even if an older native binary still has it).
  *   2. Backgrounding while on a private VIP route still resets the stack to `Main`.
  *   3. Backgrounding while on a public route does not trigger a reset.
- *   4. `FEATURES.adultVault` stays `false` and `AdultVault`/`VipDetail` routes stay unregistered.
+ *   4. `FEATURES.adultVault` stays `true` (explicitly re-enabled) and
+ *      `AdultVault`/`VipDetail` routes are registered while screenshot blocking stays off.
  */
 import * as React from 'react';
 import { AppState, Platform } from 'react-native';
@@ -164,9 +165,9 @@ describe('AppNavigator VIP screenshot blocker removal', () => {
       renderer = TestRenderer.create(React.createElement(AppNavigator));
     });
 
-    expect(FEATURES.adultVault).toBe(false);
-    expect(mockRegisteredScreens).not.toContain('AdultVault');
-    expect(mockRegisteredScreens).not.toContain('VipDetail');
+    expect(FEATURES.adultVault).toBe(true);
+    expect(mockRegisteredScreens).toContain('AdultVault');
+    expect(mockRegisteredScreens).toContain('VipDetail');
     expect(mockRegisteredScreens).toContain('Player');
 
     act(() => {
