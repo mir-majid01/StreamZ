@@ -273,6 +273,10 @@ export interface AdultVideoItem {
   embedUrl: string;
   source?: 'eporner' | 'redtube';
   description?: string;
+  /** Optional genuine upload timestamp (epoch ms) parsed only when provided by the API. */
+  publishedAt?: number;
+  /** Optional genuine vote/rating count parsed only when provided by the API. */
+  ratingCount?: number;
 }
 
 export interface AdultVideoSearchResult {
@@ -588,6 +592,7 @@ async function fetchEpornerSearchPage(
   perPage: number,
   callerSignal?: AbortSignal,
   includeLq = false,
+  includeRankingMeta = false,
 ): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
     query,
@@ -627,6 +632,9 @@ async function fetchEpornerSearchPage(
         keywords?: string;
         views?: number;
         rate?: string;
+        added?: unknown;
+        votes?: unknown;
+        ratings?: unknown;
         length_sec?: number;
         length_min?: string;
         embed?: string;
@@ -637,6 +645,7 @@ async function fetchEpornerSearchPage(
     };
 
     const items: AdultVideoItem[] = [];
+    const nowMs = Date.now();
     for (const v of data.videos ?? []) {
       const id = typeof v.id === 'string' ? v.id.trim() : '';
       const title = typeof v.title === 'string' ? cleanAdultTitle(v.title) : '';
@@ -657,6 +666,10 @@ async function fetchEpornerSearchPage(
       const rating = typeof v.rate === 'string' && v.rate.trim() && v.rate.trim() !== '0'
         ? v.rate.trim()
         : '';
+      const publishedAt = includeRankingMeta ? parseGenuineTimestampMs(v.added, nowMs) : undefined;
+      const ratingCount = includeRankingMeta
+        ? parsePositiveCount(v.votes ?? v.ratings)
+        : undefined;
       items.push({
         id,
         title,
@@ -668,6 +681,8 @@ async function fetchEpornerSearchPage(
         tags,
         embedUrl,
         source: 'eporner',
+        ...(publishedAt !== undefined ? { publishedAt } : {}),
+        ...(ratingCount !== undefined ? { ratingCount } : {}),
       });
     }
     return {
@@ -701,6 +716,7 @@ async function fetchRedTubeSearchPage(
   order: AdultSortOrder,
   page: number,
   callerSignal?: AbortSignal,
+  includeRankingMeta = false,
 ): Promise<AdultVideoSearchResult> {
   const params = new URLSearchParams({
     data: 'redtube.Videos.searchVideos',
@@ -735,6 +751,8 @@ async function fetchRedTubeSearchPage(
           duration?: string;
           views?: number;
           rating?: string;
+          ratings?: unknown;
+          publish_date?: unknown;
           thumb?: string;
           default_thumb?: string;
           embed_url?: string;
@@ -743,6 +761,7 @@ async function fetchRedTubeSearchPage(
       }>;
     };
     const items: AdultVideoItem[] = [];
+    const nowMs = Date.now();
     for (const row of data.videos ?? []) {
       const v = row.video;
       if (!v) continue;
@@ -762,6 +781,10 @@ async function fetchRedTubeSearchPage(
             .map((t) => (typeof t === 'string' ? t : t?.tag_name ?? ''))
             .filter(Boolean)
         : [];
+      const publishedAt = includeRankingMeta
+        ? parseGenuineTimestampMs(v.publish_date, nowMs)
+        : undefined;
+      const ratingCount = includeRankingMeta ? parsePositiveCount(v.ratings) : undefined;
       items.push({
         id: `rt:${rawId}`,
         title,
@@ -773,6 +796,8 @@ async function fetchRedTubeSearchPage(
         tags: cleanAdultTags(rawTags, 12),
         embedUrl: safeHttpsUrl(v.embed_url) ?? `https://embed.redtube.com/?id=${rawId}`,
         source: 'redtube',
+        ...(publishedAt !== undefined ? { publishedAt } : {}),
+        ...(ratingCount !== undefined ? { ratingCount } : {}),
       });
     }
     return {
@@ -799,6 +824,293 @@ export function interleaveAdultFeeds(lists: AdultVideoItem[][]): AdultVideoItem[
     }
   }
   return out;
+}
+
+const MIN_VALID_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const DAY_MS = 86_400_000;
+const RECENCY_HALF_LIFE_DAYS = 90;
+const RATING_COUNT_PRIOR = 25;
+const VIEW_CONFIDENCE_SCALE = Math.log1p(100_000);
+const VIEW_CONFIDENCE_CAP = 0.35;
+const BASE_W_POPULARITY = 0.45;
+const BASE_W_RATING = 0.35;
+const BASE_W_RECENCY = 0.2;
+const SCORE_EPS = 1e-12;
+const TITLE_STOP_WORDS = new Set([
+  'a', 'an', 'and', 'at', 'by', 'for', 'from', 'in', 'into', 'is', 'of', 'on', 'or', 'the', 'to', 'with',
+]);
+const STUDIO_PATTERNS = ADULT_PROVIDERS.map((p) => ({
+  id: p.id,
+  needle: p.query.toLowerCase(),
+}));
+
+const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
+
+const parsePositiveCount = (raw: unknown): number | undefined => {
+  if (raw == null || raw === '') return undefined;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.floor(n);
+};
+
+const parseGenuineTimestampMs = (raw: unknown, nowMs: number): number | undefined => {
+  if (raw == null || raw === '') return undefined;
+  let ms: number;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return undefined;
+    ms = raw < 1e12 ? raw * 1000 : raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return undefined;
+      ms = n < 1e12 ? n * 1000 : n;
+    } else {
+      const sqlMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+      const normalized = sqlMatch ? `${sqlMatch[1]}T${sqlMatch[2]}Z` : trimmed;
+      ms = Date.parse(normalized);
+    }
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(ms) || ms < MIN_VALID_TIMESTAMP_MS || ms > nowMs + DAY_MS) {
+    return undefined;
+  }
+  return ms;
+};
+
+const extractValidViews = (item: AdultVideoItem): number | null =>
+  typeof item.views === 'number' && Number.isFinite(item.views) && item.views > 0
+    ? item.views
+    : null;
+
+const extractValidRating = (raw: string | undefined): number | null => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0 || n > 5) return null;
+  return n;
+};
+
+const tokenizeForDiversity = (title: string): string[] =>
+  title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !TITLE_STOP_WORDS.has(t));
+
+const inferStudioFromText = (item: AdultVideoItem): string | null => {
+  const hay = `${item.title} ${Array.isArray(item.tags) ? item.tags.join(' ') : ''}`.toLowerCase();
+  for (const s of STUDIO_PATTERNS) {
+    if (hay.includes(s.needle)) return s.id;
+  }
+  return null;
+};
+
+const jaccard = (a: Set<string>, b: Set<string>): number => {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const v of a) {
+    if (b.has(v)) inter += 1;
+  }
+  const union = a.size + b.size - inter;
+  return union > 0 ? inter / union : 0;
+};
+
+interface MixedRankCandidate {
+  item: AdultVideoItem;
+  validViews: number | null;
+  sourceKey: string;
+  baseScore: number;
+  titlePrefix: string;
+  titleTokens: Set<string>;
+  tagSet: Set<string>;
+  studioId: string | null;
+}
+
+const compareCandidateFallback = (a: MixedRankCandidate, b: MixedRankCandidate): number => {
+  if (Math.abs(b.baseScore - a.baseScore) > SCORE_EPS) {
+    return b.baseScore - a.baseScore;
+  }
+  const av = a.validViews ?? -1;
+  const bv = b.validViews ?? -1;
+  if (bv !== av) return bv - av;
+  return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+};
+
+/**
+ * Deterministic smart ranker for the VIP Mixed feed only.
+ *
+ * - Normalizes `log1p(views)` within each source group so one provider's raw
+ *   view scale cannot dominate another's.
+ * - Shrinks valid ratings toward neutral `0.5` (3.0/5) using genuine
+ *   `ratingCount` when present (`n / (n + 25)`), or a conservative view-scaled
+ *   confidence cap (`<= 0.35`, `0` when views are missing) so isolated ratings
+ *   never dominate.
+ * - Uses exponential recency decay (90-day half-life) only when at least one
+ *   item carries a genuine `publishedAt` timestamp; otherwise weights are
+ *   renormalized over popularity + rating without inventing dates.
+ * - Applies greedy MMR-style diversity penalties against recently placed items
+ *   for repeated sources (when multiple exist), title prefixes/tokens, studio
+ *   mentions from title/tags, and tag overlap.
+ * - Never mutates input items or fabricates missing metadata.
+ */
+export function rankMixedAdultVideos(
+  items: readonly AdultVideoItem[],
+  options: { nowMs?: number } = {},
+): AdultVideoItem[] {
+  if (items.length === 0) return [];
+  const nowMs = options.nowMs ?? Date.now();
+
+  const seen = new Set<string>();
+  const unique: AdultVideoItem[] = [];
+  for (const item of items) {
+    if (!item || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  if (unique.length <= 1) return unique;
+
+  // Per-source zero-anchored log1p(views) max for scale-independent normalization.
+  // Anchoring at 0 (log1p(v) / maxLog) avoids min-max stretching tiny gaps among
+  // popular items while keeping different providers on comparable [0, 1] scales.
+  const sourceStats = new Map<string, { maxLog: number; validCount: number }>();
+  const distinctSources = new Set<string>();
+  let hasAnyTimestamp = false;
+  for (const item of unique) {
+    const sourceKey = item.source ?? '__unknown__';
+    if (item.source) distinctSources.add(item.source);
+    const v = extractValidViews(item);
+    if (v !== null) {
+      const lv = Math.log1p(v);
+      const prev = sourceStats.get(sourceKey);
+      if (!prev) {
+        sourceStats.set(sourceKey, { maxLog: lv, validCount: 1 });
+      } else {
+        if (lv > prev.maxLog) prev.maxLog = lv;
+        prev.validCount += 1;
+      }
+    }
+    if (parseGenuineTimestampMs(item.publishedAt, nowMs) !== undefined) {
+      hasAnyTimestamp = true;
+    }
+  }
+
+  const wPop = hasAnyTimestamp
+    ? BASE_W_POPULARITY
+    : BASE_W_POPULARITY / (BASE_W_POPULARITY + BASE_W_RATING);
+  const wRating = hasAnyTimestamp
+    ? BASE_W_RATING
+    : BASE_W_RATING / (BASE_W_POPULARITY + BASE_W_RATING);
+  const wRecency = hasAnyTimestamp ? BASE_W_RECENCY : 0;
+
+  const remaining: MixedRankCandidate[] = unique.map((item) => {
+    const sourceKey = item.source ?? '__unknown__';
+    const validViews = extractValidViews(item);
+    let popScore = 0;
+    if (validViews !== null) {
+      const stats = sourceStats.get(sourceKey)!;
+      popScore =
+        stats.validCount < 2 || stats.maxLog <= SCORE_EPS
+          ? 0.5
+          : clamp01(Math.log1p(validViews) / stats.maxLog);
+    }
+
+    const ratingVal = extractValidRating(item.rating);
+    let ratingScore = 0.5;
+    if (ratingVal !== null) {
+      const ratingNorm = clamp01((ratingVal - 1) / 4);
+      const validCount = parsePositiveCount(item.ratingCount);
+      const confidence =
+        validCount !== undefined
+          ? validCount / (validCount + RATING_COUNT_PRIOR)
+          : validViews !== null
+            ? VIEW_CONFIDENCE_CAP * clamp01(Math.log1p(validViews) / VIEW_CONFIDENCE_SCALE)
+            : 0;
+      ratingScore = confidence * ratingNorm + (1 - confidence) * 0.5;
+    }
+
+    const ts = hasAnyTimestamp ? parseGenuineTimestampMs(item.publishedAt, nowMs) : undefined;
+    const recencyScore =
+      ts !== undefined
+        ? Math.exp((-Math.LN2 * Math.max(0, (nowMs - ts) / DAY_MS)) / RECENCY_HALF_LIFE_DAYS)
+        : 0;
+
+    const baseScore = wPop * popScore + wRating * ratingScore + wRecency * recencyScore;
+    const tokens = tokenizeForDiversity(item.title ?? '');
+    const titlePrefix = tokens.length >= 2 ? `${tokens[0]} ${tokens[1]}` : '';
+    const tagSet = new Set(
+      Array.isArray(item.tags)
+        ? item.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+        : [],
+    );
+
+    return {
+      item,
+      validViews,
+      sourceKey,
+      baseScore,
+      titlePrefix,
+      titleTokens: new Set(tokens),
+      tagSet,
+      studioId: inferStudioFromText(item),
+    };
+  });
+
+  remaining.sort(compareCandidateFallback);
+
+  const hasMultipleSources = distinctSources.size > 1;
+  const picked: MixedRankCandidate[] = [];
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestEffective = -Infinity;
+    const prev = picked.length > 0 ? picked[picked.length - 1] : null;
+    const recent = picked.slice(Math.max(0, picked.length - 5), Math.max(0, picked.length - 1));
+
+    for (let i = 0; i < remaining.length; i += 1) {
+      const c = remaining[i];
+      let penalty = 0;
+      if (prev) {
+        if (hasMultipleSources && c.item.source && prev.item.source && c.item.source === prev.item.source) {
+          penalty += 0.08;
+        }
+        const samePrefix = Boolean(c.titlePrefix && prev.titlePrefix && c.titlePrefix === prev.titlePrefix);
+        if (samePrefix || jaccard(c.titleTokens, prev.titleTokens) >= 0.5) {
+          penalty += 0.18;
+        }
+        if (c.studioId && prev.studioId && c.studioId === prev.studioId) {
+          penalty += 0.14;
+        }
+        if (c.tagSet.size > 0 && prev.tagSet.size > 0) {
+          penalty += 0.1 * jaccard(c.tagSet, prev.tagSet);
+        }
+      }
+      if (recent.length > 0) {
+        if (c.titlePrefix && recent.some((r) => r.titlePrefix === c.titlePrefix)) {
+          penalty += 0.06;
+        }
+        if (c.studioId && recent.some((r) => r.studioId === c.studioId)) {
+          penalty += 0.05;
+        }
+      }
+
+      const effective = c.baseScore - penalty;
+      if (
+        effective > bestEffective + SCORE_EPS ||
+        (Math.abs(effective - bestEffective) <= SCORE_EPS &&
+          compareCandidateFallback(c, remaining[bestIdx]) < 0)
+      ) {
+        bestEffective = effective;
+        bestIdx = i;
+      }
+    }
+
+    picked.push(remaining.splice(bestIdx, 1)[0]);
+  }
+
+  return picked.map((entry) => entry.item);
 }
 
 /**
@@ -860,6 +1172,34 @@ const catalogAggregateError = (parts: Array<[string, string[]]>): Error => {
 
 const mergeReasons = (...lists: string[][]): string[] => [...new Set(lists.flat())];
 
+const mergeMixedDuplicateMeta = (
+  interleaved: AdultVideoItem[],
+  lists: readonly (readonly AdultVideoItem[])[],
+): AdultVideoItem[] => {
+  const byId = new Map<string, AdultVideoItem>();
+  for (const item of interleaved) {
+    byId.set(item.id, item);
+  }
+  for (const list of lists) {
+    for (const dup of list) {
+      const cur = byId.get(dup.id);
+      if (!cur || cur === dup) continue;
+      let next = cur;
+      if (cur.publishedAt === undefined && dup.publishedAt !== undefined) {
+        next = { ...next, publishedAt: dup.publishedAt };
+      }
+      if (cur.ratingCount === undefined && dup.ratingCount !== undefined) {
+        next = { ...next, ratingCount: dup.ratingCount };
+      }
+      if (!cur.rating && dup.rating) {
+        next = { ...next, rating: dup.rating };
+      }
+      if (next !== cur) byId.set(dup.id, next);
+    }
+  }
+  return interleaved.map((item) => byId.get(item.id) ?? item);
+};
+
 export async function fetchAdultVideos(options: {
   query?: string;
   categoryQuery?: string;
@@ -876,26 +1216,34 @@ export async function fetchAdultVideos(options: {
 
   if (!rawQuery && !hasRealCat) {
     const epornerSettled = await Promise.allSettled(
-      MIXED_FEED_STREAMS.map((q) => fetchEpornerSearchPage(q, order, page, 12, signal)),
+      MIXED_FEED_STREAMS.map((q) =>
+        fetchEpornerSearchPage(q, order, page, 12, signal, false, true),
+      ),
     );
     const epornerOk = nonEmptyPages(epornerSettled);
     if (epornerOk.length > 0) {
+      const lists = epornerOk.map((s) => s.items);
       return {
-        items: interleaveAdultFeeds(epornerOk.map((s) => s.items)),
+        items: rankMixedAdultVideos(
+          mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+        ),
         page,
         totalPages: Math.max(...epornerOk.map((s) => s.totalPages)),
       };
     }
     // Empty-but-successful Eporner pages must not suppress the RedTube fallback.
     const rtSettled = await Promise.allSettled([
-      fetchRedTubeSearchPage('american', order, page, signal),
-      fetchRedTubeSearchPage('european', order, page, signal),
-      fetchRedTubeSearchPage('milf', order, page, signal),
+      fetchRedTubeSearchPage('american', order, page, signal, true),
+      fetchRedTubeSearchPage('european', order, page, signal, true),
+      fetchRedTubeSearchPage('milf', order, page, signal, true),
     ]);
     const rtOk = nonEmptyPages(rtSettled);
     if (rtOk.length > 0) {
+      const lists = rtOk.map((s) => s.items);
       return {
-        items: interleaveAdultFeeds(rtOk.map((s) => s.items)),
+        items: rankMixedAdultVideos(
+          mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+        ),
         page,
         totalPages: Math.max(...rtOk.map((s) => s.totalPages)),
       };
