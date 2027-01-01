@@ -39,6 +39,40 @@ export type MainTabParamList = {
 
 const Tab = createBottomTabNavigator<MainTabParamList>();
 
+// Module-level screen wrappers keep component identity invariant across
+// TabNavigator re-renders (window metric/inset updates, rotation transitions).
+// Inline arrow functions in `Tab.Screen component={...}` caused React Navigation
+// to unmount/remount HomeScreen and reset its FlatList scroll offset to 0.
+const HomeTabScreen = () => (
+  <StreamZErrorBoundary>
+    <HomeScreen />
+  </StreamZErrorBoundary>
+);
+
+const LiveTabScreen = () => (
+  <StreamZErrorBoundary>
+    <LiveTvScreen />
+  </StreamZErrorBoundary>
+);
+
+const SettingsTabScreen = () => (
+  <StreamZErrorBoundary>
+    <SettingsScreen />
+  </StreamZErrorBoundary>
+);
+
+const HOME_TAB_OPTIONS: BottomTabNavigationOptions = {
+  tabBarIcon: ({ color, size }) => <HomeIcon color={color} size={size} />,
+};
+
+const LIVE_TAB_OPTIONS: BottomTabNavigationOptions = {
+  tabBarIcon: ({ color, size }) => <LiveIcon color={color} size={size} />,
+};
+
+const SETTINGS_TAB_OPTIONS: BottomTabNavigationOptions = {
+  tabBarIcon: ({ color, size }) => <SettingsIcon color={color} size={size} />,
+};
+
 /**
  * Keeps the tab shell laid out with the insets it has when it is actually on screen.
  *
@@ -122,42 +156,20 @@ export const TabNavigator = () => {
           boundary in App.tsx then never has to fire for these). */}
       <Tab.Screen
         name="Home"
-        component={() => (
-          <StreamZErrorBoundary key="tab-home">
-            <HomeScreen />
-          </StreamZErrorBoundary>
-        )}
-        options={{
-          tabBarIcon: ({ color, size }) => <HomeIcon color={color} size={size} />,
-        }}
+        component={HomeTabScreen}
+        options={HOME_TAB_OPTIONS}
       />
       {LIVE_TV_CONFIG.enabled ? (
         <Tab.Screen
           name="Live"
-          component={() => (
-            <StreamZErrorBoundary key="tab-live">
-              <LiveTvScreen />
-            </StreamZErrorBoundary>
-          )}
-          options={{
-            tabBarIcon: ({ color, size }) => (
-              <LiveIcon color={color} size={size} />
-            ),
-          }}
+          component={LiveTabScreen}
+          options={LIVE_TAB_OPTIONS}
         />
       ) : null}
       <Tab.Screen
         name="Settings"
-        component={() => (
-          <StreamZErrorBoundary key="tab-settings">
-            <SettingsScreen />
-          </StreamZErrorBoundary>
-        )}
-        options={{
-          tabBarIcon: ({ color, size }) => (
-            <SettingsIcon color={color} size={size} />
-          ),
-        }}
+        component={SettingsTabScreen}
+        options={SETTINGS_TAB_OPTIONS}
       />
       </Tab.Navigator>
       <ReopenToastOverlay />

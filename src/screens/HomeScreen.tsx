@@ -443,6 +443,10 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
   );
 
   const rowKeyExtractor = useCallback((row: HomeRow) => row.id, []);
+  const listFooter = useMemo(
+    () => <Box style={{ height: insets.bottom + FLOATING_TAB_BAR_CLEARANCE }} />,
+    [insets.bottom],
+  );
 
   if (loading) {
     return (
@@ -517,9 +521,7 @@ export const HomeScreen = ({ sidebarRef }: HomeScreenProps = {}) => {
         keyExtractor={rowKeyExtractor}
         renderItem={renderCatalogRow}
         ListHeaderComponent={listHeader}
-        ListFooterComponent={
-          <Box style={{ height: insets.bottom + FLOATING_TAB_BAR_CLEARANCE }} />
-        }
+        ListFooterComponent={listFooter}
         initialNumToRender={3}
         maxToRenderPerBatch={2}
         windowSize={5}
