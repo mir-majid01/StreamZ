@@ -651,7 +651,7 @@ export const registerPushTokenIfPermitted = async ({
         stateRemoved = false;
       }
       // Clear dirty tracking only after BOTH cache persistence and retry-state removal succeed.
-      if (cacheSaved && stateRemoved) {
+      if (stillCurrent() && cacheSaved && stateRemoved) {
         dirtyStorageUids.delete(uid);
         dirtyStorageUnknown = false;
       }
