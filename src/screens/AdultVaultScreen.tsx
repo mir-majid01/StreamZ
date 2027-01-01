@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   AppState,
+  Easing,
   FlatList,
   Image,
   Modal,
@@ -282,6 +284,15 @@ const AdultVaultScreenInner = ({
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSpin = useRef(new Animated.Value(0)).current;
+  const refreshRotate = useMemo(
+    () =>
+      refreshSpin.interpolate({
+        inputRange: [0, 1],
+        outputRange: ['0deg', '360deg'],
+      }),
+    [refreshSpin],
+  );
 
   useEffect(() => {
     isFocusedRef.current = isFocused;
@@ -1172,6 +1183,29 @@ const AdultVaultScreenInner = ({
           : tab === 'terabox'
             ? teraboxLoading
             : refreshingLocalTab === tab;
+  const isRefreshSpinning = activeRefreshing || (tab === 'videos' && loadingVideos);
+
+  useEffect(() => {
+    if (!isRefreshSpinning) {
+      refreshSpin.stopAnimation();
+      refreshSpin.setValue(0);
+      return;
+    }
+    refreshSpin.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(refreshSpin, {
+        toValue: 1,
+        duration: 1600,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      refreshSpin.setValue(0);
+    };
+  }, [isRefreshSpinning, refreshSpin]);
 
   if (verifying) {
     return (
@@ -1252,19 +1286,33 @@ const AdultVaultScreenInner = ({
             autoCorrect={false}
           />
           {query ? (
-            <Pressable onPress={() => setQuery('')} hitSlop={10}>
-              <X size={15} color="#9CA3AF" />
-            </Pressable>
+            <>
+              {isRefreshSpinning ? (
+                <View
+                  accessibilityLabel="Searching feed"
+                  style={styles.searchRefreshBtn}
+                >
+                  <Animated.View style={{ transform: [{ rotate: refreshRotate }] }}>
+                    <RefreshCw size={15} color="#9CA3AF" />
+                  </Animated.View>
+                </View>
+              ) : null}
+              <Pressable onPress={() => setQuery('')} hitSlop={10}>
+                <X size={15} color="#9CA3AF" />
+              </Pressable>
+            </>
           ) : (
             <Pressable
               onPress={() => void handleRefreshActiveSection()}
-              disabled={activeRefreshing}
+              disabled={isRefreshSpinning}
               hitSlop={10}
               accessibilityRole="button"
               accessibilityLabel="Refresh feed"
               style={styles.searchRefreshBtn}
             >
-              <RefreshCw size={15} color={activeRefreshing ? '#9CA3AF' : '#E50914'} />
+              <Animated.View style={{ transform: [{ rotate: refreshRotate }] }}>
+                <RefreshCw size={15} color={isRefreshSpinning ? '#9CA3AF' : '#E50914'} />
+              </Animated.View>
             </Pressable>
           )}
         </View>
@@ -1385,13 +1433,6 @@ const AdultVaultScreenInner = ({
                         Retry
                       </RNText>
                     </Pressable>
-                  </View>
-                ) : loadingVideos ? (
-                  <View style={[styles.noticeBanner, { marginHorizontal: 0 }]}>
-                    <ActivityIndicator color="#E50914" size="small" />
-                    <Text size="xs" style={{ color: '#9CA3AF', flex: 1 }}>
-                      Loading catalog…
-                    </Text>
                   </View>
                 ) : null
               }
