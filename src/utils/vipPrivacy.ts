@@ -1,7 +1,6 @@
 /**
- * Screens that belong to the private VIP surface. Android's FLAG_SECURE stays set while the
- * current route matches this, so the recent-apps card, screenshots and screen recordings never
- * expose adult catalog artwork or playback.
+ * Screens that belong to the private VIP surface. AppNavigator uses this to reset
+ * private routes back to `Main` when the app moves out of the active state.
  */
 export interface PrivateVipRouteLike {
   name?: string | null;
@@ -16,7 +15,6 @@ export const isPrivateVipRoute = (route: PrivateVipRouteLike | null | undefined)
       ? (route.params as { privateVault?: unknown; query?: { kind?: unknown } })
       : null;
   if (params?.privateVault === true) return true;
-  // The 18+ anime catalog is a VIP-private surface even though it is rendered by ViewMore. Its
-  // poster artwork and titles must stay out of recents and screenshots just like the Vault.
+  // The 18+ anime catalog is a VIP-private surface even though it is rendered by ViewMore.
   return route.name === 'ViewMore' && params?.query?.kind === 'animeHentai';
 };

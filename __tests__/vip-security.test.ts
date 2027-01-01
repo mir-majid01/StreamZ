@@ -20,7 +20,7 @@ describe('isPrivateVipRoute', () => {
         params: { title: 'Hentai Anime (18+)', query: { kind: 'animeHentai' } },
       }),
     ).toBe(true);
-    // The ordinary anime catalog is public and must not hold FLAG_SECURE.
+    // The ordinary anime catalog is public and is not treated as private.
     expect(
       isPrivateVipRoute({
         name: 'ViewMore',
@@ -46,69 +46,82 @@ describe('isPrivateVipRoute', () => {
   });
 });
 
-describe('setSecureScreenEnabled native wrapper', () => {
+describe('apk-integrity screenshot blocker removal and intact security exports', () => {
   const originalOS = Platform.OS;
 
   const setPlatformOS = (os: string) => {
     (Platform as unknown as { OS: string }).OS = os;
   };
 
-  const loadWrapper = (requireNativeModule: jest.Mock) => {
-    let mod: {
-      setSecureScreenEnabled: (enabled: boolean) => Promise<boolean>;
-    } | null = null;
+  const loadModules = (requireNativeModule: jest.Mock) => {
+    let nativeWrapper: Record<string, any> | null = null;
+    let appWrapper: Record<string, any> | null = null;
     jest.isolateModules(() => {
       jest.doMock('expo-modules-core', () => ({ requireNativeModule }));
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      mod = require('../modules/apk-integrity/src') as typeof mod;
+      nativeWrapper = require('../modules/apk-integrity/src') as Record<string, any>;
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      appWrapper = require('../src/utils/apkIntegrity') as Record<string, any>;
     });
     jest.dontMock('expo-modules-core');
-    return mod!;
+    return { nativeWrapper: nativeWrapper!, appWrapper: appWrapper! };
   };
 
   afterEach(() => {
     setPlatformOS(originalOS);
   });
 
-  it('forwards FLAG_SECURE changes to the Android native module', async () => {
+  it('no longer exports setSecureScreenEnabled from native wrapper or app utility', () => {
     setPlatformOS('android');
-    const native = {
-      setSecureScreen: jest.fn(async (enabled: boolean) => enabled),
+    const requireNativeModule = jest.fn(() => ({ setSecureScreen: jest.fn() }));
+    const { nativeWrapper, appWrapper } = loadModules(requireNativeModule);
+
+    expect(nativeWrapper.setSecureScreenEnabled).toBeUndefined();
+    expect(appWrapper.setSecureScreenEnabled).toBeUndefined();
+  });
+
+  it('preserves unrelated integrity, Play Integrity, installer, and keep-alive APIs', async () => {
+    setPlatformOS('android');
+    const report = {
+      ok: true,
+      debuggable: false,
+      debuggerAttached: false,
+      hookDetected: false,
+      clonedPackage: false,
+      signatureValid: true,
+      reasons: [],
     };
-    const requireNativeModule = jest.fn(() => native);
-    const mod = loadWrapper(requireNativeModule);
-
-    await expect(mod.setSecureScreenEnabled(true)).resolves.toBe(true);
-    await expect(mod.setSecureScreenEnabled(false)).resolves.toBe(false);
-    expect(requireNativeModule).toHaveBeenCalledWith('ExpoApkIntegrity');
-    expect(native.setSecureScreen).toHaveBeenNthCalledWith(1, true);
-    expect(native.setSecureScreen).toHaveBeenNthCalledWith(2, false);
-  });
-
-  it('returns false without touching the native module on non-Android platforms', async () => {
-    setPlatformOS('ios');
-    const requireNativeModule = jest.fn();
-    const mod = loadWrapper(requireNativeModule);
-    await expect(mod.setSecureScreenEnabled(true)).resolves.toBe(false);
-    expect(requireNativeModule).not.toHaveBeenCalled();
-  });
-
-  it('returns false when the native module is missing or throws', async () => {
-    setPlatformOS('android');
-    const missing = loadWrapper(
-      jest.fn(() => {
-        throw new Error('not linked');
-      }),
-    );
-    await expect(missing.setSecureScreenEnabled(true)).resolves.toBe(false);
-
-    const throwing = loadWrapper(
-      jest.fn(() => ({
-        setSecureScreen: jest.fn(async () => {
-          throw new Error('activity gone');
-        }),
+    const native = {
+      setSecureScreen: jest.fn(async () => true),
+      verifyRuntimeIntegrityAsync: jest.fn(async () => report),
+      requestPlayIntegrityToken: jest.fn(async () => ({ ok: true, token: 'pi-token' })),
+      canInstallFromUnknownSources: jest.fn(async () => true),
+      startBackgroundDownload: jest.fn(async () => true),
+      stopBackgroundDownload: jest.fn(async () => true),
+      inspectApk: jest.fn(async () => ({
+        sha256: 'abc123',
+        packageName: 'stream.z',
+        signingCertSha256: 'def456',
+        sizeBytes: 1024,
       })),
-    );
-    await expect(throwing.setSecureScreenEnabled(true)).resolves.toBe(false);
+    };
+    const { appWrapper } = loadModules(jest.fn(() => native));
+
+    expect(appWrapper.apkIntegrityAvailable()).toBe(true);
+    await expect(appWrapper.checkRuntimeIntegrity()).resolves.toEqual(report);
+    await expect(appWrapper.requestPlayIntegrityToken('nonce-123456789012', '12345')).resolves.toEqual({
+      ok: true,
+      token: 'pi-token',
+    });
+    await expect(appWrapper.canInstallFromUnknownSources()).resolves.toBe(true);
+    await expect(appWrapper.startNativeDownloadKeepAlive('t', 'b', 50, false)).resolves.toBe(true);
+    await expect(appWrapper.stopNativeDownloadKeepAlive()).resolves.toBe(true);
+    await expect(appWrapper.inspectApk('file:///tmp/app.apk')).resolves.toEqual({
+      sha256: 'abc123',
+      packageName: 'stream.z',
+      signingCertSha256: 'def456',
+      sizeBytes: 1024,
+    });
+    expect(native.setSecureScreen).not.toHaveBeenCalled();
   });
 });

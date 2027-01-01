@@ -13,7 +13,6 @@ export {
   inspectApk,
   readSealedEnvConfig,
   requestPlayIntegrityToken,
-  setSecureScreenEnabled,
   startNativeDownloadKeepAlive,
   stopNativeDownloadKeepAlive,
   type ApkMeasurements,

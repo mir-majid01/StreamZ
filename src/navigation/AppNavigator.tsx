@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AppState, useWindowDimensions } from 'react-native';
 import {
   NavigationContainer,
@@ -55,7 +55,6 @@ import { usePrefersReducedMotion } from '@/src/components/streamz';
 import { useSession } from '@/src/firebase/auth/SessionProvider';
 import { gateResetFor } from '@/src/firebase/subscriptions/gate';
 import { handoffAnimation, type HandoffAnimation } from '@/src/utils/startupSequence';
-import { setSecureScreenEnabled } from '@/src/utils/apkIntegrity';
 import { isPrivateVipRoute } from '@/src/utils/vipPrivacy';
 import type { RootStackParamList } from './types';
 
@@ -145,51 +144,23 @@ export const AppNavigator = () => {
     }),
     [appOrientation],
   );
-  // FLAG_SECURE is held for the whole VIP surface — the Vault, the portrait detail
-  // screen and VIP playback — so Android's recent-apps thumbnail, screenshots and
-  // screen recordings never contain private catalog artwork or video. It is only
-  // cleared once the app is active again on a non-private route; leaving it set while
-  // backgrounded is what keeps the recents card black after the stack resets home.
-  const appActiveRef = useRef(AppState.currentState === 'active');
-  const secureRef = useRef(false);
-  const applySecure = (enabled: boolean) => {
-    if (secureRef.current === enabled) return;
-    secureRef.current = enabled;
-    void setSecureScreenEnabled(enabled).then((ok) => {
-      if (!ok) secureRef.current = false;
-    });
-  };
   const syncRoute = () => {
     if (!navigationRef.isReady()) return;
     const current = navigationRef.getCurrentRoute();
     const next = current?.name;
     setRouteName((prev) => (prev === next ? prev : next));
-    // Never clear FLAG_SECURE while backgrounded, even after the stack resets to Main.
-    if (appActiveRef.current) {
-      applySecure(isPrivateVipRoute(current));
-    } else if (isPrivateVipRoute(current)) {
-      applySecure(true);
-    }
   };
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      const active = nextState === 'active';
-      appActiveRef.current = active;
-      if (!navigationRef.isReady()) return;
+      if (nextState === 'active' || !navigationRef.isReady()) return;
       const current = navigationRef.getCurrentRoute();
-      if (!active) {
-        if (isPrivateVipRoute(current)) {
-          applySecure(true);
-          navigationRef.reset({ index: 0, routes: [{ name: 'Main' }] });
-        }
-        return;
+      if (isPrivateVipRoute(current)) {
+        navigationRef.reset({ index: 0, routes: [{ name: 'Main' }] });
       }
-      applySecure(isPrivateVipRoute(navigationRef.getCurrentRoute()));
     });
     return () => {
       sub.remove();
-      applySecure(false);
     };
   }, []);
 
