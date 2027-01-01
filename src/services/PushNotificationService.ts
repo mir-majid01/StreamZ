@@ -86,6 +86,7 @@ export interface RegisterPushOptions {
 let handlerConfigured = false;
 let channelReady = false;
 let sessionEpoch = 0;
+let nextCallSeq = 0;
 let activeUid: string | null = null;
 const tokenSeqByUid = new Map<string, { token: string; seq: number }>();
 const inFlightRegistrations = new Map<string, Promise<RegisterPushResult>>();
@@ -320,6 +321,9 @@ export const registerPushTokenIfPermitted = async ({
   }
   activeUid = uid;
   const startEpoch = sessionEpoch;
+  // Capture monotonic call order synchronously before any async permission/token lookup
+  // so a delayed initial lookup can never supersede a newer listener token.
+  const callSeq = ++nextCallSeq;
 
   const getPermissionsAsync = deps.getPermissionsAsync ?? Notifications.getPermissionsAsync;
   const getDevicePushTokenAsync =
@@ -349,16 +353,26 @@ export const registerPushTokenIfPermitted = async ({
     token = pushToken.data.trim();
   }
 
-  if (startEpoch !== sessionEpoch || (isStillCurrent && !isStillCurrent())) {
+  if (
+    startEpoch !== sessionEpoch ||
+    activeUid !== uid ||
+    (isStillCurrent && !isStillCurrent())
+  ) {
     return { registered: false, reason: 'stale-session' };
   }
 
   const prevTokenEntry = tokenSeqByUid.get(uid);
+  // Stale async resolutions must never increment or supersede a newer token sequence.
+  if (prevTokenEntry && prevTokenEntry.token !== token && prevTokenEntry.seq > callSeq) {
+    return { registered: false, reason: 'stale-session' };
+  }
   const tokenSeq =
     prevTokenEntry && prevTokenEntry.token === token
       ? prevTokenEntry.seq
-      : (prevTokenEntry?.seq ?? 0) + 1;
-  tokenSeqByUid.set(uid, { token, seq: tokenSeq });
+      : callSeq;
+  if (!prevTokenEntry || prevTokenEntry.token !== token) {
+    tokenSeqByUid.set(uid, { token, seq: tokenSeq });
+  }
 
   const stillCurrent = (): boolean => {
     if (startEpoch !== sessionEpoch || activeUid !== uid) return false;

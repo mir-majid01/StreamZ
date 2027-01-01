@@ -718,6 +718,225 @@ describe('PushNotificationService', () => {
     expect(guardStore.map.has(CACHE_KEY)).toBe(false);
   });
 
+  test('resolves initial token lookup before listener token cleanly (listener token wins)', async () => {
+    const store = makeStore();
+    const sentTokens: string[] = [];
+    let resolveInitialLookup!: (v: { type: string; data: string }) => void;
+    let markInitialFetchEntered!: () => void;
+    let resolveInitialFetch!: (r: Response) => void;
+    let markListenerFetchEntered!: () => void;
+    let resolveListenerFetch!: (r: Response) => void;
+
+    let markInitialLookupCalled!: () => void;
+    const initialLookupCalled = new Promise<void>((r) => {
+      markInitialLookupCalled = r;
+    });
+    const initialFetchEntered = new Promise<void>((r) => {
+      markInitialFetchEntered = r;
+    });
+    const listenerFetchEntered = new Promise<void>((r) => {
+      markListenerFetchEntered = r;
+    });
+
+    const commonDeps = {
+      platform: 'android',
+      nowMs: () => 50_000,
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      storageGet: store.get,
+      storageSet: store.set,
+      storageRemove: store.remove,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string };
+        sentTokens.push(body.token);
+        if (body.token === 'fcm-initial-t1') {
+          markInitialFetchEntered();
+          return new Promise<Response>((r) => {
+            resolveInitialFetch = r;
+          });
+        }
+        markListenerFetchEntered();
+        return new Promise<Response>((r) => {
+          resolveListenerFetch = r;
+        });
+      }) as typeof fetch,
+    };
+
+    const initialReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...commonDeps,
+        getDevicePushTokenAsync: () => {
+          markInitialLookupCalled();
+          return new Promise<{ type: string; data: string }>((resolve) => {
+            resolveInitialLookup = resolve;
+          });
+        },
+      },
+    });
+    await initialLookupCalled;
+
+    // Order 1: initial lookup resolves before listener token arrives
+    resolveInitialLookup({ type: 'fcm', data: 'fcm-initial-t1' });
+    await initialFetchEntered;
+
+    const listenerReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-listener-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: commonDeps,
+    });
+    await listenerFetchEntered;
+
+    resolveListenerFetch(new Response('{}', { status: 200 }));
+    expect(await listenerReq).toEqual({ registered: true, reason: 'registered' });
+
+    resolveInitialFetch(new Response('{}', { status: 200 }));
+    expect(await initialReq).toEqual({ registered: false, reason: 'stale-session' });
+
+    expect(sentTokens).toEqual(['fcm-initial-t1', 'fcm-listener-t2']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
+  });
+
+  test('drops delayed initial token lookup when listener token arrived first (no overwrite or invalidation)', async () => {
+    const store = makeStore();
+    const sentTokens: string[] = [];
+    let resolveInitialLookup!: (v: { type: string; data: string }) => void;
+    let markListenerFetchEntered!: () => void;
+    let resolveListenerFetch!: (r: Response) => void;
+    const listenerFetchEntered = new Promise<void>((r) => {
+      markListenerFetchEntered = r;
+    });
+    let markInitialLookupCalled!: () => void;
+    const initialLookupCalled = new Promise<void>((r) => {
+      markInitialLookupCalled = r;
+    });
+
+    const commonDeps = {
+      platform: 'android',
+      nowMs: () => 60_000,
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      storageGet: store.get,
+      storageSet: store.set,
+      storageRemove: store.remove,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string };
+        sentTokens.push(body.token);
+        if (body.token === 'fcm-listener-t2') {
+          markListenerFetchEntered();
+          return new Promise<Response>((r) => {
+            resolveListenerFetch = r;
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    };
+
+    // Start initial lookup first, stalling inside getDevicePushTokenAsync()
+    const initialReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...commonDeps,
+        getDevicePushTokenAsync: () => {
+          markInitialLookupCalled();
+          return new Promise<{ type: string; data: string }>((resolve) => {
+            resolveInitialLookup = resolve;
+          });
+        },
+      },
+    });
+    await initialLookupCalled;
+
+    // Listener token arrives first and enters fetch
+    const listenerReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-listener-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: commonDeps,
+    });
+    await listenerFetchEntered;
+
+    // Delayed initial lookup resolves late with stale token while listener is in-flight
+    resolveInitialLookup({ type: 'fcm', data: 'fcm-stale-t1' });
+    expect(await initialReq).toEqual({ registered: false, reason: 'stale-session' });
+
+    // Listener registration must NOT have been invalidated or overwritten
+    resolveListenerFetch(new Response('{}', { status: 200 }));
+    expect(await listenerReq).toEqual({ registered: true, reason: 'registered' });
+    expect(sentTokens).toEqual(['fcm-listener-t2']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
+  });
+
+  test('drops delayed initial token lookup after slow permission check when listener token already completed', async () => {
+    const store = makeStore();
+    const sentTokens: string[] = [];
+    let resolveInitialPerms!: (v: { granted: boolean; status: string }) => void;
+    let markInitialPermsCalled!: () => void;
+    const initialPermsCalled = new Promise<void>((r) => {
+      markInitialPermsCalled = r;
+    });
+
+    const baseDeps = {
+      platform: 'android',
+      nowMs: () => 70_000,
+      storageGet: store.get,
+      storageSet: store.set,
+      storageRemove: store.remove,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string };
+        sentTokens.push(body.token);
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    };
+
+    const initialReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...baseDeps,
+        getPermissionsAsync: () => {
+          markInitialPermsCalled();
+          return new Promise((resolve) => {
+            resolveInitialPerms = resolve;
+          });
+        },
+        getDevicePushTokenAsync: async () => ({ type: 'fcm', data: 'fcm-stale-t1' }),
+      },
+    });
+    await initialPermsCalled;
+
+    // Listener token arrives and COMPLETES before initial permission check returns
+    const listenerReq = registerPushTokenIfPermitted({
+      uid: 'u1',
+      workerUrl: WORKER_URL,
+      appVersion: '2.3.30',
+      overrideToken: 'fcm-listener-t2',
+      getIdToken: async () => 'tok-u1',
+      deps: {
+        ...baseDeps,
+        getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      },
+    });
+    expect(await listenerReq).toEqual({ registered: true, reason: 'registered' });
+
+    // Initial lookup now unblocks with stale token -> must be dropped cleanly
+    resolveInitialPerms({ granted: true, status: 'granted' });
+    expect(await initialReq).toEqual({ registered: false, reason: 'stale-session' });
+    expect(sentTokens).toEqual(['fcm-listener-t2']);
+    expect(JSON.parse(store.map.get(CACHE_KEY) ?? '{}').token).toBe('fcm-listener-t2');
+  });
+
   test('updateCheckBus notifies subscribers and unsubscribes cleanly', () => {
     let count = 0;
     const off = onForcedUpdateCheck(() => {
