@@ -95,7 +95,8 @@ import {
   type VipSectionLoadGuard,
   type VipSourceOrigin,
 } from '@/src/services/VipExtraSourcesService';
-import { FONT, RADIUS } from '@/src/theme/tokens';
+import { VipProviderCard } from '@/src/components/providers/VipProviderCard';
+import { FONT, RADIUS, TEXT_COLOR } from '@/src/theme/tokens';
 import { formatVipBytes, formatVipViews } from '@/src/utils/vipMedia';
 import { FEATURES } from '@/src/config/features';
 import type { RootStackScreenProps } from '@/src/navigation/types';
@@ -204,6 +205,12 @@ const AdultVaultScreenInner = ({
   const gridGap = 12;
   const cardWidth = Math.floor((layoutWidth - 32 - gridGap * (cols - 1)) / cols);
   const thumbHeight = Math.round((cardWidth * 10) / 16);
+  const providerSheetInnerWidth = Math.max(240, layoutWidth - 38);
+  const providerCols = layoutWidth >= 600 ? 3 : 2;
+  const providerGap = 8;
+  const providerCardWidth = Math.floor(
+    (providerSheetInnerWidth - providerGap * (providerCols - 1)) / providerCols,
+  );
 
   const [verifying, setVerifying] = useState(true);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
@@ -1958,33 +1965,56 @@ const AdultVaultScreenInner = ({
               <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 STUDIOS & PROVIDERS ({ADULT_PROVIDERS.length})
               </RNText>
-              <View style={styles.catGrid}>
+              <View style={{ marginBottom: 8, alignItems: 'flex-start' }}>
                 <Pressable
                   onPress={() => setSelectedProvider(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="All Studios"
+                  accessibilityState={{ selected: !selectedProvider }}
                   style={[styles.catGridPill, !selectedProvider && styles.catChipActive]}
                 >
                   <RNText numberOfLines={1} style={!selectedProvider ? styles.pillTextActive : styles.pillText}>
                     All Studios
                   </RNText>
                 </Pressable>
-                {ADULT_PROVIDERS.filter((p) => {
-                  const f = filterSearch.trim().toLowerCase();
-                  return !f || p.label.toLowerCase().includes(f);
-                }).map((provider) => {
-                  const active = selectedProvider?.id === provider.id;
-                  return (
-                    <Pressable
-                      key={provider.id}
-                      onPress={() => setSelectedProvider(active ? null : provider)}
-                      style={[styles.catGridPill, active && styles.catChipActive]}
-                    >
-                      <RNText numberOfLines={1} style={active ? styles.pillTextActive : styles.pillText}>
-                        {provider.label}
-                      </RNText>
-                    </Pressable>
-                  );
-                })}
               </View>
+              {(() => {
+                const f = filterSearch.trim().toLowerCase();
+                const matchingProviders = ADULT_PROVIDERS.filter(
+                  (p) => !f || p.label.toLowerCase().includes(f),
+                );
+                if (matchingProviders.length === 0) {
+                  return (
+                    <RNText
+                      style={{
+                        color: TEXT_COLOR.tertiary,
+                        fontFamily: FONT.body,
+                        fontSize: 12,
+                        marginBottom: 4,
+                        includeFontPadding: false,
+                      }}
+                    >
+                      No matching studios.
+                    </RNText>
+                  );
+                }
+                return (
+                  <View style={[styles.catGrid, { gap: providerGap }]}>
+                    {matchingProviders.map((provider) => {
+                      const active = selectedProvider?.id === provider.id;
+                      return (
+                        <VipProviderCard
+                          key={provider.id}
+                          provider={provider}
+                          selected={active}
+                          width={providerCardWidth}
+                          onPress={(picked) => setSelectedProvider(active ? null : picked)}
+                        />
+                      );
+                    })}
+                  </View>
+                );
+              })()}
 
               <RNText style={[styles.sectionLabel, { marginTop: 14 }]}>
                 CATEGORIES ({ADULT_CATEGORIES.length})
