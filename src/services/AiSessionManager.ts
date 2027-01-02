@@ -12,6 +12,7 @@ import {
 } from '@/src/services/MovieAiService';
 import type { AiAppContext } from '@/src/utils/aiContext';
 import type { AutoAiPlan } from '@/src/utils/aiPolicy';
+import { currentUserUid } from '@/src/firebase/init';
 
 export const AI_WELCOME_MESSAGE: StoredAiMessage = {
   id: 'welcome',
@@ -46,10 +47,39 @@ let state: AiSessionSnapshot = {
   activeSessionKey: 1,
 };
 
+const activeAbortControllers = new Set<AbortController>();
 let activeAbortController: AbortController | null = null;
 let activeRequestToken = 0;
 let activeRequestSessionKey = 0;
 let nextSessionKey = 2;
+let sessionOwnerUid: string | null = null;
+
+const emptySessionState = (activeSessionKey: number): AiSessionSnapshot => ({
+  conversationId: null,
+  conversationTitle: 'New Conversation',
+  messages: [AI_WELCOME_MESSAGE],
+  sending: false,
+  liveStages: [],
+  lastPlan: null,
+  activeSessionKey,
+});
+
+const syncOwner = (uid: string | null, shouldEmit = true): void => {
+  if (sessionOwnerUid === null) {
+    sessionOwnerUid = uid;
+    return;
+  }
+  if (uid === sessionOwnerUid) return;
+  sessionOwnerUid = uid;
+  for (const ctrl of activeAbortControllers) {
+    ctrl.abort();
+  }
+  activeAbortControllers.clear();
+  activeAbortController = null;
+  activeRequestSessionKey = 0;
+  state = emptySessionState(nextSessionKey++);
+  if (shouldEmit) emit();
+};
 
 const emit = () => {
   const snap: AiSessionSnapshot = {
@@ -63,6 +93,7 @@ const emit = () => {
 };
 
 export function getAiSessionSnapshot(): AiSessionSnapshot {
+  syncOwner(currentUserUid(), false);
   return state;
 }
 
@@ -82,16 +113,8 @@ export function stopActiveAiGeneration(): void {
  * request (which finishes and persists to its own Firestore conversation).
  */
 export function startNewAiSession(): void {
-  const newKey = nextSessionKey++;
-  state = {
-    conversationId: null,
-    conversationTitle: 'New Conversation',
-    messages: [AI_WELCOME_MESSAGE],
-    sending: false,
-    liveStages: [],
-    lastPlan: null,
-    activeSessionKey: newKey,
-  };
+  syncOwner(currentUserUid(), false);
+  state = emptySessionState(nextSessionKey++);
   emit();
 }
 
@@ -100,6 +123,7 @@ export function openExistingAiSession(
   conversationTitle: string,
   messages: StoredAiMessage[],
 ): void {
+  syncOwner(currentUserUid(), false);
   const newKey = nextSessionKey++;
   state = {
     conversationId,
@@ -107,7 +131,7 @@ export function openExistingAiSession(
     messages: messages.length > 0 ? messages : [AI_WELCOME_MESSAGE],
     sending: false,
     liveStages: [],
-    lastPlan: state.lastPlan,
+    lastPlan: null,
     activeSessionKey: newKey,
   };
   emit();
@@ -170,6 +194,8 @@ export interface StartAiRequestInput {
  * never stops, cancels, or resets the active generation while the app runs.
  */
 export async function startAiSessionRequest(input: StartAiRequestInput): Promise<void> {
+  const requestOwnerUid = currentUserUid();
+  syncOwner(requestOwnerUid, false);
   if (state.sending && activeRequestSessionKey === state.activeSessionKey) {
     return;
   }
@@ -177,8 +203,11 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
   const sessionKey = state.activeSessionKey;
   const reqToken = ++activeRequestToken;
   const controller = new AbortController();
+  activeAbortControllers.add(controller);
   activeAbortController = controller;
   activeRequestSessionKey = sessionKey;
+
+  const isSameOwner = () => currentUserUid() === requestOwnerUid;
 
   let convId = state.conversationId;
   const convTitle = convId
@@ -200,7 +229,7 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
     ? Promise.resolve(convId)
     : createAiConversation(convTitle, input.plan.model)
         .then((created) => {
-          if (!created) return null;
+          if (!created || !isSameOwner()) return null;
           convId = created.id;
           if (state.activeSessionKey === sessionKey && !state.conversationId) {
             state = { ...state, conversationId: created.id };
@@ -212,13 +241,13 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
 
   if (input.deletedMessageIds?.length) {
     void convPromise.then((id) => {
-      if (id) void truncateAiMessagesFrom(id, input.deletedMessageIds!);
+      if (id && isSameOwner()) void truncateAiMessagesFrom(id, input.deletedMessageIds!);
     });
   }
   if (input.userMessage) {
     const userMsg = input.userMessage;
     void convPromise.then((id) => {
-      if (!id) return;
+      if (!id || !isSameOwner()) return;
       void upsertAiMessage(id, userMsg, {
         title: convTitle,
         model: input.plan.model,
@@ -228,7 +257,7 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
   }
 
   const isStillAttached = () =>
-    state.activeSessionKey === sessionKey && activeRequestToken === reqToken;
+    isSameOwner() && state.activeSessionKey === sessionKey && activeRequestToken === reqToken;
 
   let streamedText = '';
   let streamedReasoning = '';
@@ -302,7 +331,7 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
     }
 
     const resolvedConvId = await convPromise;
-    if (resolvedConvId) {
+    if (resolvedConvId && isSameOwner()) {
       void upsertAiMessage(resolvedConvId, finalMsg, {
         title: convTitle,
         model: res.usedModel,
@@ -329,10 +358,11 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
       patchMessageInState(input.assistantPlaceholderId, () => errMsg);
     }
     const resolvedConvId = await convPromise;
-    if (resolvedConvId) {
+    if (resolvedConvId && isSameOwner()) {
       void upsertAiMessage(resolvedConvId, errMsg);
     }
   } finally {
+    activeAbortControllers.delete(controller);
     if (activeAbortController === controller) {
       activeAbortController = null;
     }
@@ -340,24 +370,22 @@ export async function startAiSessionRequest(input: StartAiRequestInput): Promise
       state = { ...state, sending: false };
       emit();
     }
-    input.onFinished?.();
+    if (isSameOwner()) {
+      input.onFinished?.();
+    }
   }
 }
 
 export function resetAiSessionForTest(): void {
-  activeAbortController?.abort();
+  for (const ctrl of activeAbortControllers) {
+    ctrl.abort();
+  }
+  activeAbortControllers.clear();
   activeAbortController = null;
   activeRequestToken = 0;
   activeRequestSessionKey = 0;
   nextSessionKey = 2;
+  sessionOwnerUid = null;
   listeners.clear();
-  state = {
-    conversationId: null,
-    conversationTitle: 'New Conversation',
-    messages: [AI_WELCOME_MESSAGE],
-    sending: false,
-    liveStages: [],
-    lastPlan: null,
-    activeSessionKey: 1,
-  };
+  state = emptySessionState(1);
 }

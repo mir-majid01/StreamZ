@@ -2,6 +2,11 @@ const mockCreateAiConversation = jest.fn();
 const mockUpsertAiMessage = jest.fn(async (..._args: any[]) => undefined);
 const mockTruncateAiMessagesFrom = jest.fn(async (..._args: any[]) => undefined);
 const mockStreamMovieAi = jest.fn();
+let mockUid: string | null = 'user-a';
+
+jest.mock('@/src/firebase/init', () => ({
+  currentUserUid: () => mockUid,
+}));
 
 jest.mock('@/src/services/AiConversationStore', () => ({
   createAiConversation: (...args: any[]) => mockCreateAiConversation(...args),
@@ -52,6 +57,7 @@ const deferred = <T,>() => {
 
 describe('AiSessionManager background persistence', () => {
   beforeEach(() => {
+    mockUid = 'user-a';
     resetAiSessionForTest();
     jest.clearAllMocks();
   });
@@ -233,5 +239,70 @@ describe('AiSessionManager background persistence', () => {
 
     expect(getAiSessionSnapshot().sending).toBe(false);
     expect(getAiSessionSnapshot().messages[1].status).toBe('cancelled');
+  });
+
+  it('aborts active and detached requests and resets state on account switch', async () => {
+    const convA = deferred<{ id: string }>();
+    const streamA1 = deferred<any>();
+    const streamA2 = deferred<any>();
+    const signals: AbortSignal[] = [];
+
+    mockCreateAiConversation.mockReturnValue(convA.promise);
+    mockStreamMovieAi
+      .mockImplementationOnce(async (_h: any, _p: any, opts: any) => {
+        signals.push(opts.signal);
+        return streamA1.promise;
+      })
+      .mockImplementationOnce(async (_h: any, _p: any, opts: any) => {
+        signals.push(opts.signal);
+        return streamA2.promise;
+      });
+
+    const userMsg = {
+      id: 'ua1',
+      role: 'user' as const,
+      content: 'User A private query',
+      createdAt: 1,
+      status: 'complete' as const,
+    };
+    const p1 = { id: 'aa1', role: 'assistant' as const, content: '', createdAt: 2, status: 'streaming' as const };
+    const p2 = { id: 'aa2', role: 'assistant' as const, content: '', createdAt: 3, status: 'streaming' as const };
+
+    const req1 = startAiSessionRequest({
+      historyForModel: [userMsg],
+      visibleMessages: [userMsg, p1],
+      assistantPlaceholderId: 'aa1',
+      plan: selectAutoAiPlan(userMsg.content),
+      appContext: buildAiAppContext({}),
+      userMessage: userMsg,
+    });
+    startNewAiSession();
+    const req2 = startAiSessionRequest({
+      historyForModel: [userMsg],
+      visibleMessages: [userMsg, p2],
+      assistantPlaceholderId: 'aa2',
+      plan: selectAutoAiPlan(userMsg.content),
+      appContext: buildAiAppContext({}),
+    });
+
+    // Switch account to user-b
+    mockUid = 'user-b';
+    const bSnap = getAiSessionSnapshot();
+    expect(bSnap.conversationId).toBeNull();
+    expect(bSnap.sending).toBe(false);
+    expect(bSnap.messages).toHaveLength(1);
+    expect(bSnap.messages[0].id).toBe('welcome');
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(true);
+
+    // Late resolution from user-a must neither contaminate user-b UI nor persist
+    convA.resolve({ id: 'conv-user-a' });
+    streamA1.resolve({ reply: 'User A secret', reasoningSummary: '', sources: [], matches: [], usedModel: 'm', requestId: 'r1', finishReason: 'stop' });
+    streamA2.resolve({ reply: 'User A secret 2', reasoningSummary: '', sources: [], matches: [], usedModel: 'm', requestId: 'r2', finishReason: 'stop' });
+    await Promise.all([req1, req2]);
+
+    expect(getAiSessionSnapshot().conversationId).toBeNull();
+    expect(getAiSessionSnapshot().messages).toHaveLength(1);
+    expect(mockUpsertAiMessage).not.toHaveBeenCalled();
   });
 });
