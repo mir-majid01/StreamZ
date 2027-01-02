@@ -3792,6 +3792,8 @@ export const PlayerScreen = ({
             signal: controller.signal,
             imdbId: imdbIdForListingRef.current,
             timeoutMs: 6500,
+            prioritySourceId: activeStreamflixSourceId,
+            activeSourceId: activeStreamflixSourceId,
           },
         );
         if (cancelled || controller.signal.aborted) return;

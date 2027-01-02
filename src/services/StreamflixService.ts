@@ -3236,12 +3236,15 @@ const probeLanguageDubs = async (
     imdbId?: string | null;
     timeoutMs?: number;
     forceProbe?: boolean;
+    prioritySourceId?: string | null;
+    activeSourceId?: string | null;
   },
 ): Promise<StreamflixSource[]> => {
   const signal = opts?.signal;
   const timeoutMs = opts?.timeoutMs ?? 5500;
   const candidates = selectDubDiscoveryCandidates(sources, {
     forceProbe: opts?.forceProbe,
+    prioritySourceId: opts?.prioritySourceId ?? opts?.activeSourceId,
   });
   if (!candidates.length || signal?.aborted) return [];
 
@@ -3265,13 +3268,20 @@ const probeLanguageDubs = async (
           const allVariants = flattenAlternates([resolved]);
           const checked = await Promise.all(
             allVariants.map(async (entry): Promise<StreamflixSource | null> => {
-              const { status } = await probeStreamUrl(
-                entry.uri,
-                entry.headers,
-                controller.signal,
-                2500,
+              const isActiveSource = Boolean(
+                opts?.activeSourceId && entry.id === opts.activeSourceId && entry.uri,
               );
-              if (status !== 'ok' && status !== 'uncertain') return null;
+              let probeOk = isActiveSource;
+              if (!isActiveSource) {
+                const { status } = await probeStreamUrl(
+                  entry.uri,
+                  entry.headers,
+                  controller.signal,
+                  2500,
+                );
+                probeOk = status === 'ok' || status === 'uncertain';
+              }
+              if (!probeOk) return null;
 
               // Inspect the HLS master for stream-declared audio
               // renditions whether or not the provider claimed a
@@ -3286,6 +3296,7 @@ const probeLanguageDubs = async (
                     entry.uri,
                     entry.headers,
                     2500,
+                    isActiveSource ? { reuseCached: true } : undefined,
                   );
                   renditions = info.audioRenditions;
                 } catch {

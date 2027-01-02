@@ -171,7 +171,11 @@ import {
 } from '@/src/utils/stallPolicy';
 import { clearReopenResume, saveReopenResume } from '@/src/utils/reopenResume';
 import { useAudioSettings } from '@/src/hooks/useAudioSettings';
-import { hasProvenDub, provenCodesOf } from '@/src/utils/dubEvidence';
+import {
+  dubOptionsFromRenditions,
+  hasProvenDub,
+  provenCodesOf,
+} from '@/src/utils/dubEvidence';
 import { hindiSubtitleFallbackOrder } from '@/src/utils/subtitleSearch';
 import { useSubtitleSync } from '@/src/hooks/useSubtitleSync';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
@@ -754,12 +758,26 @@ export const PlayerCore = ({
   // for the same evidence gate the drawer labels tracks with. A WebView
   // server (e.g. ScreenScape) has no active Streamflix source, so this
   // is empty and a single muxed track's tag stays a claim (QA115).
+  const liveMultiAudioOptions = useMemo(
+    () => dubOptionsFromRenditions(hlsAudioRenditions),
+    [hlsAudioRenditions],
+  );
+  // Only multi-audio masters (>= 2 distinct declared languages) corroborate
+  // tracks directly in PlayerCore; single-rendition streams stay gated by
+  // probe evidence (QA115: never upgrade a sole muxed track tag).
+  const liveAudioProvenCodes = useMemo(
+    () =>
+      liveMultiAudioOptions.length >= 2
+        ? liveMultiAudioOptions.map((o) => o.languageCode)
+        : [],
+    [liveMultiAudioOptions],
+  );
   const activeProvenCodesRef = useRef<string[]>([]);
   {
     const active = streamflixSources?.find(
       (s) => s.id === activeStreamflixSourceId,
     );
-    activeProvenCodesRef.current = active
+    const sourceCodes = active
       ? provenCodesOf({
           ...active,
           languageProven: Boolean(
@@ -767,6 +785,9 @@ export const PlayerCore = ({
           ),
         })
       : [];
+    activeProvenCodesRef.current = Array.from(
+      new Set([...sourceCodes, ...liveAudioProvenCodes]),
+    );
   }
 
   const clearPendingAudioSwitch = useCallback(() => {
@@ -1202,22 +1223,48 @@ export const PlayerCore = ({
 
   const drawerStreamflixSources = useMemo<StreamflixSourceOption[]>(
     () =>
-      streamflixSources.map((s) => ({
-        id: s.id,
-        name: s.name,
-        language: s.language,
-        // Alive only. Language proof travels separately so the drawer
-        // can label claim-only rows "(claimed)".
-        verified: Boolean(verifiedDubIds?.has(s.id) || s.alive),
-        alive: Boolean(verifiedDubIds?.has(s.id) || s.alive),
-        languageProven: Boolean(
-          languageProvenDubIds?.has(s.id) || s.languageProven,
-        ),
-        provenLanguageCodes: s.provenLanguageCodes,
-        dubOptions: s.dubOptions,
-        languageContradicted: s.languageContradicted,
-      })),
-    [streamflixSources, verifiedDubIds, languageProvenDubIds],
+      streamflixSources.map((s) => {
+        const isActiveMultiAudio =
+          Boolean(activeStreamflixSourceId && s.id === activeStreamflixSourceId) &&
+          liveMultiAudioOptions.length >= 2;
+        const mergedProvenCodes = isActiveMultiAudio
+          ? Array.from(
+              new Set([
+                ...(s.provenLanguageCodes ?? []),
+                ...liveAudioProvenCodes,
+              ]),
+            )
+          : s.provenLanguageCodes;
+        const mergedDubOptions =
+          isActiveMultiAudio && !(s.dubOptions && s.dubOptions.length >= 2)
+            ? liveMultiAudioOptions
+            : s.dubOptions;
+        return {
+          id: s.id,
+          name: s.name,
+          language: s.language,
+          // Alive only. Language proof travels separately so the drawer
+          // can label claim-only rows "(claimed)".
+          verified: Boolean(verifiedDubIds?.has(s.id) || s.alive),
+          alive: Boolean(verifiedDubIds?.has(s.id) || s.alive),
+          languageProven: Boolean(
+            languageProvenDubIds?.has(s.id) ||
+              s.languageProven ||
+              isActiveMultiAudio,
+          ),
+          provenLanguageCodes: mergedProvenCodes,
+          dubOptions: mergedDubOptions,
+          languageContradicted: s.languageContradicted,
+        };
+      }),
+    [
+      streamflixSources,
+      verifiedDubIds,
+      languageProvenDubIds,
+      activeStreamflixSourceId,
+      liveMultiAudioOptions,
+      liveAudioProvenCodes,
+    ],
   );
 
   // Subtitle tracks the *stream itself* carries (embedded HLS/MP4 subtitle
@@ -3886,6 +3933,7 @@ export const PlayerCore = ({
         onSelectAudio={handleSelectAudio}
         preferredAudioLanguage={wantedAudioLanguage}
         activeAudioLanguageCode={activeAudioLanguageCode}
+        liveAudioProvenCodes={liveAudioProvenCodes}
         variants={variants}
         selectedVariantUri={selectedVariantUri}
         onSelectQuality={onSelectQuality}

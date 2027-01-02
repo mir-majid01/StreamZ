@@ -141,6 +141,7 @@ export const DUB_DISCOVERY_UNDECLARED_CAP = 8;
 
 export const selectDubDiscoveryCandidates = <
   T extends {
+    id?: string;
     language?: string;
     uri: string;
     kind: string;
@@ -150,15 +151,31 @@ export const selectDubDiscoveryCandidates = <
   },
 >(
   sources: readonly T[],
-  opts?: { forceProbe?: boolean },
+  opts?: { forceProbe?: boolean; prioritySourceId?: string | null },
 ): T[] => {
   const forceProbe = opts?.forceProbe === true;
-  if (forceProbe) {
-    return sources.filter(
+  const prioritySourceId = opts?.prioritySourceId;
+  const prioritize = (list: T[]): T[] => {
+    if (!prioritySourceId) return list;
+    const priority = sources.find(
       (s) =>
-        Boolean(s.language?.trim()) ||
-        Boolean(s.alternateSources?.length) ||
-        (Boolean(s.uri) && s.kind === "hls"),
+        s.id === prioritySourceId &&
+        (forceProbe || !s.skipDubProbe) &&
+        (Boolean(s.language?.trim()) ||
+          Boolean(s.alternateSources?.length) ||
+          (Boolean(s.uri) && s.kind === "hls")),
+    );
+    if (!priority) return list;
+    return [priority, ...list.filter((s) => s !== priority)];
+  };
+  if (forceProbe) {
+    return prioritize(
+      sources.filter(
+        (s) =>
+          Boolean(s.language?.trim()) ||
+          Boolean(s.alternateSources?.length) ||
+          (Boolean(s.uri) && s.kind === "hls"),
+      ),
     );
   }
   const declared = sources.filter(
@@ -191,7 +208,7 @@ export const selectDubDiscoveryCandidates = <
       if (bucket[round]) picked.push(bucket[round]);
     }
   }
-  return [...declared, ...picked];
+  return prioritize([...declared, ...picked]);
 };
 
 export interface DubRow {

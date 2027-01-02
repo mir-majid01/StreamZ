@@ -174,6 +174,8 @@ interface PlayerSettingsDrawerProps {
   preferredAudioLanguage?: string;
   /** Currently active audio track language code so multi-audio dub rows only mark the playing language. */
   activeAudioLanguageCode?: string | null;
+  /** Proven language codes parsed from the active multi-audio HLS master manifest (>= 2 languages). */
+  liveAudioProvenCodes?: readonly string[];
   variants: Variant[];
   /** `null` means "Auto" (master ABR). */
   selectedVariantUri: string | null;
@@ -240,6 +242,7 @@ export const PlayerSettingsDrawer = ({
   onSelectAudio,
   preferredAudioLanguage,
   activeAudioLanguageCode = null,
+  liveAudioProvenCodes = [],
   variants,
   selectedVariantUri,
   onSelectQuality,
@@ -326,7 +329,12 @@ export const PlayerSettingsDrawer = ({
   // proven language is "English (claimed)", never bare "English"
   // (QA115: ScreenScape Hindi audio under an English row; a WebView
   // server has no active source here, so the tag was the whole claim).
-  const activeProvenCodes = activeSource ? provenCodesOf(activeSource) : [];
+  const activeProvenCodes = Array.from(
+    new Set([
+      ...(activeSource ? provenCodesOf(activeSource) : []),
+      ...liveAudioProvenCodes,
+    ]),
+  );
   const describeTrack = (track: AudioTrackOption) =>
     describeAudioTrackOption(track, {
       trackCount: audioTracks.length,
