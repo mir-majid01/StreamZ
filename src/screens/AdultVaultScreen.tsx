@@ -19,6 +19,7 @@ import {
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ArrowLeft,
   Check,
@@ -58,6 +59,7 @@ import {
   type AdultDurationFilter,
   type AdultQualityFilter,
   loadVipCustomFeed,
+  pickNextRotatedPage,
   resolveAdultVideoStreams,
   type AdultSortOrder,
   type AdultStreamQuality,
@@ -92,6 +94,12 @@ type VaultTab =
 
 const formatBytes = formatVipBytes;
 const formatViews = formatVipViews;
+const VIP_SEEN_IDS_KEY = 'streamz.vip.seenIds.v1';
+const VIP_SEEN_IDS_CAP = 240;
+const VIP_ROTATE_PAGE_WINDOW = 6;
+
+const createShuffleSeed = (): number =>
+  (Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0;
 
 const maskVipKey = (key: string): string => {
   const clean = key.trim();
@@ -226,6 +234,8 @@ const AdultVaultScreenInner = ({
   const mountedRef = useRef(true);
   const videosReqSeqRef = useRef(0);
   const videosAbortRef = useRef<AbortController | null>(null);
+  const shuffleSeedRef = useRef<number>(createShuffleSeed());
+  const seenIdsRef = useRef<Set<string>>(new Set());
   const isFocusedRef = useRef(isFocused);
   const appStateRef = useRef(AppState.currentState);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -274,6 +284,24 @@ const AdultVaultScreenInner = ({
     }, 4500);
   }, []);
 
+  const recordSeenIds = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    const set = seenIdsRef.current;
+    for (const id of ids) {
+      if (!id) continue;
+      if (set.has(id)) set.delete(id);
+      set.add(id);
+    }
+    while (set.size > VIP_SEEN_IDS_CAP) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+    void AsyncStorage.setItem(VIP_SEEN_IDS_KEY, JSON.stringify(Array.from(set))).catch(
+      () => undefined,
+    );
+  }, []);
+
   const loadVideosPage = useCallback(
     async (
       targetPage: number,
@@ -282,6 +310,7 @@ const AdultVaultScreenInner = ({
       catQuery: string,
       order: AdultSortOrder,
       isRefresh = false,
+      enableShuffle = true,
     ) => {
       if (!append) {
         videosAbortRef.current?.abort();
@@ -295,23 +324,71 @@ const AdultVaultScreenInner = ({
       else if (append) setLoadingMore(true);
       else setLoadingVideos(true);
       setError(null);
+      const seenSnapshot = enableShuffle ? new Set(seenIdsRef.current) : undefined;
+      const seed = enableShuffle ? shuffleSeedRef.current : undefined;
       try {
-        const res = await fetchAdultVideos({
+        let res = await fetchAdultVideos({
           query: searchText.trim() || undefined,
           categoryQuery: catQuery,
           order,
           page: targetPage,
           signal: controller.signal,
+          shuffleSeed: seed,
+          seenIds: seenSnapshot,
         });
+        if (!append && targetPage > 1 && res.items.length === 0) {
+          res = await fetchAdultVideos({
+            query: searchText.trim() || undefined,
+            categoryQuery: catQuery,
+            order,
+            page: 1,
+            signal: controller.signal,
+            shuffleSeed: seed,
+            seenIds: seenSnapshot,
+          });
+        }
         if (!mountedRef.current || reqSeq !== videosReqSeqRef.current) return;
         setPage(res.page);
         setTotalPages(res.totalPages);
+        if (enableShuffle && res.items.length > 0) {
+          recordSeenIds(res.items.map((v) => v.id));
+        }
         setVideos((prev) => {
           if (!append) return res.items;
           const seen = new Set(prev.map((v) => v.id));
           return [...prev, ...res.items.filter((v) => !seen.has(v.id))];
         });
       } catch (e) {
+        if (
+          !append &&
+          targetPage > 1 &&
+          mountedRef.current &&
+          reqSeq === videosReqSeqRef.current &&
+          !isRequestCanceledError(e) &&
+          appStateRef.current === 'active'
+        ) {
+          try {
+            const fallback = await fetchAdultVideos({
+              query: searchText.trim() || undefined,
+              categoryQuery: catQuery,
+              order,
+              page: 1,
+              signal: controller.signal,
+              shuffleSeed: seed,
+              seenIds: seenSnapshot,
+            });
+            if (!mountedRef.current || reqSeq !== videosReqSeqRef.current) return;
+            setPage(fallback.page);
+            setTotalPages(fallback.totalPages);
+            if (enableShuffle && fallback.items.length > 0) {
+              recordSeenIds(fallback.items.map((v) => v.id));
+            }
+            setVideos(fallback.items);
+            return;
+          } catch (fallbackErr) {
+            e = fallbackErr;
+          }
+        }
         if (
           !mountedRef.current ||
           reqSeq !== videosReqSeqRef.current ||
@@ -330,7 +407,7 @@ const AdultVaultScreenInner = ({
         }
       }
     },
-    [],
+    [recordSeenIds],
   );
 
   const loadCustomStreams = useCallback(async (_withSpinner = false) => {
@@ -361,21 +438,52 @@ const AdultVaultScreenInner = ({
 
   const retryExplore = useCallback(
     (isRefresh = false) => {
-      void loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder, isRefresh);
+      const canShuffle = !query.trim();
+      if (isRefresh && canShuffle) {
+        shuffleSeedRef.current = createShuffleSeed();
+      }
+      const targetPage =
+        isRefresh && canShuffle && totalPages > 1
+          ? pickNextRotatedPage(page, totalPages, VIP_ROTATE_PAGE_WINDOW)
+          : 1;
+      void loadVideosPage(
+        targetPage,
+        false,
+        effectiveVideoQuery,
+        selectedCategory.query,
+        sortOrder,
+        isRefresh,
+        canShuffle,
+      );
     },
-    [loadVideosPage, effectiveVideoQuery, selectedCategory, sortOrder],
+    [loadVideosPage, query, page, totalPages, effectiveVideoQuery, selectedCategory, sortOrder],
   );
 
   const verifyAndInit = useCallback(async () => {
     setVerifying(true);
     setError(null);
     try {
-      const [verdict, lockPref, storedKey] = await Promise.all([
+      const [verdict, lockPref, storedKey, rawSeenIds] = await Promise.all([
         validateVipAccess(),
         getVipRequireKeyEachTime(),
         getStoredVipKey(),
+        AsyncStorage.getItem(VIP_SEEN_IDS_KEY).catch(() => null),
       ]);
       if (!mountedRef.current) return;
+      if (rawSeenIds) {
+        try {
+          const parsed = JSON.parse(rawSeenIds);
+          if (Array.isArray(parsed)) {
+            const hydrated = new Set<string>();
+            for (const entry of parsed.slice(-VIP_SEEN_IDS_CAP)) {
+              if (typeof entry === 'string' && entry.length > 0) hydrated.add(entry);
+            }
+            seenIdsRef.current = hydrated;
+          }
+        } catch {
+          /* ignore corrupted seen-IDs cache */
+        }
+      }
       if (!verdict.active) {
         await clearCachedVipSession();
         if (mountedRef.current && isFocusedRef.current) {
@@ -412,14 +520,30 @@ const AdultVaultScreenInner = ({
 
   useEffect(() => {
     if (verifying || tab !== 'videos') return;
+    const isTextSearch = Boolean(query.trim());
     const timer = setTimeout(
       () => {
-        void loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder);
+        if (!isTextSearch) {
+          shuffleSeedRef.current = createShuffleSeed();
+        }
+        const initialPage =
+          !isTextSearch && !selectedProvider && seenIdsRef.current.size > 0
+            ? (shuffleSeedRef.current % 4) + 1
+            : 1;
+        void loadVideosPage(
+          initialPage,
+          false,
+          effectiveVideoQuery,
+          selectedCategory.query,
+          sortOrder,
+          false,
+          !isTextSearch,
+        );
       },
-      query.trim() ? 350 : 0,
+      isTextSearch ? 350 : 0,
     );
     return () => clearTimeout(timer);
-  }, [verifying, tab, query, effectiveVideoQuery, selectedCategory, sortOrder, loadVideosPage]);
+  }, [verifying, tab, query, effectiveVideoQuery, selectedCategory, selectedProvider, sortOrder, loadVideosPage]);
 
   const handleToggleRequireKey = async (next: boolean) => {
     setRequireKeyState(next);
@@ -472,7 +596,23 @@ const AdultVaultScreenInner = ({
   const handleRefreshActiveSection = useCallback(async () => {
     if (tab === 'videos') {
       if (refreshing || loadingVideos) return;
-      await loadVideosPage(1, false, effectiveVideoQuery, selectedCategory.query, sortOrder, true);
+      const canShuffle = !query.trim();
+      if (canShuffle) {
+        shuffleSeedRef.current = createShuffleSeed();
+      }
+      const nextPage =
+        canShuffle && totalPages > 1
+          ? pickNextRotatedPage(page, totalPages, VIP_ROTATE_PAGE_WINDOW)
+          : 1;
+      await loadVideosPage(
+        nextPage,
+        false,
+        effectiveVideoQuery,
+        selectedCategory.query,
+        sortOrder,
+        true,
+        canShuffle,
+      );
       showInlineNotice('Explore feed refreshed.');
       return;
     }
@@ -497,6 +637,9 @@ const AdultVaultScreenInner = ({
     tab,
     refreshing,
     loadingVideos,
+    query,
+    page,
+    totalPages,
     effectiveVideoQuery,
     selectedCategory,
     sortOrder,
@@ -1171,7 +1314,15 @@ const AdultVaultScreenInner = ({
                 page < totalPages ? (
                   <Pressable
                     onPress={() =>
-                      void loadVideosPage(page + 1, true, effectiveVideoQuery, selectedCategory.query, sortOrder)
+                      void loadVideosPage(
+                        page + 1,
+                        true,
+                        effectiveVideoQuery,
+                        selectedCategory.query,
+                        sortOrder,
+                        false,
+                        !query.trim(),
+                      )
                     }
                     disabled={loadingMore}
                     style={styles.loadMoreBtn}

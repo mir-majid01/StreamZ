@@ -1114,6 +1114,85 @@ export function rankMixedAdultVideos(
   return picked.map((entry) => entry.item);
 }
 
+const hashU32 = (input: string): number => {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+};
+
+const unitFromSeedAndId = (seed: number, id: string): number => {
+  let x = hashU32(`${seed >>> 0}:${id}`);
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x ^= x >>> 15;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+};
+
+/**
+ * Deterministic, quality-preserving smart shuffler for VIP Mixed and category
+ * feeds so reopened and refreshed sessions surface buried and unseen content
+ * without fabricating metadata.
+ *
+ * Score = unseenBonus * 0.50 + baseRank * 0.20 + seededJitter * 0.30
+ * - `baseRank`: normalized position from the input ordering (smart rank for
+ *   Mixed, upstream order for other categories).
+ * - `unseenBonus`: 1 when `item.id` is not in `seenIds`, else 0 (strictly
+ *   promotes unseen items above seen items while preserving jitter & quality
+ *   ordering within each group).
+ * - `seededJitter`: deterministic uniform [0, 1) keyed by `(seed, item.id)`.
+ */
+export function shuffleSmartAdultVideos(
+  items: readonly AdultVideoItem[],
+  options: { seed: number; seenIds?: ReadonlySet<string> },
+): AdultVideoItem[] {
+  if (items.length === 0) return [];
+  const seen = new Set<string>();
+  const unique: AdultVideoItem[] = [];
+  for (const item of items) {
+    if (!item || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  if (unique.length <= 1 || !Number.isFinite(options.seed)) return unique;
+
+  const seed = Math.floor(options.seed) >>> 0;
+  const denom = Math.max(1, unique.length - 1);
+  const scored = unique.map((item, idx) => {
+    const baseRank = 1 - idx / denom;
+    const unseenBonus = options.seenIds?.has(item.id) ? 0 : 1;
+    const jitter = unitFromSeedAndId(seed, item.id);
+    const score = unseenBonus * 0.5 + baseRank * 0.2 + jitter * 0.3;
+    return { item, jitter, score };
+  });
+
+  scored.sort((a, b) => {
+    if (Math.abs(b.score - a.score) > SCORE_EPS) return b.score - a.score;
+    if (Math.abs(b.jitter - a.jitter) > SCORE_EPS) return b.jitter - a.jitter;
+    return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+  });
+
+  return scored.map((entry) => entry.item);
+}
+
+/**
+ * Picks the next upstream page inside a capped window so refresh rotates
+ * deeper catalog pages to the top while staying off sparse tail pages.
+ */
+export function pickNextRotatedPage(
+  currentPage: number,
+  totalPages: number,
+  maxWindow = 6,
+): number {
+  const cap = Math.min(Math.max(1, Math.floor(totalPages)), Math.max(1, Math.floor(maxWindow)));
+  if (cap <= 1) return 1;
+  return (Math.max(1, Math.floor(currentPage)) % cap) + 1;
+}
+
 /**
  * Short, user-safe reason for a catalog source failure. Raw error text can
  * carry request URLs / query strings, so only a status, a timeout/network
@@ -1207,6 +1286,8 @@ export async function fetchAdultVideos(options: {
   order?: AdultSortOrder;
   page?: number;
   signal?: AbortSignal;
+  shuffleSeed?: number;
+  seenIds?: ReadonlySet<string>;
 }): Promise<AdultVideoSearchResult> {
   const rawQuery = options.query?.trim();
   const catQuery = options.categoryQuery?.trim();
@@ -1214,6 +1295,13 @@ export async function fetchAdultVideos(options: {
   const page = Math.max(1, Math.floor(options.page ?? 1));
   const order = options.order ?? 'latest';
   const signal = options.signal;
+  const applyShuffle = (items: AdultVideoItem[]): AdultVideoItem[] =>
+    typeof options.shuffleSeed === 'number' && Number.isFinite(options.shuffleSeed)
+      ? shuffleSmartAdultVideos(items, {
+          seed: options.shuffleSeed,
+          seenIds: options.seenIds,
+        })
+      : items;
 
   if (!rawQuery && !hasRealCat) {
     const epornerSettled = await Promise.allSettled(
@@ -1225,8 +1313,10 @@ export async function fetchAdultVideos(options: {
     if (epornerOk.length > 0) {
       const lists = epornerOk.map((s) => s.items);
       return {
-        items: rankMixedAdultVideos(
-          mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+        items: applyShuffle(
+          rankMixedAdultVideos(
+            mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+          ),
         ),
         page,
         totalPages: Math.max(...epornerOk.map((s) => s.totalPages)),
@@ -1242,8 +1332,10 @@ export async function fetchAdultVideos(options: {
     if (rtOk.length > 0) {
       const lists = rtOk.map((s) => s.items);
       return {
-        items: rankMixedAdultVideos(
-          mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+        items: applyShuffle(
+          rankMixedAdultVideos(
+            mergeMixedDuplicateMeta(interleaveAdultFeeds(lists), lists),
+          ),
         ),
         page,
         totalPages: Math.max(...rtOk.map((s) => s.totalPages)),
@@ -1278,7 +1370,7 @@ export async function fetchAdultVideos(options: {
     const ok = nonEmptyPages(settled);
     if (ok.length > 0) {
       return {
-        items: interleaveAdultFeeds(ok.map((result) => result.items)),
+        items: applyShuffle(interleaveAdultFeeds(ok.map((result) => result.items))),
         page,
         totalPages: Math.max(...ok.map((result) => result.totalPages)),
       };
@@ -1288,7 +1380,9 @@ export async function fetchAdultVideos(options: {
 
   try {
     const eporner = await fetchEpornerSearchPage(combinedQuery, order, page, 30, signal);
-    if (eporner.items.length > 0) return eporner;
+    if (eporner.items.length > 0) {
+      return { ...eporner, items: applyShuffle(eporner.items) };
+    }
     epornerReasons = mergeReasons(epornerReasons, ['no results']);
   } catch (e) {
     epornerReasons = mergeReasons(epornerReasons, [sanitizeCatalogReason(e)]);
@@ -1297,7 +1391,9 @@ export async function fetchAdultVideos(options: {
   let redTubeReasons: string[];
   try {
     const redTube = await fetchRedTubeSearchPage(combinedQuery, order, page, signal);
-    if (redTube.items.length > 0) return redTube;
+    if (redTube.items.length > 0) {
+      return { ...redTube, items: applyShuffle(redTube.items) };
+    }
     redTubeReasons = ['no results'];
   } catch (e) {
     redTubeReasons = [sanitizeCatalogReason(e)];
