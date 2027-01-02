@@ -551,12 +551,20 @@ const backoffBeforeRetry = async (
 const safeStripUntrusted = (raw: string, max = 360): string =>
   sanitizeUntrustedText(raw, max);
 
+const RESEARCH_TIMEOUT_MS = 2500;
+const WIKI_SUMMARY_TIMEOUT_MS = 1000;
+
 async function runClientSideResearch(
   query: string,
   signal: AbortSignal,
   onStage?: (e: ResearchStageEvent) => void,
   region?: string,
 ): Promise<{ sources: AiSourceCitation[]; matches: MediaItem[]; contextBlock: string }> {
+  const { signal: researchSignal, cleanup: cleanupResearch } = combineAbortSignals(
+    signal,
+    RESEARCH_TIMEOUT_MS,
+  );
+  try {
   const sources: AiSourceCitation[] = [];
   let matches: MediaItem[] = [];
   const wantsTrending = /\b(trending|popular right now|what should i watch|new releases?|out now|in theaters|airing today|this week|tonight|latest|upcoming|coming soon|box office|awards?|oscars?|emmys?)\b/i.test(query);
@@ -568,8 +576,8 @@ async function runClientSideResearch(
   const enc = encodeURIComponent(query.slice(0, 90));
   const [tmdbRes, tvmazeRes, wikiRes, trendingMoviesRes, trendingTvRes, indianOttRes, animeTvRes] = await Promise.allSettled([
     TMDBService.searchMulti(query.slice(0, 80), 1),
-    fetch(`https://api.tvmaze.com/search/shows?q=${enc}`, { signal }).then((r) => (r.ok ? r.json() : [])),
-    fetch(`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(`${query.slice(0, 70)} film OR series OR anime OR ott`)}&format=json&srlimit=2`, { signal }).then((r) => (r.ok ? r.json() : null)),
+    fetch(`https://api.tvmaze.com/search/shows?q=${enc}`, { signal: researchSignal }).then((r) => (r.ok ? r.json() : [])),
+    fetch(`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(`${query.slice(0, 70)} film OR series OR anime OR ott`)}&format=json&srlimit=2`, { signal: researchSignal }).then((r) => (r.ok ? r.json() : null)),
     wantsTrending ? TMDBService.getTrendingMovies(1) : Promise.resolve(null),
     wantsTrending ? TMDBService.getTrendingTVShows(1) : Promise.resolve(null),
     wantsIndianOtt ? TMDBService.discoverIndianOTTShows(1) : Promise.resolve(null),
@@ -655,28 +663,40 @@ async function runClientSideResearch(
     }
   }
 
-  if (wikiTitles.length > 0) {
-    onStage?.({ stage: 'reading', label: 'Reading relevant pages', status: 'active', detail: wikiTitles.join(', ') });
-    const summaries = await Promise.allSettled(
-      wikiTitles.map((t) =>
-        fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t.replace(/\s+/g, '_'))}`, { signal }).then((r) => (r.ok ? r.json() : null)),
-      ),
-    );
-    for (let i = 0; i < summaries.length; i += 1) {
-      const s = summaries[i];
-      if (s.status !== 'fulfilled' || !s.value) continue;
-      const extract = (s.value as { extract?: string }).extract;
-      if (!extract) continue;
-      const target = sources.find((src) => src.provider === 'wikipedia' && src.title === wikiTitles[i]);
-      if (target) target.snippet = safeStripUntrusted(extract, 420);
-    }
-    onStage?.({ stage: 'reading', label: 'Reading relevant pages', status: 'done' });
-  }
-
-  // Enrich the top TMDB catalog match with live watch-provider availability and
-  // movie/TV details (runtime, status, seasons/episodes, genres, rating).
+  // Run Wikipedia summaries and TMDB top-match enrichment in parallel with a
+  // tight timeout so slow reference endpoints never stall the LLM call.
   const topMatch = matches[0];
-  if (topMatch && (topMatch.media_type === 'movie' || topMatch.media_type === 'tv')) {
+  const hasTopCatalogMatch = Boolean(
+    topMatch && (topMatch.media_type === 'movie' || topMatch.media_type === 'tv'),
+  );
+  const wikiTask = async () => {
+    if (wikiTitles.length === 0) return;
+    onStage?.({ stage: 'reading', label: 'Reading relevant pages', status: 'active', detail: wikiTitles.join(', ') });
+    const { signal: wikiSignal, cleanup: cleanupWiki } = combineAbortSignals(
+      researchSignal,
+      WIKI_SUMMARY_TIMEOUT_MS,
+    );
+    try {
+      const summaries = await Promise.allSettled(
+        wikiTitles.map((t) =>
+          fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t.replace(/\s+/g, '_'))}`, { signal: wikiSignal }).then((r) => (r.ok ? r.json() : null)),
+        ),
+      );
+      for (let i = 0; i < summaries.length; i += 1) {
+        const s = summaries[i];
+        if (s.status !== 'fulfilled' || !s.value) continue;
+        const extract = (s.value as { extract?: string }).extract;
+        if (!extract) continue;
+        const target = sources.find((src) => src.provider === 'wikipedia' && src.title === wikiTitles[i]);
+        if (target) target.snippet = safeStripUntrusted(extract, 420);
+      }
+      onStage?.({ stage: 'reading', label: 'Reading relevant pages', status: 'done' });
+    } finally {
+      cleanupWiki();
+    }
+  };
+  const enrichTask = async () => {
+    if (!hasTopCatalogMatch || !topMatch || (topMatch.media_type !== 'movie' && topMatch.media_type !== 'tv')) return;
     const mediaType = topMatch.media_type;
     const regionCode = (region || 'IN').toUpperCase();
     const canFetchProviders = typeof TMDBService.getTitleWatchProviders === 'function';
@@ -684,75 +704,75 @@ async function runClientSideResearch(
       mediaType === 'movie'
         ? typeof TMDBService.getMovieDetails === 'function'
         : typeof TMDBService.getTVShowDetails === 'function';
-    if (canFetchProviders || canFetchDetails) {
-      const [provRes, detailRes] = await Promise.allSettled([
-        canFetchProviders ? TMDBService.getTitleWatchProviders(topMatch.id, mediaType) : Promise.resolve(null),
-        canFetchDetails
-          ? mediaType === 'movie'
-            ? TMDBService.getMovieDetails(topMatch.id)
-            : TMDBService.getTVShowDetails(topMatch.id)
-          : Promise.resolve(null),
-      ]);
-      const facts: string[] = [];
-      if (detailRes.status === 'fulfilled' && detailRes.value) {
-        const d = detailRes.value as {
-          status?: string;
-          release_date?: string;
-          first_air_date?: string;
-          runtime?: number;
-          number_of_seasons?: number;
-          number_of_episodes?: number;
-          vote_average?: number;
-          genres?: Array<{ name?: string }>;
-          next_episode_to_air?: { air_date?: string; season_number?: number; episode_number?: number } | null;
-        };
-        if (d.status) facts.push(`Status: ${d.status}`);
-        const rel = d.release_date || d.first_air_date;
-        if (rel) facts.push(`Release: ${rel}`);
-        if (typeof d.runtime === 'number' && d.runtime > 0) facts.push(`Runtime: ${d.runtime}m`);
-        if (typeof d.number_of_seasons === 'number') {
-          facts.push(`Seasons: ${d.number_of_seasons}${typeof d.number_of_episodes === 'number' ? ` (${d.number_of_episodes} eps)` : ''}`);
-        }
-        if (d.next_episode_to_air?.air_date) {
-          facts.push(`Next ep: S${d.next_episode_to_air.season_number ?? '?'}E${d.next_episode_to_air.episode_number ?? '?'} on ${d.next_episode_to_air.air_date}`);
-        }
-        if (typeof d.vote_average === 'number' && d.vote_average > 0) {
-          facts.push(`TMDB rating: ${d.vote_average.toFixed(1)}/10`);
-        }
-        const genres = (d.genres ?? []).map((g) => g.name).filter(Boolean).slice(0, 4);
-        if (genres.length) facts.push(`Genres: ${genres.join(', ')}`);
+    if (!canFetchProviders && !canFetchDetails) return;
+    const [provRes, detailRes] = await Promise.allSettled([
+      canFetchProviders ? TMDBService.getTitleWatchProviders(topMatch.id, mediaType) : Promise.resolve(null),
+      canFetchDetails
+        ? mediaType === 'movie'
+          ? TMDBService.getMovieDetails(topMatch.id)
+          : TMDBService.getTVShowDetails(topMatch.id)
+        : Promise.resolve(null),
+    ]);
+    const facts: string[] = [];
+    if (detailRes.status === 'fulfilled' && detailRes.value) {
+      const d = detailRes.value as {
+        status?: string;
+        release_date?: string;
+        first_air_date?: string;
+        runtime?: number;
+        number_of_seasons?: number;
+        number_of_episodes?: number;
+        vote_average?: number;
+        genres?: Array<{ name?: string }>;
+        next_episode_to_air?: { air_date?: string; season_number?: number; episode_number?: number } | null;
+      };
+      if (d.status) facts.push(`Status: ${d.status}`);
+      const rel = d.release_date || d.first_air_date;
+      if (rel) facts.push(`Release: ${rel}`);
+      if (typeof d.runtime === 'number' && d.runtime > 0) facts.push(`Runtime: ${d.runtime}m`);
+      if (typeof d.number_of_seasons === 'number') {
+        facts.push(`Seasons: ${d.number_of_seasons}${typeof d.number_of_episodes === 'number' ? ` (${d.number_of_episodes} eps)` : ''}`);
       }
-      if (provRes.status === 'fulfilled' && provRes.value?.results) {
-        const byRegion = provRes.value.results;
-        const usedRegion = byRegion[regionCode] ? regionCode : byRegion.IN ? 'IN' : byRegion.US ? 'US' : '';
-        const entry = usedRegion ? byRegion[usedRegion] : undefined;
-        if (entry) {
-          const names = (arr?: Array<{ provider_name?: string }>) =>
-            (arr ?? []).map((p) => p.provider_name).filter(Boolean).slice(0, 5).join(', ');
-          const flat = names(entry.flatrate);
-          const free = names(entry.free ?? entry.ads);
-          const rent = names(entry.rent);
-          const buy = names(entry.buy);
-          const parts = [
-            flat ? `Streaming: ${flat}` : '',
-            free ? `Free/Ads: ${free}` : '',
-            rent ? `Rent: ${rent}` : '',
-            buy ? `Buy: ${buy}` : '',
-          ].filter(Boolean);
-          if (parts.length) facts.push(`Watch providers (${usedRegion}): ${parts.join(' | ')}`);
-        }
+      if (d.next_episode_to_air?.air_date) {
+        facts.push(`Next ep: S${d.next_episode_to_air.season_number ?? '?'}E${d.next_episode_to_air.episode_number ?? '?'} on ${d.next_episode_to_air.air_date}`);
       }
-      if (facts.length) {
-        sources.unshift({
-          title: `${getTitle(topMatch)} [Catalog Details]`,
-          url: `https://www.themoviedb.org/${mediaType}/${topMatch.id}`,
-          provider: 'tmdb',
-          snippet: safeStripUntrusted(facts.join(' · '), 420),
-          verified: true,
-        });
+      if (typeof d.vote_average === 'number' && d.vote_average > 0) {
+        facts.push(`TMDB rating: ${d.vote_average.toFixed(1)}/10`);
+      }
+      const genres = (d.genres ?? []).map((g) => g.name).filter(Boolean).slice(0, 4);
+      if (genres.length) facts.push(`Genres: ${genres.join(', ')}`);
+    }
+    if (provRes.status === 'fulfilled' && provRes.value?.results) {
+      const byRegion = provRes.value.results;
+      const usedRegion = byRegion[regionCode] ? regionCode : byRegion.IN ? 'IN' : byRegion.US ? 'US' : '';
+      const entry = usedRegion ? byRegion[usedRegion] : undefined;
+      if (entry) {
+        const names = (arr?: Array<{ provider_name?: string }>) =>
+          (arr ?? []).map((p) => p.provider_name).filter(Boolean).slice(0, 5).join(', ');
+        const flat = names(entry.flatrate);
+        const free = names(entry.free ?? entry.ads);
+        const rent = names(entry.rent);
+        const buy = names(entry.buy);
+        const parts = [
+          flat ? `Streaming: ${flat}` : '',
+          free ? `Free/Ads: ${free}` : '',
+          rent ? `Rent: ${rent}` : '',
+          buy ? `Buy: ${buy}` : '',
+        ].filter(Boolean);
+        if (parts.length) facts.push(`Watch providers (${usedRegion}): ${parts.join(' | ')}`);
       }
     }
-  }
+    if (facts.length) {
+      sources.unshift({
+        title: `${getTitle(topMatch)} [Catalog Details]`,
+        url: `https://www.themoviedb.org/${mediaType}/${topMatch.id}`,
+        provider: 'tmdb',
+        snippet: safeStripUntrusted(facts.join(' · '), 420),
+        verified: true,
+      });
+    }
+  };
+  await Promise.allSettled([wikiTask(), enrichTask()]);
 
   onStage?.({ stage: 'searching', label: 'Searching available sources', status: sources.length ? 'done' : 'failed', detail: `${sources.length} source(s)` });
   onStage?.({ stage: 'extracting', label: 'Extracting information', status: 'done', detail: `${sources.length} snippet(s)` });
@@ -783,6 +803,9 @@ async function runClientSideResearch(
       ].join('\n')
     : '';
   return { sources: sources.slice(0, 8), matches, contextBlock };
+  } finally {
+    cleanupResearch();
+  }
 }
 
 function processNdjsonLine(

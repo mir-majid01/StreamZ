@@ -43,16 +43,24 @@ import { Text } from '@/components/ui/text';
 import { AiMarkdown } from '@/src/components/ai/AiMarkdown';
 import { AiResearchIndicator } from '@/src/components/ai/AiResearchIndicator';
 import {
-  AiServiceError,
   clearPersonalNvidiaApiKey,
   getSavedNvidiaApiKey,
   getSharedAiStatus,
   isValidNvidiaKeyFormat,
   NVIDIA_MODELS,
   saveNvidiaApiKey,
-  streamMovieAi,
-  type ResearchStageEvent,
 } from '@/src/services/MovieAiService';
+import {
+  appendMessagesToAiSession,
+  getAiSessionSnapshot,
+  openExistingAiSession,
+  removeMessageFromAiSession,
+  startAiSessionRequest,
+  startNewAiSession,
+  stopActiveAiGeneration,
+  subscribeAiSession,
+  updateAiSessionTitle,
+} from '@/src/services/AiSessionManager';
 import { pickDeviceImageAsDataUrl } from '@/src/utils/aiImagePicker';
 import {
   inspectAndSanitizeUserPrompt,
@@ -67,16 +75,12 @@ import {
 } from '@/src/utils/aiQuota';
 import { currentUserUid } from '@/src/firebase/init';
 import {
-  createAiConversation,
   createMessageId,
   deleteAiConversation,
   deleteAiMessage,
-  deriveConversationTitle,
   listAiConversations,
   loadAiMessages,
   renameAiConversation,
-  truncateAiMessagesFrom,
-  upsertAiMessage,
   type AiConversationSummary,
   type StoredAiMessage,
 } from '@/src/services/AiConversationStore';
@@ -119,15 +123,6 @@ const SUGGESTIONS = [
   'How do I switch Hindi dub or use Downloads only mode?',
 ];
 
-const WELCOME_MESSAGE: StoredAiMessage = {
-  id: 'welcome',
-  role: 'assistant',
-  content:
-    'Hey! I am **StreamZ AI** with live date/time awareness, real-time trending data, your non-private StreamZ library (Continue Watching, My List, Finished & Downloads), and full app knowledge. Ask me what to watch tonight, check release dates, analyze a poster, or get help with any StreamZ feature.',
-  createdAt: 0,
-  status: 'complete',
-};
-
 const formatRelativeTime = (ts: number): string => {
   if (!ts) return '';
   const diffMin = Math.floor((Date.now() - ts) / 60_000);
@@ -143,8 +138,6 @@ export const AiAssistantScreen = ({
 }: RootStackScreenProps<'AiAssistant'>) => {
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<StoredAiMessage>>(null);
-  const activeAbortRef = useRef<AbortController | null>(null);
-  const activeRequestLockRef = useRef(false);
   const nearBottomRef = useRef(true);
 
   const { region } = useCatalogRegion();
@@ -163,13 +156,12 @@ export const AiAssistantScreen = ({
     tv: [],
   });
 
-  const [conversationId, setConversationId] = useState<string | null>(null);
-  const [conversationTitle, setConversationTitle] = useState('New Conversation');
-  const [messages, setMessages] = useState<StoredAiMessage[]>([WELCOME_MESSAGE]);
+  // Module-scoped AI session persists live generation across navigating back.
+  const [session, setSession] = useState(() => getAiSessionSnapshot());
+  const { conversationId, conversationTitle, messages, sending, liveStages, lastPlan } = session;
 
   const [input, setInput] = useState('');
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
 
   // Android edge-to-edge keyboard height tracking (adjustResize does not shrink edge-to-edge windows).
   const [keyboardHeight, setKeyboardHeight] = useState(0);
@@ -179,12 +171,9 @@ export const AiAssistantScreen = ({
   const [attachedImageLabel, setAttachedImageLabel] = useState('');
   const [imageLoading, setImageLoading] = useState(false);
 
-  // Real research stages animation state.
-  const [liveStages, setLiveStages] = useState<ResearchStageEvent[]>([]);
   const [stagesExpanded, setStagesExpanded] = useState(false);
 
-  // Keys, automatic routing & request quota (not user-configurable).
-  const [lastPlan, setLastPlan] = useState<AutoAiPlan | null>(null);
+  // Keys & request quota (models/thinking are auto-routed, not user-configurable).
   const [quotaStatus, setQuotaStatus] = useState<AiQuotaStatus>({
     dailyUsed: 0,
     dailyLimit: AI_DAILY_REQUEST_LIMIT,
@@ -305,9 +294,10 @@ export const AiAssistantScreen = ({
   }, []);
 
   useEffect(() => {
-    return () => {
-      activeAbortRef.current?.abort();
-    };
+    setSession(getAiSessionSnapshot());
+    return subscribeAiSession((next) => {
+      setSession(next);
+    });
   }, []);
 
   // In auto-routing mode, image uploads are shown only when at least one
@@ -332,13 +322,7 @@ export const AiAssistantScreen = ({
   };
 
   const startNewConversation = () => {
-    activeAbortRef.current?.abort();
-    setSending(false);
-    activeRequestLockRef.current = false;
-    setConversationId(null);
-    setConversationTitle('New Conversation');
-    setMessages([WELCOME_MESSAGE]);
-    setLiveStages([]);
+    startNewAiSession();
     setEditingMsgId(null);
     setInput('');
     setAttachedImageDataUrl(null);
@@ -347,15 +331,9 @@ export const AiAssistantScreen = ({
   };
 
   const openConversation = async (conv: AiConversationSummary) => {
-    activeAbortRef.current?.abort();
-    setSending(false);
-    activeRequestLockRef.current = false;
     setHistoryOpen(false);
-    setConversationId(conv.id);
-    setConversationTitle(conv.title);
     const loaded = await loadAiMessages(conv.id, 80);
-    setMessages(loaded.length > 0 ? loaded : [WELCOME_MESSAGE]);
-    setLiveStages([]);
+    openExistingAiSession(conv.id, conv.title, loaded);
     setEditingMsgId(null);
     setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 80);
   };
@@ -386,153 +364,20 @@ export const AiAssistantScreen = ({
       setConversations((prev) =>
         prev.map((c) => (c.id === renameTarget.id ? { ...c, title: clean } : c)),
       );
-      if (conversationId === renameTarget.id) setConversationTitle(clean);
+      updateAiSessionTitle(renameTarget.id, clean);
     }
     setRenameTarget(null);
   };
 
   const stopGeneration = () => {
-    activeAbortRef.current?.abort();
-  };
-
-  const upsertStage = (event: ResearchStageEvent) => {
-    setLiveStages((prev) => {
-      const idx = prev.findIndex((s) => s.stage === event.stage);
-      if (idx === -1) return [...prev, event];
-      const next = [...prev];
-      next[idx] = event;
-      return next;
-    });
-  };
-
-  const runGeneration = async (
-    convId: string,
-    convTitle: string,
-    historyForModel: StoredAiMessage[],
-    assistantPlaceholderId: string,
-    imageForLastUser?: string | null,
-  ) => {
-    activeAbortRef.current?.abort();
-    const controller = new AbortController();
-    activeAbortRef.current = controller;
-    activeRequestLockRef.current = true;
-    setSending(true);
-    setLiveStages([]);
-
-    let streamedText = '';
-    let streamedReasoning = '';
-
-    const apiHistory = historyForModel
-      .filter((m) => m.id !== 'welcome' && (m.status === 'complete' || m.role === 'user'))
-      .slice(-12)
-      .map((m, idx, arr) => ({
-        role: m.role,
-        content: m.content,
-        ...(m.role === 'user' && idx === arr.length - 1 && imageForLastUser
-          ? { imageDataUrl: imageForLastUser }
-          : {}),
-      }));
-
-    const lastUser = [...historyForModel].reverse().find((m) => m.role === 'user');
-    const autoPlan = selectAutoAiPlan(lastUser?.content ?? '', {
-      hasImage: Boolean(imageForLastUser),
-    });
-    setLastPlan(autoPlan);
-
-    try {
-      const res = await streamMovieAi(apiHistory, autoPlan, {
-        signal: controller.signal,
-        appContext,
-        callbacks: {
-          onStage: upsertStage,
-          onDelta: (delta) => {
-            streamedText += delta;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantPlaceholderId
-                  ? { ...m, content: streamedText, status: 'streaming' }
-                  : m,
-              ),
-            );
-          },
-          onReasoning: (r) => {
-            streamedReasoning += r;
-          },
-          onSources: (sources) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantPlaceholderId ? { ...m, sources } : m)),
-            );
-          },
-          onMatches: (matches) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantPlaceholderId ? { ...m, matches } : m)),
-            );
-          },
-        },
-      });
-
-      const finalMsg: StoredAiMessage = {
-        id: assistantPlaceholderId,
-        role: 'assistant',
-        content: res.reply,
-        createdAt: Date.now(),
-        status: 'complete',
-        model: res.usedModel,
-        reasoningSummary: res.reasoningSummary || streamedReasoning.slice(0, 1800) || undefined,
-        sources: res.sources,
-        matches: res.matches,
-        requestId: res.requestId,
-      };
-      setMessages((prev) =>
-        prev.map((m) => (m.id === assistantPlaceholderId ? finalMsg : m)),
-      );
-      if (convId) {
-        void upsertAiMessage(convId, finalMsg, {
-          title: convTitle,
-          model: res.usedModel,
-          messageCount: historyForModel.filter((m) => m.id !== 'welcome').length + 1,
-        });
-      }
-    } catch (err) {
-      const aiErr = err instanceof AiServiceError ? err : null;
-      const isCancel = aiErr?.code === 'CANCELLED';
-      const errMsg: StoredAiMessage = {
-        id: assistantPlaceholderId,
-        role: 'assistant',
-        content: isCancel
-          ? streamedText || 'Generation stopped.'
-          : err instanceof Error
-            ? err.message
-            : 'Could not reach AI right now.',
-        createdAt: Date.now(),
-        status: isCancel ? 'cancelled' : 'error',
-        errorCode: aiErr?.code ?? 'ERROR',
-        requestId: aiErr?.requestId,
-      };
-      setMessages((prev) =>
-        prev.map((m) => (m.id === assistantPlaceholderId ? errMsg : m)),
-      );
-      if (convId) void upsertAiMessage(convId, errMsg);
-    } finally {
-      if (activeAbortRef.current === controller) {
-        activeAbortRef.current = null;
-      }
-      activeRequestLockRef.current = false;
-      setSending(false);
-      void refreshQuota();
-      setTimeout(() => {
-        if (nearBottomRef.current) {
-          listRef.current?.scrollToEnd({ animated: true });
-        }
-      }, 100);
-    }
+    stopActiveAiGeneration();
   };
 
   const sendPrompt = async (promptText: string) => {
     const clean = promptText.trim();
     const imgData = supportsVision ? attachedImageDataUrl : null;
     const imgLabel = supportsVision ? attachedImageLabel : '';
-    if ((!clean && !imgData) || activeRequestLockRef.current || sending) return;
+    if ((!clean && !imgData) || sending) return;
 
     const effectiveContent =
       clean || 'Identify the movie/series, visible text, or actors in this image.';
@@ -553,7 +398,7 @@ export const AiAssistantScreen = ({
         createdAt: Date.now(),
         status: 'complete',
       };
-      setMessages((prev) => [...prev, userMsg, refusedMsg]);
+      appendMessagesToAiSession([userMsg, refusedMsg]);
       setInput('');
       setEditingMsgId(null);
       setAttachedImageDataUrl(null);
@@ -562,20 +407,6 @@ export const AiAssistantScreen = ({
     }
 
     const autoPlan = selectAutoAiPlan(inspected.text, { hasImage: Boolean(imgData) });
-    setLastPlan(autoPlan);
-
-    // Ensure conversation document exists in Firestore.
-    let activeConvId = conversationId;
-    let activeTitle = conversationTitle;
-    if (!activeConvId) {
-      activeTitle = deriveConversationTitle(inspected.text);
-      setConversationTitle(activeTitle);
-      const created = await createAiConversation(activeTitle, autoPlan.model);
-      if (created) {
-        activeConvId = created.id;
-        setConversationId(created.id);
-      }
-    }
 
     // Handle editing an existing user message: replace it and truncate following messages.
     if (editingMsgId) {
@@ -587,7 +418,7 @@ export const AiAssistantScreen = ({
           .map((m) => m.id);
         const updatedUserMsg: StoredAiMessage = {
           ...messages[idx],
-          content: effectiveContent,
+          content: inspected.text,
           updatedAt: Date.now(),
           edited: true,
           status: 'complete',
@@ -601,22 +432,22 @@ export const AiAssistantScreen = ({
           status: 'streaming',
         };
         const keptHistory = [...messages.slice(0, idx), updatedUserMsg];
-        setMessages([...keptHistory, assistantPlaceholder]);
         setInput('');
         setEditingMsgId(null);
         setAttachedImageDataUrl(null);
         setAttachedImageLabel('');
-        if (activeConvId) {
-          void truncateAiMessagesFrom(activeConvId, deletedIds);
-          void upsertAiMessage(activeConvId, updatedUserMsg, { title: activeTitle });
-        }
-        await runGeneration(
-          activeConvId ?? '',
-          activeTitle,
-          keptHistory,
-          assistantPlaceholder.id,
-          imgData,
-        );
+        void startAiSessionRequest({
+          historyForModel: keptHistory,
+          visibleMessages: [...keptHistory, assistantPlaceholder],
+          assistantPlaceholderId: assistantPlaceholder.id,
+          plan: autoPlan,
+          appContext,
+          userMessage: updatedUserMsg,
+          deletedMessageIds: deletedIds,
+          imageForLastUser: imgData,
+          promptTextForTitle: inspected.text,
+          onFinished: () => void refreshQuota(),
+        });
         return;
       }
       setEditingMsgId(null);
@@ -625,7 +456,7 @@ export const AiAssistantScreen = ({
     const userMsg: StoredAiMessage = {
       id: createMessageId(),
       role: 'user',
-      content: effectiveContent,
+      content: inspected.text,
       createdAt: Date.now(),
       status: 'complete',
       ...(imgData ? { hasImage: true, imageLabel: imgLabel || 'Image attached' } : {}),
@@ -638,35 +469,32 @@ export const AiAssistantScreen = ({
       status: 'streaming',
     };
     const nextHistory = [...messages, userMsg];
-    setMessages([...nextHistory, assistantPlaceholder]);
     setInput('');
     setAttachedImageDataUrl(null);
     setAttachedImageLabel('');
     nearBottomRef.current = true;
     setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
 
-    if (activeConvId) {
-      void upsertAiMessage(activeConvId, userMsg, {
-        title: activeTitle,
-        model: autoPlan.model,
-        messageCount: nextHistory.filter((m) => m.id !== 'welcome').length,
-      });
-    }
-
-    await runGeneration(
-      activeConvId ?? '',
-      activeTitle,
-      nextHistory,
-      assistantPlaceholder.id,
-      imgData,
-    );
+    void startAiSessionRequest({
+      historyForModel: nextHistory,
+      visibleMessages: [...nextHistory, assistantPlaceholder],
+      assistantPlaceholderId: assistantPlaceholder.id,
+      plan: autoPlan,
+      appContext,
+      userMessage: userMsg,
+      imageForLastUser: imgData,
+      promptTextForTitle: inspected.text,
+      onFinished: () => void refreshQuota(),
+    });
   };
 
   const handleRegenerate = async (assistantMsgId: string) => {
-    if (sending || activeRequestLockRef.current) return;
+    if (sending) return;
     const idx = messages.findIndex((m) => m.id === assistantMsgId);
     if (idx <= 0) return;
     const preceding = messages.slice(0, idx);
+    const lastUser = [...preceding].reverse().find((m) => m.role === 'user');
+    const autoPlan = selectAutoAiPlan(lastUser?.content ?? '', { hasImage: false });
     const placeholder: StoredAiMessage = {
       id: assistantMsgId,
       role: 'assistant',
@@ -674,8 +502,15 @@ export const AiAssistantScreen = ({
       createdAt: Date.now(),
       status: 'streaming',
     };
-    setMessages([...preceding, placeholder, ...messages.slice(idx + 1)]);
-    await runGeneration(conversationId ?? '', conversationTitle, preceding, assistantMsgId);
+    void startAiSessionRequest({
+      historyForModel: preceding,
+      visibleMessages: [...preceding, placeholder, ...messages.slice(idx + 1)],
+      assistantPlaceholderId: assistantMsgId,
+      plan: autoPlan,
+      appContext,
+      promptTextForTitle: lastUser?.content,
+      onFinished: () => void refreshQuota(),
+    });
   };
 
   const handleEditMessage = (msg: StoredAiMessage) => {
@@ -685,7 +520,7 @@ export const AiAssistantScreen = ({
 
   const handleDeleteMessage = (msgId: string) => {
     if (msgId === 'welcome') return;
-    setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    removeMessageFromAiSession(msgId);
     if (conversationId) void deleteAiMessage(conversationId, msgId);
   };
 
