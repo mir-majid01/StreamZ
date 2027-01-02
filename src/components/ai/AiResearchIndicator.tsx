@@ -2,16 +2,19 @@ import React, { useEffect } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   cancelAnimation,
+  Easing,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
+  withDelay,
   withRepeat,
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Sparkles } from 'lucide-react-native';
+import { AlertCircle, Check, ChevronDown, ChevronUp } from 'lucide-react-native';
 import { Text } from '@/components/ui/text';
 import type { ResearchStageEvent } from '@/src/services/MovieAiService';
+import { BRAND_COLOR, RADIUS, SURFACE, TEXT_COLOR } from '@/src/theme/tokens';
 
 interface AiResearchIndicatorProps {
   stages: ResearchStageEvent[];
@@ -20,6 +23,45 @@ interface AiResearchIndicatorProps {
   onToggleExpand: () => void;
 }
 
+const StageWaveDot = ({
+  delayMs,
+  active,
+  reducedMotion,
+}: {
+  delayMs: number;
+  active: boolean;
+  reducedMotion: boolean;
+}) => {
+  const progress = useSharedValue(0.35);
+
+  useEffect(() => {
+    if (active && !reducedMotion) {
+      progress.value = withDelay(
+        delayMs,
+        withRepeat(
+          withSequence(
+            withTiming(1, { duration: 420, easing: Easing.inOut(Easing.ease) }),
+            withTiming(0.28, { duration: 420, easing: Easing.inOut(Easing.ease) }),
+          ),
+          -1,
+          false,
+        ),
+      );
+    } else {
+      cancelAnimation(progress);
+      progress.value = active ? 0.9 : 0.4;
+    }
+    return () => cancelAnimation(progress);
+  }, [active, delayMs, progress, reducedMotion]);
+
+  const style = useAnimatedStyle(() => ({
+    opacity: progress.value,
+    transform: [{ scaleY: 0.6 + progress.value * 0.6 }],
+  }));
+
+  return <Animated.View style={[styles.waveBar, style]} />;
+};
+
 export const AiResearchIndicator = ({
   stages,
   active,
@@ -27,30 +69,26 @@ export const AiResearchIndicator = ({
   onToggleExpand,
 }: AiResearchIndicatorProps) => {
   const reducedMotion = useReducedMotion();
-  const pulse = useSharedValue(1);
+  const sweep = useSharedValue(0);
 
   useEffect(() => {
     if (active && !reducedMotion) {
-      pulse.value = withRepeat(
-        withSequence(
-          withTiming(0.35, { duration: 650 }),
-          withTiming(1, { duration: 650 }),
-        ),
+      sweep.value = 0;
+      sweep.value = withRepeat(
+        withTiming(1, { duration: 1400, easing: Easing.inOut(Easing.ease) }),
         -1,
         false,
       );
     } else {
-      cancelAnimation(pulse);
-      pulse.value = 1;
+      cancelAnimation(sweep);
+      sweep.value = 0;
     }
-    return () => {
-      cancelAnimation(pulse);
-    };
-  }, [active, reducedMotion, pulse]);
+    return () => cancelAnimation(sweep);
+  }, [active, reducedMotion, sweep]);
 
-  const glowStyle = useAnimatedStyle(() => ({
-    opacity: pulse.value,
-    transform: [{ scale: 0.92 + pulse.value * 0.08 }],
+  const shimmerStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: -120 + sweep.value * 360 }],
+    opacity: active && !reducedMotion ? 0.85 : 0,
   }));
 
   if (stages.length === 0 && !active) return null;
@@ -62,64 +100,107 @@ export const AiResearchIndicator = ({
   const doneCount = stages.filter((s) => s.status === 'done').length;
 
   return (
-    <View style={[styles.container, active && styles.containerActive]}>
-      <Pressable onPress={onToggleExpand} style={styles.header} hitSlop={6}>
-        <View style={styles.headerLeft}>
-          <Animated.View style={[styles.dotWrap, glowStyle]}>
-            {active ? (
-              <Sparkles size={13} color="#E50914" />
-            ) : failedCount > 0 ? (
-              <AlertCircle size={13} color="#F59E0B" />
-            ) : (
-              <CheckCircle2 size={13} color="#34D399" />
-            )}
-          </Animated.View>
+    <View style={[styles.shell, active && styles.shellActive]}>
+      <Pressable
+        onPress={onToggleExpand}
+        style={styles.pillRow}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={expanded ? 'Collapse research steps' : 'Expand research steps'}
+      >
+        <View style={styles.left}>
+          {active ? (
+            <View style={styles.waveWrap}>
+              <StageWaveDot delayMs={0} active={active} reducedMotion={Boolean(reducedMotion)} />
+              <StageWaveDot delayMs={140} active={active} reducedMotion={Boolean(reducedMotion)} />
+              <StageWaveDot delayMs={280} active={active} reducedMotion={Boolean(reducedMotion)} />
+            </View>
+          ) : failedCount > 0 ? (
+            <View style={[styles.badgeCircle, styles.badgeWarn]}>
+              <AlertCircle size={11} color="#F59E0B" />
+            </View>
+          ) : (
+            <View style={[styles.badgeCircle, styles.badgeDone]}>
+              <Check size={11} color="#34D399" />
+            </View>
+          )}
+
           <View style={{ flex: 1 }}>
-            <Text size="2xs" bold style={styles.title} numberOfLines={1}>
+            <Text size="2xs" bold style={styles.label} numberOfLines={1}>
               {active
-                ? currentStage?.label || 'Working on your request…'
+                ? currentStage?.label || 'Searching sources…'
                 : failedCount > 0
-                  ? `Completed with ${failedCount} warning(s)`
-                  : `Researched (${doneCount} stages)`}
+                  ? `Finished with ${failedCount} warning${failedCount === 1 ? '' : 's'}`
+                  : `Verified across ${doneCount} step${doneCount === 1 ? '' : 's'}`}
             </Text>
             {currentStage?.detail && !expanded ? (
-              <Text size="2xs" style={styles.subtitle} numberOfLines={1}>
+              <Text size="2xs" style={styles.detail} numberOfLines={1}>
                 {currentStage.detail}
               </Text>
             ) : null}
           </View>
         </View>
-        {expanded ? (
-          <ChevronUp size={14} color="#9CA3AF" />
-        ) : (
-          <ChevronDown size={14} color="#9CA3AF" />
-        )}
+
+        <View style={styles.right}>
+          {stages.length > 0 ? (
+            <View style={styles.miniDots}>
+              {stages.slice(-5).map((s, idx) => (
+                <View
+                  key={`dot-${s.stage}-${idx}`}
+                  style={[
+                    styles.miniDot,
+                    s.status === 'done' && styles.dotDone,
+                    s.status === 'failed' && styles.dotWarn,
+                    s.status === 'active' && styles.dotActive,
+                  ]}
+                />
+              ))}
+            </View>
+          ) : null}
+          {expanded ? (
+            <ChevronUp size={13} color={TEXT_COLOR.tertiary} />
+          ) : (
+            <ChevronDown size={13} color={TEXT_COLOR.tertiary} />
+          )}
+        </View>
       </Pressable>
 
+      {active && !reducedMotion ? (
+        <View style={styles.progressTrack} pointerEvents="none">
+          <Animated.View style={[styles.progressShimmer, shimmerStyle]} />
+        </View>
+      ) : null}
+
       {expanded && stages.length > 0 ? (
-        <View style={styles.stageList}>
-          {stages.map((s, idx) => (
-            <View key={`${s.stage}-${idx}`} style={styles.stageRow}>
-              <View
-                style={[
-                  styles.stagePip,
-                  s.status === 'done' && styles.pipDone,
-                  s.status === 'failed' && styles.pipFailed,
-                  s.status === 'active' && styles.pipActive,
-                ]}
-              />
-              <View style={{ flex: 1 }}>
-                <Text size="2xs" style={styles.stageLabel}>
-                  {s.label}
-                </Text>
-                {s.detail ? (
-                  <Text size="2xs" style={styles.stageDetail}>
-                    {s.detail}
+        <View style={styles.timeline}>
+          {stages.map((s, idx) => {
+            const isLast = idx === stages.length - 1;
+            return (
+              <View key={`${s.stage}-${idx}`} style={styles.timelineRow}>
+                <View style={styles.railCol}>
+                  <View
+                    style={[
+                      styles.node,
+                      s.status === 'done' && styles.dotDone,
+                      s.status === 'failed' && styles.dotWarn,
+                      s.status === 'active' && styles.dotActive,
+                    ]}
+                  />
+                  {!isLast ? <View style={styles.railLine} /> : null}
+                </View>
+                <View style={styles.stageBody}>
+                  <Text size="2xs" style={styles.stageLabel}>
+                    {s.label}
                   </Text>
-                ) : null}
+                  {s.detail ? (
+                    <Text size="2xs" style={styles.stageDetail}>
+                      {s.detail}
+                    </Text>
+                  ) : null}
+                </View>
               </View>
-            </View>
-          ))}
+            );
+          })}
         </View>
       ) : null}
     </View>
@@ -127,64 +208,125 @@ export const AiResearchIndicator = ({
 };
 
 const styles = StyleSheet.create({
-  container: {
-    borderRadius: 12,
+  shell: {
+    borderRadius: RADIUS.md,
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#252534',
-    backgroundColor: '#111119',
+    borderColor: 'rgba(255,255,255,0.07)',
     marginBottom: 8,
     overflow: 'hidden',
   },
-  containerActive: {
-    borderColor: 'rgba(229,9,20,0.45)',
-    backgroundColor: 'rgba(229,9,20,0.06)',
+  shellActive: {
+    backgroundColor: SURFACE.mid,
+    borderColor: 'rgba(255,255,255,0.12)',
   },
-  header: {
+  pillRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 8,
-    gap: 8,
+    gap: 10,
   },
-  headerLeft: {
+  left: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 9,
   },
-  dotWrap: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: 'rgba(229,9,20,0.14)',
+  right: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  waveWrap: {
+    width: 18,
+    height: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2.5,
+  },
+  waveBar: {
+    width: 3,
+    height: 12,
+    borderRadius: 2,
+    backgroundColor: BRAND_COLOR.bright,
+  },
+  badgeCircle: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  title: { color: '#F3F4F6' },
-  subtitle: { color: '#9CA3AF', marginTop: 1 },
-  stageList: {
+  badgeDone: { backgroundColor: 'rgba(52,211,153,0.14)' },
+  badgeWarn: { backgroundColor: 'rgba(245,158,11,0.14)' },
+  label: { color: TEXT_COLOR.primary, letterSpacing: -0.1 },
+  detail: { color: TEXT_COLOR.tertiary, marginTop: 1 },
+  miniDots: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  miniDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  dotDone: { backgroundColor: '#34D399' },
+  dotWarn: { backgroundColor: '#F59E0B' },
+  dotActive: { backgroundColor: BRAND_COLOR.bright },
+  progressTrack: {
+    height: 2,
+    width: '100%',
+    backgroundColor: 'rgba(255,255,255,0.05)',
+    overflow: 'hidden',
+  },
+  progressShimmer: {
+    width: 120,
+    height: 2,
+    borderRadius: 2,
+    backgroundColor: BRAND_COLOR.bright,
+  },
+  timeline: {
     borderTopWidth: 1,
-    borderTopColor: '#20202E',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 6,
+    borderTopColor: 'rgba(255,255,255,0.06)',
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 6,
   },
-  stageRow: {
+  timelineRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
+    alignItems: 'stretch',
+    gap: 10,
   },
-  stagePip: {
+  railCol: {
+    width: 10,
+    alignItems: 'center',
+  },
+  node: {
     width: 7,
     height: 7,
     borderRadius: 4,
-    marginTop: 5,
-    backgroundColor: '#52525B',
+    marginTop: 4,
+    backgroundColor: 'rgba(255,255,255,0.2)',
   },
-  pipDone: { backgroundColor: '#34D399' },
-  pipFailed: { backgroundColor: '#F59E0B' },
-  pipActive: { backgroundColor: '#E50914' },
-  stageLabel: { color: '#E5E7EB', fontWeight: '600' },
-  stageDetail: { color: '#9CA3AF', marginTop: 1 },
+  railLine: {
+    flex: 1,
+    width: 1,
+    marginTop: 3,
+    marginBottom: 2,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    minHeight: 12,
+  },
+  stageBody: {
+    flex: 1,
+    paddingBottom: 8,
+  },
+  stageLabel: {
+    color: TEXT_COLOR.primary,
+    fontWeight: '600',
+  },
+  stageDetail: {
+    color: TEXT_COLOR.tertiary,
+    marginTop: 1,
+  },
 });

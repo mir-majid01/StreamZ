@@ -12,7 +12,6 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Switch,
   TextInput,
   View,
   Linking,
@@ -42,6 +41,7 @@ import { VStack } from '@/components/ui/vstack';
 import { Text } from '@/components/ui/text';
 import { AiMarkdown } from '@/src/components/ai/AiMarkdown';
 import { AiResearchIndicator } from '@/src/components/ai/AiResearchIndicator';
+import { BACKGROUND, BRAND_COLOR, RADIUS, SURFACE, TEXT_COLOR } from '@/src/theme/tokens';
 import {
   clearPersonalNvidiaApiKey,
   getSavedNvidiaApiKey,
@@ -589,19 +589,26 @@ export const AiAssistantScreen = ({
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       {/* Header */}
-      <HStack className="items-center justify-between px-3 pb-2.5 border-b border-border">
-        <HStack space="xs" className="items-center" style={{ flex: 1, marginRight: 8 }}>
-          <Pressable onPress={() => navigation.goBack()} hitSlop={10} style={styles.iconBtn}>
-            <ArrowLeft size={19} color="#FFFFFF" />
+      <HStack style={styles.header}>
+        <HStack space="sm" className="items-center" style={{ flex: 1, marginRight: 8 }}>
+          <Pressable
+            onPress={() => navigation.goBack()}
+            hitSlop={10}
+            style={styles.iconBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+          >
+            <ArrowLeft size={18} color={TEXT_COLOR.primary} />
           </Pressable>
+          <View style={styles.brandBadge}>
+            <Sparkles size={14} color={BRAND_COLOR.bright} />
+          </View>
           <VStack style={{ flex: 1 }}>
-            <HStack space="xs" className="items-center">
-              <Sparkles size={15} color="#E50914" />
-              <Text size="sm" bold className="text-white" numberOfLines={1}>
-                {conversationId ? conversationTitle : 'StreamZ AI'}
-              </Text>
-            </HStack>
-            <Text size="2xs" style={{ color: '#9CA3AF' }} numberOfLines={1}>
+            <Text size="sm" bold style={{ color: TEXT_COLOR.primary, letterSpacing: -0.2 }} numberOfLines={1}>
+              {conversationId ? conversationTitle : 'StreamZ AI'}
+            </Text>
+            <Text size="2xs" style={{ color: sending ? BRAND_COLOR.bright : TEXT_COLOR.tertiary }} numberOfLines={1}>
+              {sending ? 'Working in background · ' : ''}
               {activeModeLabel}
               {lastPlan?.thinkingEnabled ? ` · ${lastPlan.modelLabel}` : ''}
             </Text>
@@ -609,11 +616,23 @@ export const AiAssistantScreen = ({
         </HStack>
 
         <HStack space="xs" className="items-center">
-          <Pressable onPress={openHistoryModal} hitSlop={8} style={styles.iconBtn}>
-            <History size={17} color="#E5E7EB" />
+          <Pressable
+            onPress={openHistoryModal}
+            hitSlop={8}
+            style={styles.iconBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Conversations"
+          >
+            <History size={16} color={TEXT_COLOR.secondary} />
           </Pressable>
-          <Pressable onPress={startNewConversation} hitSlop={8} style={styles.iconBtn}>
-            <MessageSquarePlus size={17} color="#E5E7EB" />
+          <Pressable
+            onPress={startNewConversation}
+            hitSlop={8}
+            style={styles.iconBtn}
+            accessibilityRole="button"
+            accessibilityLabel="New chat"
+          >
+            <MessageSquarePlus size={16} color={TEXT_COLOR.secondary} />
           </Pressable>
           <Pressable
             onPress={() => {
@@ -623,9 +642,11 @@ export const AiAssistantScreen = ({
             }}
             style={[styles.keyBtn, keyReady && styles.keyBtnActive]}
             hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="API key settings"
           >
-            <KeyRound size={12} color={keyReady ? '#34D399' : '#E50914'} />
-            <Text size="2xs" bold style={{ color: keyReady ? '#34D399' : '#FFFFFF' }}>
+            <KeyRound size={11} color={keyReady ? '#34D399' : BRAND_COLOR.bright} />
+            <Text size="2xs" bold style={{ color: keyReady ? '#34D399' : TEXT_COLOR.primary }}>
               {keyBadgeText}
             </Text>
           </Pressable>
@@ -635,8 +656,8 @@ export const AiAssistantScreen = ({
       {/* Read-Only Auto Routing & Quota Status Bar */}
       <View style={styles.modelBar}>
         <View style={styles.modelPill}>
-          <Cpu size={12} color="#E50914" />
-          <Text size="2xs" bold style={{ color: '#E5E7EB' }} numberOfLines={1}>
+          <Cpu size={11} color={TEXT_COLOR.secondary} />
+          <Text size="2xs" style={{ color: TEXT_COLOR.secondary, fontWeight: '600' }} numberOfLines={1}>
             {activeModeLabel}
           </Text>
         </View>
@@ -648,20 +669,22 @@ export const AiAssistantScreen = ({
           ]}
         >
           <ShieldCheck
-            size={12}
+            size={11}
             color={quotaStatus.dailyRemaining === 0 ? '#FFFFFF' : '#34D399'}
           />
           <Text
             size="2xs"
-            bold
-            style={{ color: quotaStatus.dailyRemaining === 0 ? '#FFFFFF' : '#D1D5DB' }}
+            style={{
+              color: quotaStatus.dailyRemaining === 0 ? '#FFFFFF' : TEXT_COLOR.secondary,
+              fontWeight: '600',
+            }}
           >
             {quotaStatus.dailyRemaining}/{quotaStatus.dailyLimit} left
           </Text>
         </View>
 
         <View style={{ flex: 1, alignItems: 'flex-end' }}>
-          <Text size="2xs" numberOfLines={1} style={{ color: '#6B7280' }}>
+          <Text size="2xs" numberOfLines={1} style={{ color: TEXT_COLOR.tertiary }}>
             {contextBadges.join(' · ')}
           </Text>
         </View>
@@ -674,7 +697,7 @@ export const AiAssistantScreen = ({
         keyExtractor={(m) => m.id}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
-        contentContainerStyle={{ padding: 14, gap: 12, paddingBottom: 20 }}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 14, gap: 14, paddingBottom: 24 }}
         onScroll={(e) => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
           nearBottomRef.current =
@@ -690,6 +713,21 @@ export const AiAssistantScreen = ({
           const isUser = item.role === 'user';
           const isLastStreaming =
             !isUser && item.status === 'streaming' && index === messages.length - 1;
+          if (!isUser && item.id === 'welcome' && messages.length <= 1) {
+            return (
+              <View style={styles.heroWrap}>
+                <View style={styles.heroEmblem}>
+                  <Sparkles size={22} color={BRAND_COLOR.bright} />
+                </View>
+                <Text size="lg" bold style={styles.heroTitle}>
+                  Ask StreamZ AI
+                </Text>
+                <Text size="xs" style={styles.heroSubtitle}>
+                  Movies, series, Indian OTT, anime, live providers & your library — auto-routed for fast, accurate answers.
+                </Text>
+              </View>
+            );
+          }
           return (
             <View style={{ alignItems: isUser ? 'flex-end' : 'flex-start' }}>
               {isLastStreaming ? (
@@ -720,17 +758,17 @@ export const AiAssistantScreen = ({
                 ) : null}
 
                 {isUser ? (
-                  <Text selectable size="sm" style={{ color: '#FFFFFF', lineHeight: 20 }}>
+                  <Text selectable size="sm" style={{ color: '#FFFFFF', lineHeight: 21 }}>
                     {item.content}
                     {item.edited ? ' (edited)' : ''}
                   </Text>
                 ) : item.content ? (
                   <AiMarkdown content={item.content} />
                 ) : item.status === 'streaming' ? (
-                  <HStack space="xs" className="items-center">
-                    <ActivityIndicator size="small" color="#E50914" />
-                    <Text size="xs" style={{ color: '#9CA3AF' }}>
-                      Generating response…
+                  <HStack space="xs" className="items-center" style={{ paddingVertical: 2 }}>
+                    <ActivityIndicator size="small" color={BRAND_COLOR.bright} />
+                    <Text size="xs" style={{ color: TEXT_COLOR.tertiary }}>
+                      Composing answer…
                     </Text>
                   </HStack>
                 ) : null}
@@ -851,13 +889,21 @@ export const AiAssistantScreen = ({
         }}
         ListFooterComponent={
           messages.length <= 1 ? (
-            <VStack space="xs" className="mt-2">
-              <Text size="2xs" bold style={{ color: '#9CA3AF', letterSpacing: 1 }}>
-                TRY ASKING
+            <VStack space="xs" style={{ marginTop: 8 }}>
+              <Text size="2xs" bold style={styles.suggestionsHeader}>
+                SUGGESTED PROMPTS
               </Text>
               {SUGGESTIONS.map((s) => (
-                <Pressable key={s} onPress={() => void sendPrompt(s)} style={styles.suggestionRow}>
-                  <Text size="xs" style={{ color: '#E5E7EB' }}>
+                <Pressable
+                  key={s}
+                  onPress={() => void sendPrompt(s)}
+                  style={({ pressed }) => [
+                    styles.suggestionRow,
+                    pressed && styles.suggestionRowPressed,
+                  ]}
+                >
+                  <Sparkles size={13} color={BRAND_COLOR.bright} />
+                  <Text size="xs" style={{ color: TEXT_COLOR.primary, flex: 1, lineHeight: 17 }}>
                     {s}
                   </Text>
                 </Pressable>
@@ -1127,13 +1173,34 @@ export const AiAssistantScreen = ({
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0A0A0D' },
+  container: { flex: 1, backgroundColor: BACKGROUND.base },
   centered: { alignItems: 'center', justifyContent: 'center' },
+  header: {
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: BACKGROUND.raised,
+  },
+  brandBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    backgroundColor: 'rgba(229,9,20,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.28)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   iconBtn: {
     width: 34,
     height: 34,
     borderRadius: 17,
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: SURFACE.mid,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1144,116 +1211,162 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: 999,
-    backgroundColor: 'rgba(229,9,20,0.14)',
+    backgroundColor: 'rgba(229,9,20,0.12)',
     borderWidth: 1,
-    borderColor: 'rgba(229,9,20,0.4)',
+    borderColor: 'rgba(229,9,20,0.32)',
   },
   keyBtnActive: {
-    backgroundColor: 'rgba(52,211,153,0.12)',
-    borderColor: 'rgba(52,211,153,0.4)',
+    backgroundColor: 'rgba(52,211,153,0.1)',
+    borderColor: 'rgba(52,211,153,0.3)',
   },
   modelBar: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingVertical: 7,
-    borderBottomWidth: 1,
-    borderBottomColor: '#181822',
-    backgroundColor: '#0D0D12',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: BACKGROUND.base,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 7,
   },
   modelPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: 999,
-    backgroundColor: '#16161F',
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#272736',
+    borderColor: 'rgba(255,255,255,0.07)',
     flexShrink: 1,
   },
   togglePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: 999,
-    backgroundColor: '#16161F',
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#272736',
+    borderColor: 'rgba(255,255,255,0.07)',
   },
   togglePillActive: {
-    backgroundColor: 'rgba(229,9,20,0.25)',
-    borderColor: '#E50914',
+    backgroundColor: 'rgba(229,9,20,0.28)',
+    borderColor: BRAND_COLOR.primary,
+  },
+  heroWrap: {
+    alignItems: 'center',
+    paddingTop: 22,
+    paddingBottom: 10,
+    paddingHorizontal: 12,
+  },
+  heroEmblem: {
+    width: 48,
+    height: 48,
+    borderRadius: 16,
+    backgroundColor: 'rgba(229,9,20,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.28)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  heroTitle: {
+    color: TEXT_COLOR.primary,
+    letterSpacing: -0.3,
+    textAlign: 'center',
+  },
+  heroSubtitle: {
+    color: TEXT_COLOR.tertiary,
+    textAlign: 'center',
+    marginTop: 6,
+    lineHeight: 18,
+    maxWidth: 310,
+  },
+  suggestionsHeader: {
+    color: TEXT_COLOR.tertiary,
+    letterSpacing: 0.9,
+    marginBottom: 2,
+    paddingHorizontal: 2,
   },
   bubble: {
     maxWidth: '90%',
-    borderRadius: 14,
-    paddingHorizontal: 13,
-    paddingVertical: 10,
+    borderRadius: RADIUS.lg,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
   },
-  userBubble: { backgroundColor: '#E50914' },
+  userBubble: {
+    backgroundColor: BRAND_COLOR.primary,
+    borderBottomRightRadius: 6,
+  },
   aiBubble: {
-    backgroundColor: '#16161E',
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#262632',
+    borderColor: 'rgba(255,255,255,0.07)',
+    borderBottomLeftRadius: 6,
   },
   errorBubble: {
-    borderColor: 'rgba(248,113,113,0.55)',
-    backgroundColor: 'rgba(127,29,29,0.24)',
+    borderColor: 'rgba(248,113,113,0.45)',
+    backgroundColor: 'rgba(127,29,29,0.2)',
   },
   imageTag: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    marginBottom: 4,
+    marginBottom: 5,
   },
   sourceChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: '#14141D',
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#272734',
+    borderColor: 'rgba(255,255,255,0.08)',
   },
   matchCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    padding: 8,
-    borderRadius: 12,
-    backgroundColor: '#14141B',
+    padding: 9,
+    borderRadius: RADIUS.md,
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#272734',
+    borderColor: 'rgba(255,255,255,0.08)',
   },
   matchPoster: {
     width: 44,
     height: 62,
-    borderRadius: 8,
-    backgroundColor: '#1F1F28',
+    borderRadius: RADIUS.sm,
+    backgroundColor: SURFACE.high,
   },
   watchPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: '#E50914',
-    paddingHorizontal: 10,
+    backgroundColor: BRAND_COLOR.primary,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: 999,
   },
   suggestionRow: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: '#15151D',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    borderRadius: RADIUS.md,
+    backgroundColor: SURFACE.low,
     borderWidth: 1,
-    borderColor: '#252532',
+    borderColor: 'rgba(255,255,255,0.07)',
+  },
+  suggestionRowPressed: {
+    backgroundColor: SURFACE.mid,
+    borderColor: 'rgba(255,255,255,0.14)',
   },
   stripBar: {
     flexDirection: 'row',
@@ -1261,9 +1374,9 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 14,
     paddingVertical: 7,
-    backgroundColor: 'rgba(251,191,36,0.12)',
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(251,191,36,0.3)',
+    backgroundColor: 'rgba(251,191,36,0.1)',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(251,191,36,0.28)',
   },
   attachPreview: {
     flexDirection: 'row',
@@ -1271,33 +1384,33 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    backgroundColor: '#13131B',
-    borderTopWidth: 1,
-    borderTopColor: '#232331',
+    backgroundColor: SURFACE.low,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.08)',
   },
   previewThumb: {
     width: 38,
     height: 38,
-    borderRadius: 6,
-    backgroundColor: '#1F1F28',
+    borderRadius: RADIUS.sm,
+    backgroundColor: SURFACE.high,
   },
   inputBar: {
     flexDirection: 'row',
     alignItems: 'flex-end',
     gap: 8,
     paddingHorizontal: 12,
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#1F1F28',
-    backgroundColor: '#0E0E13',
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: BACKGROUND.raised,
   },
   attachBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#171720',
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: SURFACE.mid,
     borderWidth: 1,
-    borderColor: '#292936',
+    borderColor: 'rgba(255,255,255,0.09)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1305,21 +1418,21 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 42,
     maxHeight: 132,
-    backgroundColor: '#171720',
+    backgroundColor: SURFACE.mid,
     borderWidth: 1,
-    borderColor: '#292936',
-    borderRadius: 14,
-    paddingHorizontal: 13,
+    borderColor: 'rgba(255,255,255,0.09)',
+    borderRadius: 21,
+    paddingHorizontal: 15,
     paddingVertical: 10,
-    color: '#FFFFFF',
-    fontSize: 13,
-    lineHeight: 18,
+    color: TEXT_COLOR.primary,
+    fontSize: 13.5,
+    lineHeight: 19,
   },
   sendBtn: {
     width: 42,
     height: 42,
     borderRadius: 21,
-    backgroundColor: '#E50914',
+    backgroundColor: BRAND_COLOR.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1327,15 +1440,15 @@ const styles = StyleSheet.create({
     width: 42,
     height: 42,
     borderRadius: 21,
-    backgroundColor: '#DC2626',
+    backgroundColor: SURFACE.high,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
-    borderColor: '#FCA5A5',
+    borderColor: BRAND_COLOR.bright,
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.75)',
+    backgroundColor: 'rgba(0,0,0,0.78)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
@@ -1343,46 +1456,15 @@ const styles = StyleSheet.create({
   modalCard: {
     width: '100%',
     maxWidth: 380,
-    backgroundColor: '#16161E',
-    borderRadius: 16,
-    padding: 16,
+    backgroundColor: SURFACE.low,
+    borderRadius: RADIUS.lg,
+    padding: 18,
     borderWidth: 1,
-    borderColor: '#2A2A36',
-  },
-  configRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 6,
-  },
-  sectionLabel: { color: '#9CA3AF', letterSpacing: 0.7 },
-  chip: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#101017',
-    borderWidth: 1,
-    borderColor: '#292936',
-  },
-  chipActive: {
-    backgroundColor: 'rgba(229,9,20,0.22)',
-    borderColor: '#E50914',
-  },
-  modelOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: '#101017',
-    borderWidth: 1,
-    borderColor: '#232331',
+    borderColor: 'rgba(255,255,255,0.09)',
   },
   modelOptionActive: {
-    borderColor: '#E50914',
-    backgroundColor: 'rgba(229,9,20,0.12)',
+    borderColor: BRAND_COLOR.primary,
+    backgroundColor: 'rgba(229,9,20,0.1)',
   },
   historyRow: {
     flexDirection: 'row',
@@ -1390,36 +1472,36 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: '#101017',
+    borderRadius: RADIUS.md,
+    backgroundColor: SURFACE.mid,
     borderWidth: 1,
-    borderColor: '#232331',
+    borderColor: 'rgba(255,255,255,0.07)',
   },
   newChatPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: '#E50914',
+    backgroundColor: BRAND_COLOR.primary,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
   },
   keyInput: {
-    backgroundColor: '#0A0A0E',
+    backgroundColor: BACKGROUND.base,
     borderWidth: 1,
-    borderColor: '#2D2D3B',
-    borderRadius: 10,
+    borderColor: 'rgba(255,255,255,0.12)',
+    borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    color: '#FFFFFF',
+    color: TEXT_COLOR.primary,
     fontSize: 13,
   },
   cancelBtn: { paddingHorizontal: 12, paddingVertical: 8 },
   saveBtn: {
-    backgroundColor: '#E50914',
+    backgroundColor: BRAND_COLOR.primary,
     paddingHorizontal: 16,
     paddingVertical: 8,
-    borderRadius: 8,
+    borderRadius: RADIUS.sm,
     minWidth: 70,
     alignItems: 'center',
   },
