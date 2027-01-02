@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -85,7 +85,21 @@ import {
   fetchTrendingContextSummary,
   summarizeContextBadges,
 } from '@/src/utils/aiContext';
-import { useCatalogRegion } from '@/src/hooks/useCatalogRegion';
+import { CATALOG_REGIONS, useCatalogRegion } from '@/src/hooks/useCatalogRegion';
+import { useServers } from '@/src/hooks/useServers';
+import { ACTIVE_STREAMING_PROVIDERS } from '@/src/config/streamingProviders';
+import { buildBrowseChips, buildHomeFeed } from '@/src/config/homeFeed';
+import {
+  CATALOG_DELISTED_IDS,
+  CATALOG_LISTED_PROVIDERS,
+  CATALOG_PROVIDERS,
+} from '@/src/services/catalog/providers';
+import { DELISTED_EXTRACTORS } from '@/src/services/StreamflixService';
+import {
+  LEGACY_PH_SOURCE,
+  LIVE_TV_PLAYLIST_SOURCES,
+} from '@/src/services/liveTv/playlistSources';
+import { MANGA_CATEGORIES } from '@/src/services/MangaService';
 import { useContinueWatching } from '@/src/hooks/useContinueWatching';
 import { useMyList } from '@/src/hooks/useMyList';
 import { useFinishedMovies } from '@/src/hooks/useFinishedMovies';
@@ -134,6 +148,7 @@ export const AiAssistantScreen = ({
   const nearBottomRef = useRef(true);
 
   const { region } = useCatalogRegion();
+  const { servers } = useServers();
   const deviceKind = useDeviceKind();
   const { entries: continueWatchingEntries } = useContinueWatching();
   const { items: myListItems } = useMyList();
@@ -213,6 +228,46 @@ export const AiAssistantScreen = ({
     });
   }, []);
 
+  const catalogKnowledge = useMemo(() => {
+    const regionName =
+      CATALOG_REGIONS.find((r) => r.code === region)?.name ?? region ?? 'India';
+    const bySub = new Map<string, string[]>();
+    for (const p of ACTIVE_STREAMING_PROVIDERS) {
+      const bucket = bySub.get(p.categoryLabel) ?? [];
+      bucket.push(p.name);
+      bySub.set(p.categoryLabel, bucket);
+    }
+    const ottPlatforms = Array.from(bySub.entries()).map(
+      ([label, names]) => `${label}: ${names.join(', ')}`,
+    );
+    const homeRows = buildHomeFeed(region || 'IN', regionName).map((r) => r.title);
+    const browseChips = buildBrowseChips(region || 'IN').map((c) => c.label);
+    const playbackServers = servers.map((s) => s.name).filter(Boolean);
+    const catalogSources = [
+      ...CATALOG_LISTED_PROVIDERS.map((p) => `${p.name} (${p.language})`),
+      'Tooniboy (Hindi anime)',
+      'FlixQuest (multi-provider)',
+    ];
+    const delistedSources = [
+      ...CATALOG_PROVIDERS.filter((p) => CATALOG_DELISTED_IDS.has(p.id)).map((p) => p.name),
+      ...Array.from(DELISTED_EXTRACTORS),
+    ];
+    const liveTvSources = [LEGACY_PH_SOURCE, ...LIVE_TV_PLAYLIST_SOURCES].map(
+      (s) => s.label,
+    );
+    const mangaCategories = MANGA_CATEGORIES.map((c) => c.label);
+    return {
+      ottPlatforms,
+      homeRows,
+      browseChips,
+      playbackServers,
+      catalogSources,
+      delistedSources,
+      liveTvSources,
+      mangaCategories,
+    };
+  }, [region, servers]);
+
   const appContext = buildAiAppContext({
     region,
     deviceKind,
@@ -226,6 +281,7 @@ export const AiAssistantScreen = ({
     downloads: downloadJobs,
     trendingMovies: trendingCtx.movies,
     trendingTv: trendingCtx.tv,
+    ...catalogKnowledge,
   });
   const contextBadges = summarizeContextBadges(appContext);
 

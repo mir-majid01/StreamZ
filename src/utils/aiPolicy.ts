@@ -153,7 +153,7 @@ export function selectAutoAiPlan(
     (/^(?:hi|hello|hey|yo|thanks|thank you|ok|okay|bye|good morning|good night|who are you|what can you do)[!.? ]*$/.test(
       lower,
     ) ||
-      /\b(?:what(?:'s| is)? (?:the )?(?:date|time|day|today)(?:\s+is\s+it|\s+today|[?.! ]*$)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync)\b/.test(
+      /\b(?:what(?:'s| is)? (?:the )?(?:date|time|day|today)(?:\s+is\s+it|\s+today|[?.! ]*$)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync|which (?:ott\s+)?(?:servers?|sources?|providers?|platforms?|categories)|what (?:ott\s+)?(?:servers?|sources?|providers?|platforms?|ott|categories) (?:do we have|are in|does streamz|are available)|list (?:all )?(?:our )?(?:ott\s+)?(?:servers?|sources?|providers?|platforms?)|why (?:is|isn't|are|aren't) (?:vidzee|meowtv|videasy|hexa|zinkmovies|uhdmovies|moviesmod|hindmoviez|hdmovie2|rogmovies|katmovieshd|filmyfly|skymovieshd))\b/.test(
         lower,
       ));
   if (isQuick) {

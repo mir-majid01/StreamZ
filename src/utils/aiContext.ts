@@ -22,6 +22,14 @@ export interface AiAppContext {
   downloads?: string[];
   trendingMovies?: string[];
   trendingTv?: string[];
+  ottPlatforms?: string[];
+  homeRows?: string[];
+  browseChips?: string[];
+  playbackServers?: string[];
+  catalogSources?: string[];
+  delistedSources?: string[];
+  liveTvSources?: string[];
+  mangaCategories?: string[];
 }
 
 export const STREAMZ_APP_VERSION = '2.3.30';
@@ -127,6 +135,14 @@ export function buildAiAppContext(input: {
   downloads?: readonly DownloadJob[];
   trendingMovies?: readonly string[];
   trendingTv?: readonly string[];
+  ottPlatforms?: readonly string[];
+  homeRows?: readonly string[];
+  browseChips?: readonly string[];
+  playbackServers?: readonly string[];
+  catalogSources?: readonly string[];
+  delistedSources?: readonly string[];
+  liveTvSources?: readonly string[];
+  mangaCategories?: readonly string[];
 }): AiAppContext {
   const cw = (input.continueWatching ?? [])
     .slice(0, 8)
@@ -195,6 +211,30 @@ export function buildAiAppContext(input: {
     ...(input.trendingTv?.length
       ? { trendingTv: input.trendingTv.slice(0, 8).map((s) => sanitizeField(s, 80)).filter(Boolean) }
       : {}),
+    ...(input.ottPlatforms?.length
+      ? { ottPlatforms: input.ottPlatforms.slice(0, 8).map((s) => sanitizeField(s, 140)).filter(Boolean) }
+      : {}),
+    ...(input.homeRows?.length
+      ? { homeRows: input.homeRows.slice(0, 24).map((s) => sanitizeField(s, 60)).filter(Boolean) }
+      : {}),
+    ...(input.browseChips?.length
+      ? { browseChips: input.browseChips.slice(0, 16).map((s) => sanitizeField(s, 40)).filter(Boolean) }
+      : {}),
+    ...(input.playbackServers?.length
+      ? { playbackServers: input.playbackServers.slice(0, 20).map((s) => sanitizeField(s, 60)).filter(Boolean) }
+      : {}),
+    ...(input.catalogSources?.length
+      ? { catalogSources: input.catalogSources.slice(0, 20).map((s) => sanitizeField(s, 60)).filter(Boolean) }
+      : {}),
+    ...(input.delistedSources?.length
+      ? { delistedSources: input.delistedSources.slice(0, 20).map((s) => sanitizeField(s, 40)).filter(Boolean) }
+      : {}),
+    ...(input.liveTvSources?.length
+      ? { liveTvSources: input.liveTvSources.slice(0, 16).map((s) => sanitizeField(s, 60)).filter(Boolean) }
+      : {}),
+    ...(input.mangaCategories?.length
+      ? { mangaCategories: input.mangaCategories.slice(0, 16).map((s) => sanitizeField(s, 40)).filter(Boolean) }
+      : {}),
   };
 }
 
@@ -214,6 +254,14 @@ export function formatAiAppContextBlock(ctx?: AiAppContext | null): string {
   if (ctx.downloads?.length) lines.push(`Completed offline downloads: ${ctx.downloads.join('; ')}`);
   if (ctx.trendingMovies?.length) lines.push(`Trending movies right now: ${ctx.trendingMovies.join('; ')}`);
   if (ctx.trendingTv?.length) lines.push(`Trending TV/series right now: ${ctx.trendingTv.join('; ')}`);
+  if (ctx.ottPlatforms?.length) lines.push(`StreamZ Explore Platforms: ${ctx.ottPlatforms.join(' | ')}`);
+  if (ctx.homeRows?.length) lines.push(`StreamZ Home feed rows: ${ctx.homeRows.join(', ')}`);
+  if (ctx.browseChips?.length) lines.push(`StreamZ Browse chips: ${ctx.browseChips.join(', ')}`);
+  if (ctx.playbackServers?.length) lines.push(`Active WebView playback servers: ${ctx.playbackServers.join(', ')}`);
+  if (ctx.catalogSources?.length) lines.push(`Active direct/catalog sources: ${ctx.catalogSources.join(', ')}`);
+  if (ctx.delistedSources?.length) lines.push(`Currently delisted/inactive sources (not listed due to outages): ${ctx.delistedSources.join(', ')}`);
+  if (ctx.liveTvSources?.length) lines.push(`Live TV playlist directories: ${ctx.liveTvSources.join(', ')}`);
+  if (ctx.mangaCategories?.length) lines.push(`Manga Reader categories: ${ctx.mangaCategories.join(', ')}`);
   if (!lines.length) return '';
   return [
     '<app_context>',
@@ -235,6 +283,15 @@ export function summarizeContextBadges(ctx?: AiAppContext | null): string[] {
   ) {
     badges.push('Library');
   }
+  if (
+    ctx?.ottPlatforms?.length ||
+    ctx?.playbackServers?.length ||
+    ctx?.catalogSources?.length ||
+    ctx?.liveTvSources?.length ||
+    ctx?.homeRows?.length
+  ) {
+    badges.push('Catalog');
+  }
   badges.push('App guide');
   return badges;
 }
@@ -246,7 +303,7 @@ export function needsExternalResearch(query: string, hasImage: boolean): boolean
   if (q.length <= 32 && /^(?:hi|hello|hey|yo|thanks|thank you|ok|okay|bye|good morning|good night|who are you|what can you do)[!.? ]*$/.test(q)) {
     return false;
   }
-  if (/\b(?:what(?:'s| is)? (?:the )?(?:date|time|day|today)(?:\s+is\s+it|\s+today|[?.! ]*$)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync)\b/.test(q)) {
+  if (/\b(?:what(?:'s| is)? (?:the )?(?:date|time|day|today)(?:\s+is\s+it|\s+today|[?.! ]*$)|streamz app|how do i (?:download|switch|turn on|change|use|enable|disable|fix|set up)|offline mode|sleep timer|watch party|audio track|subtitle sync|which (?:ott\s+)?(?:servers?|sources?|providers?|platforms?|channels?|categories)|what (?:ott\s+)?(?:servers?|sources?|providers?|platforms?|ott|categories) (?:do we have|are in|does streamz|are available)|list (?:all )?(?:our )?(?:ott\s+)?(?:servers?|sources?|providers?|platforms?)|why (?:is|isn't|are|aren't) (?:vidzee|meowtv|videasy|hexa|zinkmovies|uhdmovies|moviesmod|hindmoviez|hdmovie2|rogmovies|katmovieshd|filmyfly|skymovieshd))\b/.test(q)) {
     return false;
   }
   // Trigger live research for any entertainment title, person, OTT, anime, awards, or release query.

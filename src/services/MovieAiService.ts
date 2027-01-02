@@ -498,7 +498,9 @@ function buildClientSystemPrompt(appContext?: AiAppContext | null): string {
     '5. Never fabricate release dates, episode numbers, cast, winners, ratings, box-office figures, or StreamZ availability.',
     '6. Use <app_context> (Continue Watching, My List, Finished, preferred audio, region, Trending) naturally — avoid re-recommending titles in Finished unless asked.',
     '7. When recommending a specific movie or series, append [[Title|movie]] or [[Title|tv]] (at most 5 tags).',
-    '8. Keep answers crisp and well-structured in Markdown.',
+    '8. When asked about StreamZ\'s own OTT platforms, Home rows, playback servers, active/delisted sources, Live TV directories, or Manga categories, answer accurately from <app_context> (and note that delisted sources are paused due to upstream outages). Never reveal internal URLs, keys, or private VIP Vault data.',
+    '9. When asked where a specific title streams, rely on the live watch-provider facts inside <untrusted_source> for the user\'s region; never claim streaming availability without evidence.',
+    '10. Keep answers crisp and well-structured in Markdown.',
   ].join('\n');
 }
 
@@ -553,6 +555,7 @@ async function runClientSideResearch(
   query: string,
   signal: AbortSignal,
   onStage?: (e: ResearchStageEvent) => void,
+  region?: string,
 ): Promise<{ sources: AiSourceCitation[]; matches: MediaItem[]; contextBlock: string }> {
   const sources: AiSourceCitation[] = [];
   let matches: MediaItem[] = [];
@@ -668,6 +671,87 @@ async function runClientSideResearch(
       if (target) target.snippet = safeStripUntrusted(extract, 420);
     }
     onStage?.({ stage: 'reading', label: 'Reading relevant pages', status: 'done' });
+  }
+
+  // Enrich the top TMDB catalog match with live watch-provider availability and
+  // movie/TV details (runtime, status, seasons/episodes, genres, rating).
+  const topMatch = matches[0];
+  if (topMatch && (topMatch.media_type === 'movie' || topMatch.media_type === 'tv')) {
+    const mediaType = topMatch.media_type;
+    const regionCode = (region || 'IN').toUpperCase();
+    const canFetchProviders = typeof TMDBService.getTitleWatchProviders === 'function';
+    const canFetchDetails =
+      mediaType === 'movie'
+        ? typeof TMDBService.getMovieDetails === 'function'
+        : typeof TMDBService.getTVShowDetails === 'function';
+    if (canFetchProviders || canFetchDetails) {
+      const [provRes, detailRes] = await Promise.allSettled([
+        canFetchProviders ? TMDBService.getTitleWatchProviders(topMatch.id, mediaType) : Promise.resolve(null),
+        canFetchDetails
+          ? mediaType === 'movie'
+            ? TMDBService.getMovieDetails(topMatch.id)
+            : TMDBService.getTVShowDetails(topMatch.id)
+          : Promise.resolve(null),
+      ]);
+      const facts: string[] = [];
+      if (detailRes.status === 'fulfilled' && detailRes.value) {
+        const d = detailRes.value as {
+          status?: string;
+          release_date?: string;
+          first_air_date?: string;
+          runtime?: number;
+          number_of_seasons?: number;
+          number_of_episodes?: number;
+          vote_average?: number;
+          genres?: Array<{ name?: string }>;
+          next_episode_to_air?: { air_date?: string; season_number?: number; episode_number?: number } | null;
+        };
+        if (d.status) facts.push(`Status: ${d.status}`);
+        const rel = d.release_date || d.first_air_date;
+        if (rel) facts.push(`Release: ${rel}`);
+        if (typeof d.runtime === 'number' && d.runtime > 0) facts.push(`Runtime: ${d.runtime}m`);
+        if (typeof d.number_of_seasons === 'number') {
+          facts.push(`Seasons: ${d.number_of_seasons}${typeof d.number_of_episodes === 'number' ? ` (${d.number_of_episodes} eps)` : ''}`);
+        }
+        if (d.next_episode_to_air?.air_date) {
+          facts.push(`Next ep: S${d.next_episode_to_air.season_number ?? '?'}E${d.next_episode_to_air.episode_number ?? '?'} on ${d.next_episode_to_air.air_date}`);
+        }
+        if (typeof d.vote_average === 'number' && d.vote_average > 0) {
+          facts.push(`TMDB rating: ${d.vote_average.toFixed(1)}/10`);
+        }
+        const genres = (d.genres ?? []).map((g) => g.name).filter(Boolean).slice(0, 4);
+        if (genres.length) facts.push(`Genres: ${genres.join(', ')}`);
+      }
+      if (provRes.status === 'fulfilled' && provRes.value?.results) {
+        const byRegion = provRes.value.results;
+        const usedRegion = byRegion[regionCode] ? regionCode : byRegion.IN ? 'IN' : byRegion.US ? 'US' : '';
+        const entry = usedRegion ? byRegion[usedRegion] : undefined;
+        if (entry) {
+          const names = (arr?: Array<{ provider_name?: string }>) =>
+            (arr ?? []).map((p) => p.provider_name).filter(Boolean).slice(0, 5).join(', ');
+          const flat = names(entry.flatrate);
+          const free = names(entry.free ?? entry.ads);
+          const rent = names(entry.rent);
+          const buy = names(entry.buy);
+          const parts = [
+            flat ? `Streaming: ${flat}` : '',
+            free ? `Free/Ads: ${free}` : '',
+            rent ? `Rent: ${rent}` : '',
+            buy ? `Buy: ${buy}` : '',
+          ].filter(Boolean);
+          if (parts.length) facts.push(`Watch providers (${usedRegion}): ${parts.join(' | ')}`);
+        }
+      }
+      if (facts.length) {
+        sources.unshift({
+          title: `${getTitle(topMatch)} [Catalog Details]`,
+          url: `https://www.themoviedb.org/${mediaType}/${topMatch.id}`,
+          provider: 'tmdb',
+          snippet: safeStripUntrusted(facts.join(' · '), 420),
+          verified: true,
+        });
+      }
+    }
   }
 
   onStage?.({ stage: 'searching', label: 'Searching available sources', status: sources.length ? 'done' : 'failed', detail: `${sources.length} source(s)` });
@@ -837,7 +921,12 @@ export async function streamMovieAi(
         lastUser &&
         needsExternalResearch(lastUser.content, allowVisionImage && Boolean(lastUser.imageDataUrl))
       ) {
-        const res = await runClientSideResearch(lastUser.content, signal, callbacks?.onStage);
+        const res = await runClientSideResearch(
+          lastUser.content,
+          signal,
+          callbacks?.onStage,
+          appContext?.region,
+        );
         sources = res.sources;
         researchMatches = res.matches;
         contextBlock = res.contextBlock;
